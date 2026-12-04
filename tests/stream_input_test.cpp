@@ -4,6 +4,7 @@
 #include "input/stream_keyboard.hpp"
 #include "input/touch_mouse.hpp"
 #include "input/launcher_mouse.hpp"
+#include "input/physical_input.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -435,6 +436,85 @@ void launcherScenarios() {
     assert(!f.left&&!f.dx);
 }
 
+void physicalScenarios() {
+    using namespace opennow;
+    using namespace opennow::physical;
+    // Physical positions: A, Q, Z, M keep their US identity; the cloud layout composes AZERTY.
+    static_assert(keyFor(0x04).vk==0x41&&keyFor(0x04).scan==0x1e);
+    static_assert(keyFor(0x14).vk==0x51&&keyFor(0x14).scan==0x10);
+    static_assert(keyFor(0x1d).vk==0x5a&&keyFor(0x1d).scan==0x2c);
+    static_assert(keyFor(0x33).vk==0xba&&keyFor(0x33).scan==0x27);
+    static_assert(keyFor(0x1e).vk==0x31&&keyFor(0x27).vk==0x30&&keyFor(0x27).scan==0x0b);
+    static_assert(keyFor(0x3a).vk==0x70&&keyFor(0x43).vk==0x79&&keyFor(0x44).vk==0x7a&&keyFor(0x45).scan==0x58);
+    static_assert(keyFor(0x52).vk==0x26&&keyFor(0x52).scan==0x148);
+    static_assert(keyFor(0x64).vk==0xe2&&keyFor(0x64).scan==0x56);
+    static_assert(keyFor(0x62).vk==0x60&&keyFor(0x59).vk==0x61&&keyFor(0x61).vk==0x69);
+    static_assert(keyFor(0x00).vk==0&&keyFor(0xe0).vk==0);
+    for(unsigned u=0x04;u<=0x65;++u)if(u!=0x32)for(unsigned v=u+1;v<=0x65;++v)
+        assert(!keyFor(u).vk||keyFor(u).scan!=keyFor(v).scan||u==0x31&&v==0x32);
+    assert(!std::strcmp(layoutForLanguage(2),"fr-FR"));
+    assert(!std::strcmp(layoutForLanguage(1),"en-US_qwerty"));
+    assert(!std::strcmp(layoutForLanguage(22),"en-US_qwerty"));
+    assert(!std::strcmp(layoutForLanguage(-1),"en-US_qwerty"));
+    assert(altGrLayout("fr-FR")&&altGrLayout("de-DE")&&!altGrLayout("en-US_qwerty")&&!altGrLayout("ja-106"));
+
+    std::uint8_t state[keyboardStateSize]{};
+    assert(!parseKeyboard(state).connected);
+    state[16]=1;state[20]=3;state[28]=0x02;
+    const std::uint16_t usages[3]={0x14,0x01,0xe1};
+    std::memcpy(state+32,usages,sizeof(usages));
+    const auto parsed=parseKeyboard(state);
+    assert(parsed.connected&&parsed.modifiers==0x02&&parsed.keys.count()==1&&parsed.keys.test(0x14));
+    state[20]=100;assert(parseKeyboard(state).connected);
+
+    std::uint8_t records[2*mouseRecordSize]{};
+    const auto record=[&](unsigned i,std::uint64_t time,std::uint32_t buttons,std::int32_t x,std::int32_t y,std::int32_t wheel){
+        auto* r=records+i*mouseRecordSize;std::memcpy(r,&time,8);r[8]=1;std::memcpy(r+12,&buttons,4);
+        std::memcpy(r+16,&x,4);std::memcpy(r+20,&y,4);std::memcpy(r+24,&wheel,4);};
+    record(0,20,mouseLeft|8,3,-2,1);record(1,10,mouseRight,4,5,1);
+    std::uint64_t newest=0;
+    auto frame=parseMouse(records,2,newest);
+    assert(frame.seen&&frame.dx==7&&frame.dy==3&&frame.wheel==2&&frame.buttons==mouseLeft&&newest==20);
+    records[8]=records[mouseRecordSize+8]=0;
+    frame=parseMouse(records,2,newest);
+    assert(!frame.seen&&!frame.dx&&!frame.wheel);
+
+    // Shift+Q down, then Q up while Shift stays, then everything up.
+    InputQueue queue;
+    KeyboardForwarder forward;forward.altGr=true;
+    KeyboardState now;now.connected=true;now.modifiers=0x02;now.keys.set(0x14);
+    assert(forward.update(now,queue)==2);
+    InputEvent e;
+    assert(queue.take(e,false)&&e.kind==InputEvent::Kind::keyState&&e.down&&e.key.vk==0xa0&&e.key.modifiers==0);
+    assert(queue.take(e,false)&&e.down&&e.key.vk==0x51&&e.key.scan==0x10&&e.key.modifiers==modifierShift);
+    assert(forward.update(now,queue)==0);
+    now.keys.reset();
+    assert(forward.update(now,queue)==1&&queue.take(e,false)&&!e.down&&e.key.vk==0x51&&e.key.modifiers==modifierShift);
+    now.modifiers=0;
+    assert(forward.update(now,queue)==1&&queue.take(e,false)&&!e.down&&e.key.vk==0xa0);
+    // AltGr (right Alt) carries Ctrl+Alt on French layouts: AltGr+0 is @.
+    now.modifiers=0x40;now.keys.set(0x27);
+    assert(forward.update(now,queue)==2);
+    assert(queue.take(e,false)&&e.down&&e.key.vk==0xa5&&e.key.scan==0x138&&e.key.modifiers==0);
+    assert(queue.take(e,false)&&e.down&&e.key.vk==0x30&&e.key.modifiers==(modifierCtrl|modifierAlt));
+    forward.altGr=false;
+    assert(forward.flags(0x40,-1)==modifierAlt&&forward.flags(0x88,3)==0&&forward.flags(0x88,-1)==metaModifier);
+    // A disconnected keyboard releases what it held.
+    now=KeyboardState{};
+    assert(forward.update(now,queue)==2);
+    assert(queue.take(e,false)&&!e.down&&e.key.vk==0x30);
+    assert(queue.take(e,false)&&!e.down&&e.key.vk==0xa5);
+    assert(!queue.take(e,false));
+    // A full queue keeps the unsent keys for the next poll.
+    for(unsigned i=0;i<InputQueue::capacity-1;++i)assert(queue.button(1,i%2==0));
+    now.connected=true;now.keys.set(0x04);now.keys.set(0x05);
+    assert(forward.update(now,queue)==1);
+    queue.clear();
+    assert(forward.update(now,queue)==1&&queue.take(e,false)&&e.key.vk==0x42);
+    forward.reset();queue.clear();
+    assert(forward.update(now,queue)==2);
+}
+
 int main() {
     gamepadFixtures();
     gamepadMapping();
@@ -448,4 +528,5 @@ int main() {
     touchScenarios();
     queueScenarios();
     keyboardScenarios();
+    physicalScenarios();
 }

@@ -606,7 +606,7 @@ void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint6
      cJSON_AddNumberToObject(display,"desiredContentMaxLuminance",1000);cJSON_AddNumberToObject(display,"desiredContentMinLuminance",0);cJSON_AddNumberToObject(display,"desiredContentMaxFrameAverageLuminance",400);
     }else cJSON_AddNullToObject(monitor,"displayData");cJSON_AddNullToObject(monitor,"hdr10PlusGamingData");
     char* body=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!body){failLaunch("Out of memory");return;}
-    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=en-US_qwerty&languageCode=en_US",allocationBase_);
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase_,keyboardLayout_);
     view_.state=CloudState::starting;
     auto r=request_(context_,"POST",url,body,jwt,device);cJSON_free(body);parseSession(r);nextPoll_=now+3;
     if(!*session_.id&&(r.error||(r.status>=200&&r.status<300)||r.status==408||r.status==425||r.status==429||r.status>=500))recoveryBlocked_=true;
@@ -734,7 +734,7 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
         const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo","GSStreamerType"};const char* values[]={"1",subSession,count.c_str(),"WebRTC"};
         for(unsigned i=0;i<4;++i){auto* entry=cJSON_CreateObject();cJSON_AddStringToObject(entry,"key",keys[i]);cJSON_AddStringToObject(entry,"value",values[i]);cJSON_AddItemToArray(entries,entry);}
         char* encoded=cJSON_PrintUnformatted(body);cJSON_Delete(body);if(!encoded)return failed("Out of memory resuming the existing session");
-        std::snprintf(url,sizeof(url),"%sv2/session/%s?keyboardLayout=en-US_qwerty&languageCode=en_US",controlBase_,session_.id);
+        std::snprintf(url,sizeof(url),"%sv2/session/%s?keyboardLayout=%s&languageCode=en_US",controlBase_,session_.id,keyboardLayout_);
         auto resumed=request_(context_,"PUT",url,encoded,jwt,device);cJSON_free(encoded);Json result(resumed);const auto* statusData=obj(result.p,"requestStatus");
         const bool notPaused=number(statusData,"statusCode")==34||containsInsensitive(str(statusData,"statusDescription"),"SESSION_NOT_PAUSED");
         if(resumed.error||resumed.status==401||resumed.status==403||(!notPaused&&(resumed.status<200||resumed.status>=300||number(statusData,"statusCode")!=1)))return failed("Cloud session resume failed. The existing session is retained");

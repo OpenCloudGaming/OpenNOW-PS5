@@ -223,13 +223,18 @@ if (( ${#pacbrew_libs[@]} > 0 )); then
 fi
 "$sdk_root/bin/prospero-ar" rcs "$build/obj/libpthread.a"
 link_inputs+=(--start-group "$sdk_root/target/lib/libc++.a" "$sdk_root/target/lib/libc++abi.a" "$sdk_root/target/lib/libunwind.a" --end-group)
-stub_args=()
+# libSceMouse has no payload SDK stub; declare its imports (never packaged).
+mouse_stub="$build/obj/libSceMouse.so"
+env PS5_PAYLOAD_SDK="$sdk_root" PS5_CLANG="$target_compiler" sh "$root/tooling/prospero-clang18" -std=c11 -O2 -fPIC \
+    -c "$native/mouse_link_stub.c" -o "$build/obj/mouse_link_stub.o"
+"$sdk_root/bin/prospero-lld" --shared -soname libSceMouse.sprx -o "$mouse_stub" "$build/obj/mouse_link_stub.o"
+stub_args=(--stub "$mouse_stub")
 for stub in "${import_stubs[@]}"; do
     [[ $stub =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.so$ && -f $root/$stub ]] || { echo "invalid import stub: $stub" >&2; exit 2; }
     stub_args+=(--stub "$root/$stub")
 done
 ninja_inputs=("$native/ps5-pie.ld" "$native/app-symbols.map" "$sdk_root/bin/prospero-lld")
-for input in "${link_inputs[@]}" "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so; do
+for input in "${link_inputs[@]}" "$mouse_stub" "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so; do
     [[ $input == -* ]] || ninja_inputs+=("$input")
 done
 if [[ -n ${pacbrew_root:-} ]]; then
@@ -241,7 +246,7 @@ fi
 ninja_edge LINK "$build/llvm-pie.elf" "$sdk_root/bin/prospero-lld" -T "$native/ps5-pie.ld" --eh-frame-hdr --gc-sections --wrap=fcntl --wrap=malloc --wrap=calloc --wrap=realloc --wrap=free --wrap=posix_memalign --wrap=malloc_usable_size --exclude-libs=ALL \
     --version-script "$native/app-symbols.map" \
     -L "$build/obj" --error-limit=0 -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \
-    --as-needed "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so
+    --as-needed "$mouse_stub" "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so
 ninja_inputs=("$build/llvm-pie.elf" "$tool" "$sdk_root"/target/lib/*.so)
 ninja_edge CONVERT "$build/eboot.elf" "$tool" link --in "$build/llvm-pie.elf" --out "$build/eboot.elf" \
     --stub-dir "$sdk_root/target/lib" "${stub_args[@]}" --module-sdk "$module_sdk" \

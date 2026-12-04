@@ -18,6 +18,10 @@
 #include "input/touch_mouse.hpp"
 #include "input/launcher_mouse.hpp"
 #include "input/rumble_output.hpp"
+#include "input/physical_input.hpp"
+#ifndef OPENNOW_HOST_PREVIEW
+#include "input/physical_devices.hpp"
+#endif
 #include "ui/tv_ui.hpp"
 #include "ui/artwork.hpp"
 #include "stream/native/gpu_presenter.hpp"
@@ -39,6 +43,8 @@ int sceNetInit();
 int sceKernelUsleep(unsigned);
 unsigned long long sceKernelGetProcessTime();
 int sceSystemServiceLoadExec(const char*,const char**);
+int sceSystemServiceParamGetInt(int,int*);
+void opennow_media_note(const char*);
 int scePthreadJoin(void*,void**);
 int scePadClose(int);
 int scePthreadCreate(void**,const void*,void* (*)(void*),void*,const char*);
@@ -93,6 +99,12 @@ opennow::StreamKeyboard keyboard;
 opennow::TouchMouse touchMouse;
 opennow::LauncherMouse launcher;
 unsigned sentMouse=0;
+// The GeForce NOW keyboard layout, from the console's system language.
+const char* keyboardLayout="en-US_qwerty";
+opennow::physical::KeyboardForwarder physicalKeys;
+#ifndef OPENNOW_HOST_PREVIEW
+opennow::physical::Devices physicalDevices;
+#endif
 unsigned suppressed=0;
 bool backHeld=false;
 bool padConnected=false;
@@ -289,6 +301,7 @@ void* worker(void*) {
     random[6]=(random[6]&15)|64; random[8]=(random[8]&63)|128;
     std::snprintf(id,sizeof(id),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",random[0],random[1],random[2],random[3],random[4],random[5],random[6],random[7],random[8],random[9],random[10],random[11],random[12],random[13],random[14],random[15]);
     static opennow::Cloud cloud(opennow::Http::request,&http,opennow::Http::allowCloudEndpoint);
+    cloud.setKeyboardLayout(keyboardLayout);
 #ifndef OPENNOW_HOST_PREVIEW
     static opennow::Stream stream(media);
 #endif
@@ -728,7 +741,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         pressed&=PS5_PAD_BUTTON_TOUCH_PAD;
     }
     if((typing&&!keyboard.open)||(pointing&&!launcher.active))suppressed|=data.buttons;
-    if(padLost||typing!=keyboard.open||pointing!=launcher.active){inputQueue.cancel();sentMouse=0;launcher.reset();}
+    if(padLost||typing!=keyboard.open||pointing!=launcher.active){inputQueue.cancel();sentMouse=0;launcher.reset();physicalKeys.reset();}
     backHeld=backHeld&&streaming&&!keyboard.open&&(data.buttons&PS5_PAD_BUTTON_SQUARE);
     PS5_PadData gamePad=data;
     gamePad.buttons=(data.buttons&~(PS5_PAD_BUTTON_TOUCH_PAD|suppressed))|(backHeld?PS5_PAD_BUTTON_TOUCH_PAD:0);
@@ -755,9 +768,36 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     const auto pointer=launcher.update(data,now,pointerInput);
     inputQueue.move(motion.dx+pointer.dx,motion.dy+pointer.dy);
     if((pointer.wheelX||pointer.wheelY)&&inputQueue.wheel(pointer.wheelX,pointer.wheelY))launcher.wheelSent(now);
-    const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left)?1U<<1:0U)|
-                          ((touchMouse.held==opennow::TouchMouse::right||pointer.right)?1U<<3:0U);
-    for(const std::uint8_t b:{std::uint8_t(1),std::uint8_t(3)}) {
+    // A USB or Bluetooth keyboard and mouse go to the game next to the DualSense, while streaming only.
+    static std::uint8_t physicalButtons=0;
+#ifndef OPENNOW_HOST_PREVIEW
+    {
+        static unsigned long long nextOpen=0;
+        if(!physicalDevices.complete()&&now>=nextOpen) {
+            int user=-1;
+            if(sceUserServiceGetInitialUser(&user)==0)physicalDevices.open(user);
+            nextOpen=now+3000000;
+        }
+        opennow::physical::KeyboardState keys;
+        opennow::physical::MouseFrame mouse;
+        const bool haveKeys=physicalDevices.readKeyboard(keys);
+        const bool haveMouse=physicalDevices.readMouse(mouse);
+        if(streaming&&inputReady) {
+            if(haveKeys)physicalKeys.update(keys,inputQueue);
+            if(haveMouse) {
+                inputQueue.move(mouse.dx,mouse.dy);
+                if(mouse.wheel)(void)inputQueue.wheel(0,std::clamp(mouse.wheel,-273,273)*120);
+                if(mouse.seen)physicalButtons=mouse.buttons;
+            }
+        } else {
+            physicalKeys.reset();physicalButtons=0;
+        }
+    }
+#endif
+    const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left||(physicalButtons&opennow::physical::mouseLeft))?1U<<1:0U)|
+                          ((physicalButtons&opennow::physical::mouseMiddle)?1U<<2:0U)|
+                          ((touchMouse.held==opennow::TouchMouse::right||pointer.right||(physicalButtons&opennow::physical::mouseRight))?1U<<3:0U);
+    for(const std::uint8_t b:{std::uint8_t(1),std::uint8_t(2),std::uint8_t(3)}) {
         const unsigned bit=1U<<b;
         if(((wanted^sentMouse)&bit)&&inputQueue.button(b,(wanted&bit)!=0))sentMouse^=bit;
     }
@@ -1182,6 +1222,14 @@ int main(int argc,char** argv) {
     storageError=opennow::appStorage::initialize();
     opennow::gpu::initialize();
     sceNetInit(); sceUserServiceInitialize(nullptr); scePadInit();
+    opennow::physical::Devices::preload();
+    {
+        int language=-1;
+        if(sceSystemServiceParamGetInt(1,&language)==0)keyboardLayout=opennow::physical::layoutForLanguage(language);
+        physicalKeys.altGr=opennow::physical::altGrLayout(keyboardLayout);
+        char note[96];std::snprintf(note,sizeof(note),"INPUT system language=%d keyboardLayout=%s",language,keyboardLayout);
+        opennow_media_note(note);
+    }
     activeHttp=new opennow::Http;
     static opennow::art::Cache cache(opennow::art::httpsFetch,nullptr,storageError?nullptr:OPENNOW_ARTWORK_CACHE_PATH);
     {

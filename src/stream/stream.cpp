@@ -46,7 +46,7 @@ constexpr ModifierKey modifierKeys[]={{modifierShift,0xa0,0x2a},{modifierCtrl,0x
 bool Stream::start(const Session& s,const char* device) {
  if(validateSettings(s.settings)!=SettingsError::none){stop();fail("Invalid stream settings");return false;}
  if((s.audioChannels!=2&&s.audioChannels!=6&&s.audioChannels!=8)||audio::requestedChannels(s.settings.audio_mode,s.audioChannels)!=s.audioChannels){stop();fail("Invalid audio channel request");return false;}
- stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;
+ stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;physicalHeld_=0;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;
  qos_={};nextQos_=0;protocol_=2;channelRequests_=0;nextChannelAttempt_=0;handshakeReceived_=false;handshakeAt_=0;
  decodedFrames_=presentedFrames_=0;lastDecodedAt_=recoveryRequestedAt_=0;videoSeen_=false;sessionTimer_={};serverTermination_={};rumble_.reset();
  capture_.arm(OPENNOW_STORAGE_ROOT,settings_.codec()==VideoCodec::hevc,sceKernelGetProcessTime());
@@ -86,13 +86,13 @@ void Stream::release() {
  capture_.close();
  if(pc_){
   const auto at=std::max<std::uint64_t>(lastInput_,sceKernelGetProcessTime())+20000;
-  if(inputReady_){releaseKey(at);for(std::uint8_t b=1;b<=5;++b)if(mouseHeld_&(1U<<b))sendInput(wire::mouseButton(false,b,protocol_,inputTime(at)));}
+  if(inputReady_){releaseKey(at);for(unsigned i=physicalHeld_;i--;)sendInput(wire::key(false,physicalKeys_[i].vk,physicalKeys_[i].scan,0,protocol_,inputTime(at)));physicalHeld_=0;for(std::uint8_t b=1;b<=5;++b)if(mouseHeld_&(1U<<b))sendInput(wire::mouseButton(false,b,protocol_,inputTime(at)));}
   mouseHeld_=0;if(inputReady_)sendInput(wire::gamepad({},protocol_,inputTime(at)),false,false);peer_connection_close(pc_);peer_connection_destroy(pc_);pc_=nullptr;}
  if(ws_){ws_->disconnect();delete ws_;ws_=nullptr;}
  if(runtimeReady_){peer_deinit();runtimeReady_=false;}
  media_.stop();secureErase(&session_,sizeof(session_));session_={};inputReady_=false;answerSent_=false;candidates_.clear();remoteCandidates_.clear();candidateMid_.clear();candidateMLine_=0;previousInput_={};
  handshakeReceived_=false;handshakeAt_=0;channelRequests_=0;rumble_.reset();sessionTimer_.active=false;inputSeen_=false;
- heldModifiers_=0;keyHeld_=false;pendingInputValid_=releasingInputs_=releasingKey_=cursorWanted_=false;pendingInput_={};nextCursorCapture_=0;
+ heldModifiers_=0;keyHeld_=false;physicalHeld_=0;pendingInputValid_=releasingInputs_=releasingKey_=cursorWanted_=false;pendingInput_={};nextCursorCapture_=0;
 }
 void Stream::send(cJSON* root){char* value=cJSON_PrintUnformatted(root);if(value&&ws_)ws_->send_message(value);cJSON_free(value);}
 void Stream::payload(cJSON* value){if(!ws_)return;char* data=cJSON_PrintUnformatted(value);if(!data)return;auto* root=cJSON_CreateObject();auto* msg=cJSON_AddObjectToObject(root,"peer_msg");cJSON_AddNumberToObject(msg,"from",peerId_);cJSON_AddNumberToObject(msg,"to",remoteId_);cJSON_AddStringToObject(msg,"msg",data);cJSON_AddNumberToObject(root,"ackid",++ack_);send(root);cJSON_Delete(root);cJSON_free(data);}
@@ -321,6 +321,11 @@ void Stream::events(InputQueue& queue,std::uint64_t now){
    if(held)nextKeyAt_=now+32000;
    releasingKey_=false;
    if(releasingInputs_){
+    while(physicalHeld_){
+     const auto& k=physicalKeys_[physicalHeld_-1];
+     if(!sendInput(wire::key(false,k.vk,k.scan,0,protocol_,inputTime(now))))return;
+     --physicalHeld_;
+    }
     for(std::uint8_t b=1;b<=5;++b)if(mouseHeld_&(1U<<b)){
      if(!sendInput(wire::mouseButton(false,b,protocol_,inputTime(now))))return;
      mouseHeld_&=static_cast<std::uint8_t>(~(1U<<b));
@@ -346,6 +351,18 @@ void Stream::events(InputQueue& queue,std::uint64_t now){
      if(!sendInput(wire::mouseButton(e.down,e.button,protocol_,inputTime(now))))return;
      mouseHeld_^=bit;
     }
+   }
+  } else if(e.kind==InputEvent::Kind::keyState){
+   unsigned at=0;
+   while(at<physicalHeld_&&(physicalKeys_[at].vk!=e.key.vk||physicalKeys_[at].scan!=e.key.scan))++at;
+   const bool held=at<physicalHeld_;
+   // A release the cloud PC never saw (after a cancel) and a press it already holds are dropped.
+   if(e.down&&!held&&physicalHeld_<std::size(physicalKeys_)){
+    if(!sendInput(wire::key(true,e.key.vk,e.key.scan,e.key.modifiers,protocol_,inputTime(now))))return;
+    physicalKeys_[physicalHeld_++]=e.key;
+   } else if(!e.down&&held){
+    if(!sendInput(wire::key(false,e.key.vk,e.key.scan,e.key.modifiers,protocol_,inputTime(now))))return;
+    physicalKeys_[at]=physicalKeys_[--physicalHeld_];
    }
   } else {
    heldKey_=e.key;
