@@ -181,8 +181,9 @@ inline MouseFrame parseMouse(const std::uint8_t* records,int count,std::uint64_t
 // dropped only once every transition it needs was queued, so a full input
 // queue delays a click instead of losing its press or release.
 //
-// The buffer is bounded: it overflows only when the input queue refuses
-// buttons for more than `capacity` changes in a row (a stalled stream). Then
+// The buffer is bounded. push() sends pending states before buffering a read
+// and again whenever the buffer fills, so it overflows only when the input
+// queue refuses `capacity` button changes that are still waiting. Then
 // the newest waiting state merges with the incoming one: the oldest
 // transitions and the final state are kept, the merged intermediate states
 // are lost and counted in `merged` so the loss is reported (main logs it).
@@ -214,6 +215,19 @@ struct ButtonStates {
         while(done<count&&send(pending[done])){current=pending[done];++done;}
         for(unsigned j=done;j<count;++j)pending[j-done]=pending[j];
         count-=done;
+    }
+    // Adds a read and sends what the queue takes. Pending states are sent
+    // first and again whenever the buffer fills, so states are merged only
+    // when the input queue refuses them, not because one read was large.
+    template<class Send> void push(const MouseFrame& frame,Send&& send) noexcept {
+        drain(send);
+        MouseFrame one;one.stateCount=1;
+        for(unsigned i=0;i<frame.stateCount;++i) {
+            if(count==capacity)drain(send);
+            one.states[0]=frame.states[i];
+            add(one);
+        }
+        drain(send);
     }
 };
 

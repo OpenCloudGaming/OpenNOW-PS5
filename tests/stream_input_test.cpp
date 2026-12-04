@@ -624,6 +624,19 @@ void buttonStateScenarios() {
     for(unsigned i=0;i+2<n;++i)assert(drained[i]==(i%2?0:mouseLeft));
     assert(drained[n-2]==mouseLeft&&drained[n-1]==mouseRight);
     states.reset();assert(!states.count&&!states.current);
+    // A full read on top of states left pending by a full queue: once the queue
+    // has room again, push sends the pending states first and nothing merges.
+    states.merged=0;
+    for(unsigned i=0;i<ButtonStates::capacity/2;++i)feed(static_cast<std::uint8_t>(i%2?0:mouseLeft));
+    MouseFrame full;full.stateCount=ButtonStates::capacity;
+    for(unsigned i=0;i<full.stateCount;++i)full.states[i]=static_cast<std::uint8_t>(i%2?0:mouseRight);
+    unsigned room=32,accepted=0;
+    const auto queue=[&](std::uint8_t){if(!room)return false;--room;++accepted;return true;};
+    states.push(full,queue);
+    assert(states.merged==0&&accepted==32&&states.count==ButtonStates::capacity+ButtonStates::capacity/2-32);
+    // The queue refusing everything still merges, and only then.
+    room=0;states.push(full,queue);
+    assert(states.merged>0&&states.count==ButtonStates::capacity);
 }
 
 int main() {

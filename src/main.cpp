@@ -799,14 +799,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             if(haveMouse) {
                 inputQueue.move(mouse.dx,mouse.dy);
                 if(mouse.wheel)(void)inputQueue.wheel(0,std::clamp(mouse.wheel,-273,273)*120);
-                physicalButtons.add(mouse);
-            }
-            // Each state in order: a press and release read together stay a click.
-            physicalButtons.drain(sendButtons);
+                // Each state in order: a press and release read together stay a click.
+                physicalButtons.push(mouse,sendButtons);
+            } else physicalButtons.drain(sendButtons);
             static unsigned reportedMerges=0;
             if(physicalButtons.merged!=reportedMerges) {
                 reportedMerges=physicalButtons.merged;
-                char note[96];std::snprintf(note,sizeof(note),"INPUT mouse button states merged=%u (input queue stalled)",reportedMerges);
+                char note[96];std::snprintf(note,sizeof(note),"INPUT mouse button states merged=%u (the input queue refused them)",reportedMerges);
                 opennow_media_note(note);
             }
         } else {
