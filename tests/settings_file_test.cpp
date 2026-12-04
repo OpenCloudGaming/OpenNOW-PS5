@@ -220,16 +220,16 @@ int main() {
         assert(!*saved.region);
         assertRoundtrip(path,saved);
     }
-    for(int left:{0,5,50})for(int right:{0,5,50})for(int intensity:{0,100})for(int sensitivity:{10,100,300})for(bool persist:{false,true})for(bool swap:{false,true}) {
+    for(int left:{0,5,50})for(int right:{0,5,50})for(int intensity:{0,100})for(int sensitivity:{10,100,300})for(bool persist:{false,true}) {
         auto tuned=custom;
         tuned.settings.controller_left_deadzone=left;
         tuned.settings.controller_right_deadzone=right;
         tuned.settings.vibration_intensity=intensity;
         tuned.settings.mouse_sensitivity=sensitivity;
         tuned.settings.persist_game_settings=persist;
-        tuned.settings.swap_cross_circle=swap;
         assertRoundtrip(path,tuned);
     }
+    for(bool swap:{false,true}){auto tuned=custom;tuned.settings.swap_cross_circle=swap;assertRoundtrip(path,tuned);}
     for(auto field:{std::pair<std::size_t,std::uint32_t>{48,51},{52,51},{56,101},{60,9},{60,301},{64,2},
                     {48,0xffffffffU},{52,0xffffffffU},{56,0xffffffffU},{60,0xffffffffU},{64,0xffffffffU}}) {
         auto bytes=v4;set32(bytes,field.first,field.second);sign(bytes);assertCorrupt(path,bytes);
