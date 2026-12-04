@@ -599,11 +599,21 @@ void buttonStateScenarios() {
     assert(n==1&&sent[0]==mouseLeft&&states.count==1&&states.pending[0]==0&&states.current==mouseLeft);
     states.drain([&](std::uint8_t s){sent[n++]=s;return true;});
     assert(n==2&&sent[1]==0&&states.count==0&&states.current==0);
-    // Repeated states collapse; a full buffer keeps the newest states.
+    // Repeated states collapse.
     frame.stateCount=2;frame.states[0]=mouseRight;frame.states[1]=mouseRight;
     states.add(frame);assert(states.count==1);
-    for(unsigned i=0;i<ButtonStates::capacity+5;++i){frame.stateCount=1;frame.states[0]=static_cast<std::uint8_t>(i%2?mouseLeft:0);states.add(frame);}
-    assert(states.count==ButtonStates::capacity&&states.pending[states.count-1]==0&&states.pending[states.count-2]==mouseLeft);
+    // A full buffer that the queue keeps refusing: the oldest press and release
+    // stay first in line and the final state is the newest one.
+    states.reset();
+    for(unsigned i=0;i<ButtonStates::capacity+7;++i){frame.stateCount=1;frame.states[0]=static_cast<std::uint8_t>(i%2?0:mouseLeft);states.add(frame);}
+    assert(states.count<=ButtonStates::capacity&&states.pending[0]==mouseLeft&&states.pending[1]==0);
+    assert(states.pending[states.count-1]==mouseLeft);
+    frame.states[0]=mouseRight|mouseLeft;states.add(frame);
+    assert(states.pending[0]==mouseLeft&&states.pending[states.count-1]==(mouseRight|mouseLeft));
+    for(unsigned i=1;i<states.count;++i)assert(states.pending[i]!=states.pending[i-1]);
+    std::uint8_t last=0;n=0;
+    states.drain([&](std::uint8_t s){if(n++==0)assert(s==mouseLeft);last=s;return true;});
+    assert(!states.count&&last==(mouseRight|mouseLeft)&&states.current==last);
     states.reset();assert(!states.count&&!states.current);
 }
 

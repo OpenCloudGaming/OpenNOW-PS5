@@ -191,8 +191,14 @@ struct ButtonStates {
         for(unsigned i=0;i<frame.stateCount;++i) {
             const auto state=frame.states[i];
             if(count&&pending[count-1]==state)continue;
-            // Full: the oldest waiting intermediate state gives way.
-            if(count==capacity){for(unsigned j=1;j<count;++j)pending[j-1]=pending[j];--count;}
+            // Full: the newest waiting state takes the new value, so the oldest
+            // transitions (the ones being retried) are never dropped and the
+            // final state stays right; only the newest intermediate state merges.
+            if(count==capacity) {
+                if(pending[count-2]==state)--count;
+                else pending[count-1]=state;
+                continue;
+            }
             pending[count++]=state;
         }
     }
