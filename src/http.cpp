@@ -123,6 +123,11 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     if (!std::strcmp(method,"DELETE")) curl_easy_setopt(easy,CURLOPT_CUSTOMREQUEST,"DELETE");
     const CURLcode result = headersOk ? curl_easy_perform(easy) : CURLE_OUT_OF_MEMORY;
     long status=0; curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&status);
+    double pretransfer=0,firstByte=0;
+    unsigned roundTripMs=0;
+    if(result==CURLE_OK&&curl_easy_getinfo(easy,CURLINFO_PRETRANSFER_TIME,&pretransfer)==CURLE_OK&&
+       curl_easy_getinfo(easy,CURLINFO_STARTTRANSFER_TIME,&firstByte)==CURLE_OK&&firstByte>=pretransfer&&firstByte-pretransfer<60.0)
+        roundTripMs=static_cast<unsigned>((firstByte-pretransfer)*1000.0+0.5);
 #ifdef OPENNOW_PS5
     if (result!=CURLE_OK) {
         long osError=0;curl_easy_getinfo(easy,CURLINFO_OS_ERRNO,&osError);
@@ -135,6 +140,6 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     // curl duplicates header strings; clear the bearer before freeing its list.
     for (auto* h=headers; h; h=h->next) if (h->data) secureErase(h->data,std::strlen(h->data));
     curl_slist_free_all(headers); secureErase(authorization,sizeof(authorization));
-    return {status,self.buffer_,self.size_,result == CURLE_OK ? nullptr : (self.error_[0] ? self.error_ : curl_easy_strerror(result))};
+    return {status,self.buffer_,self.size_,result == CURLE_OK ? nullptr : (self.error_[0] ? self.error_ : curl_easy_strerror(result)),roundTripMs};
 }
 }

@@ -44,7 +44,12 @@ extern "C" CURLcode curl_easy_perform(CURL*) {
     return CURLE_OK;
 }
 extern "C" CURLcode curl_easy_getinfo(CURL*,CURLINFO info,...) {
-    va_list args;va_start(args,info);*va_arg(args,long*)=200;va_end(args);return CURLE_OK;
+    va_list args;va_start(args,info);
+    if(info==CURLINFO_PRETRANSFER_TIME)*va_arg(args,double*)=0.120;
+    else if(info==CURLINFO_STARTTRANSFER_TIME)*va_arg(args,double*)=0.1384;
+    else if((info&CURLINFO_TYPEMASK)==CURLINFO_DOUBLE)*va_arg(args,double*)=0;
+    else *va_arg(args,long*)=200;
+    va_end(args);return CURLE_OK;
 }
 #if defined(__clang__)
 #pragma clang diagnostic pop
@@ -60,7 +65,7 @@ int main() {
             headers["x-device-id"]=="synthetic-device"&&strings[CURLOPT_USERAGENT]==chrome;
     };
     reset();auto result=opennow::Http::request(&http,"PUT","https://test.geforcenow.com/v2/session/test","{\"action\":2}","synthetic-token","synthetic-device");
-    assert(!result.error);
+    assert(!result.error&&result.roundTripMs==18);
     assert(strings[CURLOPT_CUSTOMREQUEST]=="PUT"&&strings[CURLOPT_POSTFIELDS]=="{\"action\":2}"&&bodyLength==12);
     assert(headers["Content-Type"]=="text/plain");
     assert(headers["Authorization"]=="GFNJWT synthetic-token");

@@ -19,6 +19,8 @@ inline bool validRegionName(const char* name) noexcept {
 }
 struct NetworkView {
     char names[maxRegions][regionNameSize]{};
+    // Best HTTPS round trip to each region, in ms; 0 when not measured or unreachable.
+    unsigned latencyMs[maxRegions]{};
     unsigned count=0;
     char preferred[regionNameSize]{};
     char endpoint[272]{};

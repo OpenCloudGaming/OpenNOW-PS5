@@ -1138,10 +1138,14 @@ void networkPane(Canvas& c, const Model& m) {
     float y=rowsTop;
     rowFrame(c,m,rowsX,y,rowsW,90,m.settingsContent&&m.settingsRow==0);
     rowText(c,rowsX,y,90,"Server region","Left / right to choose. Saved for the next session.");
-    valuePill(c,rowsX+rowsW-22,y+45,*n.preferred?n.preferred:"Automatic (NVIDIA)",false);
+    char region[regionNameSize+24];
+    std::snprintf(region,sizeof(region),"%s",*n.preferred?n.preferred:"Automatic (NVIDIA)");
+    for(unsigned i=0;i<n.count&&i<maxRegions;++i)
+        if(*n.preferred&&!std::strcmp(n.names[i],n.preferred)&&n.latencyMs[i])std::snprintf(region,sizeof(region),"%s \xC2\xB7 %u ms",n.preferred,n.latencyMs[i]);
+    valuePill(c,rowsX+rowsW-22,y+45,region,false);
     y+=94;
     rowFrame(c,m,rowsX,y,rowsW,84,m.settingsContent&&m.settingsRow==1);
-    rowText(c,rowsX,y,84,"Refresh regions","Reload the regions currently offered by NVIDIA.");
+    rowText(c,rowsX,y,84,"Refresh regions","Reload NVIDIA's regions and time one request to each. Takes a few seconds.");
     valuePill(c,rowsX+rowsW-22,y+42,"Refresh",false,!n.saving);
     y+=96;
     eyebrow(c,rowsX+22,y+16,"Regional endpoint",muted,13);
@@ -1150,7 +1154,7 @@ void networkPane(Canvas& c, const Model& m) {
     eyebrow(c,rowsX+22,y+16,"Last allocated streaming server",muted,13);
     fitted(c,Face::mono,18,rowsX+22,y+47,*n.server?n.server:"Not allocated yet",rowsW-44,face);
     y+=86;
-    drawWrapped(c,Face::semibold,17,rowsX+22,y,26,"Automatic uses NVIDIA's routing. A resumed session keeps its existing server. The allocated server can differ from the regional endpoint; no latency measurement is available here.",rowsW-44,3,muted);
+    drawWrapped(c,Face::semibold,17,rowsX+22,y,26,"Automatic uses NVIDIA's routing. A resumed session keeps its existing server. The allocated server can differ from the regional endpoint. Latency is the time for one HTTPS request to the region, not to the streaming server.",rowsW-44,3,muted);
     y+=98;
     if(n.saving)label(c,Face::semibold,17,rowsX+22,y,"Saving region...",muted);
     else if(n.saveError)label(c,Face::semibold,17,rowsX+22,y,"Could not save the region. The previous preference is still in use.",coral);
