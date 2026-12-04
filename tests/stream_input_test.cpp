@@ -526,6 +526,14 @@ void physicalScenarios() {
     assert(forward.update(now,queue)==1&&queue.take(e,false)&&e.key.vk==0x42);
     forward.reset();queue.clear();
     assert(forward.update(now,queue)==2);
+    // Backslash held on two keyboards (ANSI 0x31, ISO 0x32): one press, released when both are up.
+    forward.reset();queue.clear();
+    now=KeyboardState{};now.connected=true;now.keys.set(0x31);now.keys.set(0x32);
+    assert(forward.update(now,queue)==1&&queue.take(e,false)&&e.down&&e.key.scan==0x2b);
+    now.keys.reset(0x31);
+    assert(forward.update(now,queue)==0);
+    now.keys.reset(0x32);
+    assert(forward.update(now,queue)==1&&queue.take(e,false)&&!e.down&&e.key.scan==0x2b);
 }
 
 void azertyScenarios() {

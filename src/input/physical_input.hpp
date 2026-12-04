@@ -197,8 +197,12 @@ struct KeyboardForwarder {
         return f;
     }
     // Returns how many events were queued.
-    unsigned update(const KeyboardState& now,InputQueue& queue) noexcept {
+    unsigned update(KeyboardState now,InputQueue& queue) noexcept {
         unsigned queued=0;
+        // The ANSI backslash (0x31) and the ISO key beside Enter (0x32) are the
+        // same Windows key: track them as one, so releasing one of two held
+        // copies does not release the key the game still sees held.
+        if(now.keys.test(0x32)){now.keys.reset(0x32);now.keys.set(0x31);}
         const std::uint8_t mods=now.connected?now.modifiers:0;
         // Releases first, so a quick tap of a different key never overlaps.
         for(unsigned u=4;u<256;++u)if(sent.test(u)&&!(now.connected&&now.keys.test(u))) {

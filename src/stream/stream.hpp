@@ -73,8 +73,9 @@ private:
  std::uint64_t nextQos_=0;
  video::ShortCapture capture_;
  KeyStroke heldKey_{};
- // Physical keyboard keys the cloud PC holds down: up to 16 keys and 8 modifiers.
- KeyStroke physicalKeys_[24]{};
+ // Physical keyboard keys the cloud PC holds down: 16 keys on each of the four
+ // merged keyboard ports, and 8 modifiers.
+ KeyStroke physicalKeys_[4*16+8]{};
  unsigned physicalHeld_=0;
  bool keyHeld_=false;
  std::uint8_t mouseHeld_=0;
