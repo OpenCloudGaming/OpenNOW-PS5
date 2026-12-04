@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cstdio>
 #include "gfn.hpp"
 #include "region.hpp"
 #include "stream/stream_settings.hpp"
@@ -65,6 +66,9 @@ public:
     const CloudView& library() const {return library_;}
     const Session& session() const {return session_;}
     bool recoveryRequired() const {return recoveryBlocked_;}
+    // The GeForce NOW keyboardLayout id the next session asks for (en-US_qwerty, fr-FR...).
+    void setKeyboardLayout(const char* layout) noexcept {std::snprintf(keyboardLayout_,sizeof(keyboardLayout_),"%s",layout&&*layout?layout:"en-US_qwerty");}
+    const char* keyboardLayout() const noexcept {return keyboardLayout_;}
 private:
     void fail(const char*) noexcept;
     void failLaunch(const char*) noexcept;
@@ -85,6 +89,7 @@ private:
     char base_[512]{},vpc_[128]{},search_[128]{};
     char allocationBase_[512]{},regionOrigins_[maxRegions][272]{};
     char controlBase_[512]{};
+    char keyboardLayout_[32]="en-US_qwerty";
     RemoteSeat remote_{};
     char remoteIds_[32][128]{};
     unsigned remoteCount_=0,pollFailures_=0,resumePolls_=0,unusableReadyPolls_=0;

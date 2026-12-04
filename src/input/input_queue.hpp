@@ -8,7 +8,7 @@ namespace opennow {
 enum : std::uint8_t { modifierShift=1, modifierCtrl=2, modifierAlt=4 };
 struct KeyStroke { std::uint16_t vk=0, scan=0; std::uint8_t modifiers=0; };
 struct InputEvent {
-    enum class Kind : std::uint8_t { move, wheel, button, key, cancel } kind=Kind::move;
+    enum class Kind : std::uint8_t { move, wheel, button, key, cancel, keyState } kind=Kind::move;
     int dx=0, dy=0;
     std::uint8_t button=0;
     bool down=false;
@@ -47,6 +47,19 @@ public:
     bool key(const KeyStroke& key) noexcept {
         InputEvent e;e.kind=InputEvent::Kind::key;e.key=key;
         return push(e,keyLimit);
+    }
+    // Several strokes queued together, or none (a dead key and its Space).
+    bool keys(const KeyStroke* strokes,unsigned count) noexcept {
+        pthread_mutex_lock(&lock_);
+        const bool ok=count_+count<=keyLimit;
+        if(ok)for(unsigned i=0;i<count;++i){InputEvent e;e.kind=InputEvent::Kind::key;e.key=strokes[i];append(e);}
+        pthread_mutex_unlock(&lock_);
+        return ok;
+    }
+    // A physical key's press or release, sent as is (no automatic release).
+    bool keyState(const KeyStroke& key,bool down) noexcept {
+        InputEvent e;e.kind=InputEvent::Kind::keyState;e.key=key;e.down=down;
+        return push(e,capacity);
     }
     void cancel() noexcept {pthread_mutex_lock(&lock_);head_=count_=0;cancelled_=true;pthread_mutex_unlock(&lock_);}
     bool takeCancel() noexcept {
