@@ -139,6 +139,21 @@ int main() {
     const int notifications=::inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
     assert(notifications>=0);
     const int watch=::inotify_add_watch(notifications,root,IN_ALL_EVENTS);
+    // Drained between test groups so the kernel queue cannot overflow; account.bin must never be touched.
+    const auto drainNotifications=[&] {
+        alignas(inotify_event) char events[16384];
+        for(;;) {
+            const auto size=::read(notifications,events,sizeof(events));
+            if(size<0){assert(errno==EAGAIN);break;}
+            assert(size>0);
+            for(std::size_t offset=0;offset<static_cast<std::size_t>(size);) {
+                const auto* event=reinterpret_cast<const inotify_event*>(events+offset);
+                assert(!(event->mask&IN_Q_OVERFLOW));
+                assert(!event->len||std::strcmp(event->name,"account.bin")!=0);
+                offset+=sizeof(inotify_event)+event->len;
+            }
+        }
+    };
     assert(watch>=0);
 #endif
 
@@ -242,6 +257,9 @@ int main() {
         writeRaw(path,current(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
     }
     for(const auto& valid:{v1,v2,v3,v4,v5,v6}) {
+#ifdef __linux__
+        drainNotifications();
+#endif
         for(std::size_t size=0;size<valid.size();++size)
             assertCorrupt(path,Bytes(valid.begin(),valid.begin()+size));
         auto bytes=valid;
@@ -393,18 +411,7 @@ int main() {
     assert(::rmdir(path.c_str())==0);
 
 #ifdef __linux__
-    alignas(inotify_event) char events[16384];
-    for(;;) {
-        const auto size=::read(notifications,events,sizeof(events));
-        if(size<0){assert(errno==EAGAIN);break;}
-        assert(size>0);
-        for(std::size_t offset=0;offset<static_cast<std::size_t>(size);) {
-            const auto* event=reinterpret_cast<const inotify_event*>(events+offset);
-            assert(!(event->mask&IN_Q_OVERFLOW));
-            assert(!event->len||std::strcmp(event->name,"account.bin")!=0);
-            offset+=sizeof(inotify_event)+event->len;
-        }
-    }
+    drainNotifications();
     assert(::inotify_rm_watch(notifications,watch)==0);
     assert(::close(notifications)==0);
 #endif
