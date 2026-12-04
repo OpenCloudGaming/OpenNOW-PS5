@@ -345,7 +345,7 @@ static void regionTests() {
  assert(!std::strcmp(client.network().endpoint,"https://east.geforcenow.com/"));
  assert(mock.trusted.back()=="https://east.geforcenow.com/");
  {
-  // Each region is timed once; failures and unknown timings stay unmeasured, and a refresh clears old results.
+  // Each region is timed once; failures and unknown timings stay unmeasured.
   mock.roundTrips["https://west.geforcenow.com/v2/serverInfo"]=42;mock.roundTrips["https://east.geforcenow.com/v2/serverInfo"]=17;
   assert(client.measureRegions("fixture-jwt","fixture-device")==2&&client.network().latencyMs[0]==42&&client.network().latencyMs[1]==17);
   mock.infoStatuses["https://east.geforcenow.com/v2/serverInfo"]=503;mock.roundTrips["https://west.geforcenow.com/v2/serverInfo"]=0;
@@ -353,7 +353,11 @@ static void regionTests() {
   mock.infoStatuses.clear();mock.roundTrips.clear();
   mock.rejectTrust=true;assert(client.measureRegions("fixture-jwt","fixture-device")==0);mock.rejectTrust=false;
   mock.roundTrips["https://east.geforcenow.com/v2/serverInfo"]=17;assert(client.measureRegions("fixture-jwt","fixture-device")==1);
-  assert(client.refreshRegions("fixture-jwt","fixture-device")&&!client.network().latencyMs[1]);mock.roundTrips.clear();
+  // Selecting a region rediscovers the list; unchanged regions keep their measurement, moved ones lose it.
+  assert(client.selectRegion("west")&&client.refreshRegions("fixture-jwt","fixture-device")&&client.network().latencyMs[1]==17);
+  const char* before=mock.serverInfo;std::string moved=before;moved.replace(moved.find("https://east.geforcenow.com/"),28,"https://east2.geforcenow.com/");mock.serverInfo=moved.c_str();
+  assert(client.refreshRegions("fixture-jwt","fixture-device")&&!client.network().latencyMs[1]);
+  mock.serverInfo=before;assert(client.selectRegion("east")&&client.refreshRegions("fixture-jwt","fixture-device"));mock.roundTrips.clear();
  }
  client.launch("fixture-jwt","fixture-device",1);
  assert(mock.urls.back().starts_with("https://east.geforcenow.com/v2/session?"));

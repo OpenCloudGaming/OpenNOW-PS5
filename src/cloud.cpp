@@ -399,9 +399,13 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
         parseRegions(info.p,regions);
     }
     copy(base_,discoveredBase);copy(vpc_,discoveredVpc);
+    // Selecting a region rediscovers the list: keep a measurement while its region keeps the same name and origin.
+    unsigned latency[maxRegions]{};
+    for(unsigned i=0;i<regions.count;++i)for(unsigned j=0;j<network_.count&&j<maxRegions;++j)
+        if(!std::strcmp(regions.names[i],network_.names[j])&&!std::strcmp(regions.origins[i],regionOrigins_[j])){latency[i]=network_.latencyMs[j];break;}
     network_.count=regions.count;network_.error[0]=0;
     for(unsigned i=0;i<regions.count;++i){copy(network_.names[i],regions.names[i]);copy(regionOrigins_[i],regions.origins[i]);}
-    for(auto& latency:network_.latencyMs)latency=0;
+    for(unsigned i=0;i<maxRegions;++i)network_.latencyMs[i]=latency[i];
     if(!*network_.preferred)cloudControlOrigin(base_,network_.endpoint,sizeof(network_.endpoint));
     return true;
 }
