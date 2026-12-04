@@ -64,7 +64,9 @@ bool Stream::start(const Session& s,const char* device) {
  if(!initial.assembler_ready){fail("Video assembler initialization failed");release();return false;}
  peer_connection_onicecandidate(pc_,ice);peer_connection_oniceconnectionstatechange(pc_,state);peer_connection_ondatachannel(pc_,dataMessage,dataOpen,dataClose);
  auto q=url.find('?');if(q!=std::string::npos)url.resize(q);while(url.size()&&url.back()=='/')url.pop_back();if(url.size()<8||url.substr(url.size()-8)!="/sign_in")url+="/sign_in";
- url+="?peer_id="+queryComponent(name_)+"&version=2&peer_role=1&pairing_id="+queryComponent(s.id);
+ // Signaling 3.0, as the OpenNOW desktop client and the web client register.
+ url+="?peer_id="+queryComponent(name_)+"&version=3.0&peer_role=1&pairing_id="+queryComponent(s.id);
+ if(s.signalingReconnect)url+="&reconnect=1";
  ws_=new WebSocketClient(url);ws_->set_custom_headers({"Origin: https://play.geforcenow.com",std::string("Sec-WebSocket-Protocol: x-nv-sessionid.")+s.id,"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"});ws_->set_on_message([this](const std::string& m){message(m);});
  const char* route="none";
  switch(s.signalingSource){
@@ -74,7 +76,7 @@ bool Stream::start(const Session& s,const char* device) {
  case SignalingSource::alternateConnection:route="alternate";break;
  case SignalingSource::sessionControl:route="control";break;
  }
- char diagnostic[192];std::snprintf(diagnostic,sizeof(diagnostic),"SIGNALING route=%s",route);opennow_media_note(diagnostic);
+ char diagnostic[192];std::snprintf(diagnostic,sizeof(diagnostic),"SIGNALING route=%s%s",route,s.signalingReconnect?" reconnect=1":"");opennow_media_note(diagnostic);
  if(!ws_->connect()){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
  peerInfo();std::snprintf(status_,sizeof(status_),"Waiting for NVIDIA stream offer");return true;
 }
@@ -110,7 +112,7 @@ void Stream::remoteCandidate(std::string candidate){
  }
  if(peer_connection_add_ice_candidate(pc_,candidate.data())<0)fail("Could not add remote ICE candidate");
 }
-void Stream::peerInfo(){auto* root=cJSON_CreateObject();cJSON_AddNumberToObject(root,"ackid",++ack_);auto* info=cJSON_AddObjectToObject(root,"peer_info");cJSON_AddStringToObject(info,"browser","Chrome");cJSON_AddStringToObject(info,"browserVersion","131");cJSON_AddBoolToObject(info,"connected",true);cJSON_AddNumberToObject(info,"id",peerId_);cJSON_AddStringToObject(info,"name",name_.c_str());cJSON_AddNumberToObject(info,"peerRole",0);const auto resolution=std::to_string(settings_.width)+"x"+std::to_string(settings_.height);cJSON_AddStringToObject(info,"resolution",resolution.c_str());cJSON_AddNumberToObject(info,"version",2);send(root);cJSON_Delete(root);}
+void Stream::peerInfo(){auto* root=cJSON_CreateObject();cJSON_AddNumberToObject(root,"ackid",++ack_);auto* info=cJSON_AddObjectToObject(root,"peer_info");cJSON_AddStringToObject(info,"browser","Chrome");cJSON_AddStringToObject(info,"browserVersion","131.0.0.0");cJSON_AddBoolToObject(info,"connected",true);cJSON_AddNumberToObject(info,"id",peerId_);cJSON_AddStringToObject(info,"name",name_.c_str());cJSON_AddNumberToObject(info,"peer_role",1);const auto resolution=std::to_string(settings_.width)+"x"+std::to_string(settings_.height);cJSON_AddStringToObject(info,"resolution",resolution.c_str());cJSON_AddNumberToObject(info,"version",3);cJSON_AddStringToObject(info,"signalingVersion","3.0");send(root);cJSON_Delete(root);}
 void Stream::message(const std::string& message) {
  if(failed_||!pc_)return;
  if(message.size()>65536){fail("Signaling message exceeds size limit");return;}
