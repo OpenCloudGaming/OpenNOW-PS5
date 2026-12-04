@@ -104,33 +104,12 @@ constexpr KeyCode keyFor(std::uint8_t usage) noexcept {
 constexpr KeyCode modifierKeys[8]={{0xa2,0x1d},{0xa0,0x2a},{0xa4,0x38},{0x5b,0x15b},
                                    {0xa3,0x11d},{0xa1,0x36},{0xa5,0x138},{0x5c,0x15c}};
 
-// The GeForce NOW keyboardLayout the session asks for. PS5 system language
-// ids (SCE_SYSTEM_PARAM_LANG_*) select the matching Windows layout; the
-// keyboard itself does not report its layout over USB.
+// The GeForce NOW keyboardLayout the session asks for, from the PS5 system
+// language (SCE_SYSTEM_PARAM_LANG_*): the keyboard itself does not report its
+// layout over USB. Only layouts the on-screen keyboard can also type are
+// requested (StreamKeyboard::azertyKey); every other language keeps US QWERTY.
 constexpr const char* layoutForLanguage(int language) noexcept {
-    switch(language) {
-    case 2: return "fr-FR";          // French (France); Canadian French boards are QWERTY
-    case 3: return "es-ES_tradnl";
-    case 4: return "de-DE";
-    case 5: return "it-IT";
-    case 7: return "pt-PT";
-    case 8: return "ru-RU";
-    case 9: return "ko-KR";
-    case 10: return "zh-TW";
-    case 11: return "zh-CN";
-    case 12: return "fi-FI";
-    case 13: return "sv-SE";
-    case 14: return "da-DK";
-    case 15: return "nb-NO";
-    case 16: return "pl-PL";
-    case 17: return "pt-BR";
-    case 18: return "en-GB";
-    case 19: return "tr-TR";
-    case 20: return "es-MX";
-    case 30: return "uk-UA";
-    case 0: return "ja-106";
-    default: return "en-US_qwerty";
-    }
+    return language==2?"fr-FR":"en-US_qwerty";   // 2 is French (France); Canadian French boards are QWERTY
 }
 // Layouts whose right Alt is AltGr: keys typed with it carry Ctrl+Alt, as
 // Windows reports AltGr.
@@ -140,7 +119,15 @@ inline bool altGrLayout(const char* layout) noexcept {
 }
 
 struct KeyboardState { bool connected=false; std::uint8_t modifiers=0; std::bitset<256> keys; };
-struct MouseFrame { int dx=0, dy=0, wheel=0; std::uint8_t buttons=0; bool seen=false; };
+// Motion and wheel summed over a read; button states in timestamp order, so
+// a click that starts and ends between two frames still reaches the game.
+struct MouseFrame {
+    int dx=0, dy=0, wheel=0;
+    std::uint8_t buttons=0;
+    bool seen=false;
+    unsigned stateCount=0;
+    std::uint8_t states[mouseRecords]{};
+};
 
 inline std::uint32_t read32(const std::uint8_t* p) noexcept {std::uint32_t v;std::memcpy(&v,p,4);return v;}
 inline std::int32_t reads32(const std::uint8_t* p) noexcept {std::int32_t v;std::memcpy(&v,p,4);return v;}
@@ -162,14 +149,30 @@ inline KeyboardState parseKeyboard(const std::uint8_t* state) noexcept {
     return out;
 }
 
-// Motion and wheel are the sum of the records; buttons those of the newest.
+// Records are put in timestamp order (the system's order is not established).
+// A disconnected record counts as no button held, so losing a mouse mid-drag
+// releases its buttons.
 inline MouseFrame parseMouse(const std::uint8_t* records,int count,std::uint64_t& newest) noexcept {
     MouseFrame out;
+    if(count<0)count=0;
+    if(count>static_cast<int>(mouseRecords))count=static_cast<int>(mouseRecords);
+    unsigned order[mouseRecords];
+    unsigned n=0;
     for(int i=0;i<count;++i) {
         const std::uint8_t* r=records+static_cast<std::size_t>(i)*mouseRecordSize;
-        if(!r[8])continue;
-        out.dx+=reads32(r+16);out.dy+=reads32(r+20);out.wheel+=reads32(r+24);
-        if(read64(r)>=newest){newest=read64(r);out.buttons=static_cast<std::uint8_t>(read32(r+12)&(mouseLeft|mouseRight|mouseMiddle));out.seen=true;}
+        unsigned at=n++;
+        while(at&&read64(records+static_cast<std::size_t>(order[at-1])*mouseRecordSize)>read64(r)){order[at]=order[at-1];--at;}
+        order[at]=static_cast<unsigned>(i);
+    }
+    for(unsigned k=0;k<n;++k) {
+        const std::uint8_t* r=records+static_cast<std::size_t>(order[k])*mouseRecordSize;
+        const bool connected=r[8]!=0;
+        if(connected){out.dx+=reads32(r+16);out.dy+=reads32(r+20);out.wheel+=reads32(r+24);}
+        if(read64(r)<newest)continue;
+        newest=read64(r);
+        const auto buttons=connected?static_cast<std::uint8_t>(read32(r+12)&(mouseLeft|mouseRight|mouseMiddle)):std::uint8_t(0);
+        if(!out.stateCount||out.states[out.stateCount-1]!=buttons)out.states[out.stateCount++]=buttons;
+        out.buttons=buttons;out.seen=true;
     }
     return out;
 }

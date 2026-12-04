@@ -770,6 +770,15 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if((pointer.wheelX||pointer.wheelY)&&inputQueue.wheel(pointer.wheelX,pointer.wheelY))launcher.wheelSent(now);
     // A USB or Bluetooth keyboard and mouse go to the game next to the DualSense, while streaming only.
     static std::uint8_t physicalButtons=0;
+    const auto sendButtons=[&]{
+        const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left||(physicalButtons&opennow::physical::mouseLeft))?1U<<1:0U)|
+                              ((physicalButtons&opennow::physical::mouseMiddle)?1U<<2:0U)|
+                              ((touchMouse.held==opennow::TouchMouse::right||pointer.right||(physicalButtons&opennow::physical::mouseRight))?1U<<3:0U);
+        for(const std::uint8_t b:{std::uint8_t(1),std::uint8_t(2),std::uint8_t(3)}) {
+            const unsigned bit=1U<<b;
+            if(((wanted^sentMouse)&bit)&&inputQueue.button(b,(wanted&bit)!=0))sentMouse^=bit;
+        }
+    };
 #ifndef OPENNOW_HOST_PREVIEW
     {
         static unsigned long long nextOpen=0;
@@ -787,20 +796,15 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             if(haveMouse) {
                 inputQueue.move(mouse.dx,mouse.dy);
                 if(mouse.wheel)(void)inputQueue.wheel(0,std::clamp(mouse.wheel,-273,273)*120);
-                if(mouse.seen)physicalButtons=mouse.buttons;
+                // Each state in order: a press and release read together stay a click.
+                for(unsigned i=0;i<mouse.stateCount;++i){physicalButtons=mouse.states[i];sendButtons();}
             }
         } else {
             physicalKeys.reset();physicalButtons=0;
         }
     }
 #endif
-    const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left||(physicalButtons&opennow::physical::mouseLeft))?1U<<1:0U)|
-                          ((physicalButtons&opennow::physical::mouseMiddle)?1U<<2:0U)|
-                          ((touchMouse.held==opennow::TouchMouse::right||pointer.right||(physicalButtons&opennow::physical::mouseRight))?1U<<3:0U);
-    for(const std::uint8_t b:{std::uint8_t(1),std::uint8_t(2),std::uint8_t(3)}) {
-        const unsigned bit=1U<<b;
-        if(((wanted^sentMouse)&bit)&&inputQueue.button(b,(wanted&bit)!=0))sentMouse^=bit;
-    }
+    sendButtons();
     pthread_mutex_lock(&viewMutex);publishedPad=gamePad;pthread_mutex_unlock(&viewMutex);
     const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen});};
     Screen screen=screenNow();
@@ -1227,6 +1231,7 @@ int main(int argc,char** argv) {
         int language=-1;
         if(sceSystemServiceParamGetInt(1,&language)==0)keyboardLayout=opennow::physical::layoutForLanguage(language);
         physicalKeys.altGr=opennow::physical::altGrLayout(keyboardLayout);
+        keyboard.azerty=std::strcmp(keyboardLayout,"fr-FR")==0;
         char note[96];std::snprintf(note,sizeof(note),"INPUT system language=%d keyboardLayout=%s",language,keyboardLayout);
         opennow_media_note(note);
     }

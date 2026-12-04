@@ -35,6 +35,9 @@ struct StreamKeyboard {
     static constexpr unsigned count=sizeof(keys)/sizeof(keys[0]);
     static constexpr unsigned rowStart[rows+1]={0,14,28,41,53,count};
     static constexpr unsigned backspaceKey=13, spaceKey=56;
+    // The cloud session's Windows layout is French AZERTY (fr-FR): keys are
+    // sent at the physical place that types the displayed character there.
+    bool azerty=false;
     bool open=false, shift=false, caps=false, ctrl=false, alt=false;
     unsigned selected=0;
 
@@ -83,10 +86,76 @@ struct StreamKeyboard {
         case Action::alt: alt=!alt;return true;
         default: break;
         }
-        const std::uint8_t modifiers=(upper(k)?modifierShift:0)|(ctrl?modifierCtrl:0)|(alt?modifierAlt:0);
-        if(!queue.key({k.vk,k.scan,modifiers}))return false;
+        const std::uint8_t latched=(ctrl?modifierCtrl:0)|(alt?modifierAlt:0);
+        const char* text=label(index);
+        AzertyKey french;
+        if(azerty&&k.action==Action::type&&text[0]&&!text[1]&&azertyKey(text[0],french)) {
+            if(!queue.key({french.vk,french.scan,static_cast<std::uint8_t>(french.modifiers|latched)}))return false;
+            // A dead key (` or ~) is followed by Space to type the character itself.
+            if(french.dead)(void)queue.key({0x20,0x39,0});
+        } else {
+            const std::uint8_t modifiers=(upper(k)?modifierShift:0)|latched;
+            if(!queue.key({k.vk,k.scan,modifiers}))return false;
+        }
         shift=ctrl=alt=false;
         return true;
+    }
+
+    struct AzertyKey { std::uint16_t vk=0, scan=0; std::uint8_t modifiers=0; bool dead=false; };
+    // The US-position key (virtual key and scan code) that types c on the
+    // Windows French keyboard (KBDFR); AltGr is sent as Ctrl+Alt.
+    static constexpr bool azertyKey(char c,AzertyKey& out) noexcept {
+        constexpr std::uint8_t altGr=modifierCtrl|modifierAlt;
+        constexpr std::uint8_t letterScan[26]={0x1e,0x30,0x2e,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
+                                               0x31,0x18,0x19,0x10,0x13,0x1f,0x14,0x16,0x2f,0x11,0x2d,0x15,0x2c};
+        const auto letter=[&](char us,std::uint8_t modifiers){out={static_cast<std::uint16_t>(0x41+us-'a'),letterScan[us-'a'],modifiers,false};};
+        const auto digit=[&](char d,std::uint8_t modifiers,bool dead=false){
+            out={static_cast<std::uint16_t>(d),static_cast<std::uint16_t>(d=='0'?0x0b:0x02+d-'1'),modifiers,dead};};
+        const auto at=[&](std::uint16_t vk,std::uint16_t scan,std::uint8_t modifiers){out={vk,scan,modifiers,false};};
+        if((c>='a'&&c<='z')||(c>='A'&&c<='Z')) {
+            const bool capital=c<='Z';
+            char lower=static_cast<char>(capital?c-'A'+'a':c);
+            const std::uint8_t modifiers=capital?modifierShift:0;
+            if(lower=='m'){at(0xba,0x27,modifiers);return true;}
+            lower=lower=='a'?'q':lower=='q'?'a':lower=='z'?'w':lower=='w'?'z':lower;
+            letter(lower,modifiers);return true;
+        }
+        if(c>='0'&&c<='9'){digit(c,modifierShift);return true;}
+        switch(c) {
+        case '&': digit('1',0);return true;
+        case '"': digit('3',0);return true;
+        case '\'': digit('4',0);return true;
+        case '(': digit('5',0);return true;
+        case '-': digit('6',0);return true;
+        case '_': digit('8',0);return true;
+        case '~': digit('2',altGr,true);return true;
+        case '#': digit('3',altGr);return true;
+        case '{': digit('4',altGr);return true;
+        case '[': digit('5',altGr);return true;
+        case '|': digit('6',altGr);return true;
+        case '`': digit('7',altGr,true);return true;
+        case '\\': digit('8',altGr);return true;
+        case '^': digit('9',altGr);return true;
+        case '@': digit('0',altGr);return true;
+        case ')': at(0xbd,0x0c,0);return true;
+        case ']': at(0xbd,0x0c,altGr);return true;
+        case '=': at(0xbb,0x0d,0);return true;
+        case '+': at(0xbb,0x0d,modifierShift);return true;
+        case '}': at(0xbb,0x0d,altGr);return true;
+        case '$': at(0xdd,0x1b,0);return true;
+        case '%': at(0xde,0x28,modifierShift);return true;
+        case '*': at(0xdc,0x2b,0);return true;
+        case ',': at(0x4d,0x32,0);return true;
+        case '?': at(0x4d,0x32,modifierShift);return true;
+        case ';': at(0xbc,0x33,0);return true;
+        case '.': at(0xbc,0x33,modifierShift);return true;
+        case ':': at(0xbe,0x34,0);return true;
+        case '/': at(0xbe,0x34,modifierShift);return true;
+        case '!': at(0xbf,0x35,0);return true;
+        case '<': at(0xe2,0x56,0);return true;
+        case '>': at(0xe2,0x56,modifierShift);return true;
+        default: return false;
+        }
     }
 };
 static_assert(StreamKeyboard::keys[StreamKeyboard::backspaceKey].action==StreamKeyboard::Action::backspace);

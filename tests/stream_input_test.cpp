@@ -456,6 +456,7 @@ void physicalScenarios() {
     assert(!std::strcmp(layoutForLanguage(1),"en-US_qwerty"));
     assert(!std::strcmp(layoutForLanguage(22),"en-US_qwerty"));
     assert(!std::strcmp(layoutForLanguage(-1),"en-US_qwerty"));
+    assert(!std::strcmp(layoutForLanguage(4),"en-US_qwerty")&&!std::strcmp(layoutForLanguage(18),"en-US_qwerty"));
     assert(altGrLayout("fr-FR")&&altGrLayout("de-DE")&&!altGrLayout("en-US_qwerty")&&!altGrLayout("ja-106"));
 
     std::uint8_t state[keyboardStateSize]{};
@@ -474,10 +475,22 @@ void physicalScenarios() {
     record(0,20,mouseLeft|8,3,-2,1);record(1,10,mouseRight,4,5,1);
     std::uint64_t newest=0;
     auto frame=parseMouse(records,2,newest);
+    // Records in timestamp order: right (t=10) then left (t=20).
     assert(frame.seen&&frame.dx==7&&frame.dy==3&&frame.wheel==2&&frame.buttons==mouseLeft&&newest==20);
-    records[8]=records[mouseRecordSize+8]=0;
+    assert(frame.stateCount==2&&frame.states[0]==mouseRight&&frame.states[1]==mouseLeft);
+    // A press and release read together keep both states.
+    record(0,30,mouseLeft,0,0,0);record(1,31,0,0,0,0);
     frame=parseMouse(records,2,newest);
-    assert(!frame.seen&&!frame.dx&&!frame.wheel);
+    assert(frame.stateCount==2&&frame.states[0]==mouseLeft&&frame.states[1]==0&&frame.buttons==0&&newest==31);
+    // Records already seen add motion but no button state.
+    record(0,31,mouseLeft,1,1,0);record(1,25,mouseRight,1,1,0);
+    frame=parseMouse(records,2,newest);
+    assert(frame.dx==2&&frame.stateCount==1&&frame.states[0]==mouseLeft);
+    // A disconnected record releases the buttons and adds no motion.
+    record(0,40,mouseLeft,9,9,1);records[8]=0;
+    frame=parseMouse(records,1,newest);
+    assert(frame.seen&&frame.buttons==0&&frame.stateCount==1&&frame.states[0]==0&&!frame.dx&&!frame.wheel);
+    assert(parseMouse(records,-1,newest).stateCount==0);
 
     // Shift+Q down, then Q up while Shift stays, then everything up.
     InputQueue queue;
@@ -515,6 +528,45 @@ void physicalScenarios() {
     assert(forward.update(now,queue)==2);
 }
 
+void azertyScenarios() {
+    using K=opennow::StreamKeyboard;
+    using namespace opennow;
+    // Every character on the on-screen keyboard has a French key, and no two share one.
+    char seen[256][2]{};
+    for(unsigned i=0;i<K::count;++i)for(const char* text:{K::keys[i].label,K::keys[i].shifted}) {
+        if(K::keys[i].action!=K::Action::type||!text[0]||text[1])continue;
+        K::AzertyKey key;
+        assert(K::azertyKey(text[0],key));
+        for(unsigned c=0;c<256;++c)if(seen[c][0]&&c!=static_cast<unsigned char>(text[0])) {
+            K::AzertyKey other;assert(K::azertyKey(static_cast<char>(c),other));
+            assert(other.scan!=key.scan||other.modifiers!=key.modifiers);
+        }
+        seen[static_cast<unsigned char>(text[0])][0]=1;
+    }
+    K::AzertyKey key;
+    assert(K::azertyKey('a',key)&&key.vk==0x51&&key.scan==0x10&&key.modifiers==0);
+    assert(K::azertyKey('Q',key)&&key.vk==0x41&&key.scan==0x1e&&key.modifiers==modifierShift);
+    assert(K::azertyKey('w',key)&&key.scan==0x2c&&K::azertyKey('z',key)&&key.scan==0x11);
+    assert(K::azertyKey('m',key)&&key.vk==0xba&&key.scan==0x27);
+    assert(K::azertyKey('1',key)&&key.vk==0x31&&key.modifiers==modifierShift);
+    assert(K::azertyKey('&',key)&&key.vk==0x31&&key.modifiers==0);
+    assert(K::azertyKey('@',key)&&key.vk==0x30&&key.modifiers==(modifierCtrl|modifierAlt));
+    assert(K::azertyKey(',',key)&&key.vk==0x4d&&key.scan==0x32);
+    assert(!K::azertyKey('\t',key));
+
+    K k;k.show();k.azerty=true;
+    InputQueue queue;InputEvent e;
+    assert(k.press(find("q"),queue)&&queue.take(e,true)&&e.key.vk==0x41&&e.key.modifiers==0);
+    k.press(find("Shift"),queue);
+    assert(k.press(find("2"),queue)&&queue.take(e,true)&&e.key.vk==0x30&&e.key.modifiers==(modifierCtrl|modifierAlt));
+    assert(k.press(find("`"),queue)&&queue.size()==2);
+    assert(queue.take(e,true)&&e.key.vk==0x37&&e.key.modifiers==(modifierCtrl|modifierAlt));
+    assert(queue.take(e,true)&&e.key.vk==0x20&&e.key.modifiers==0);
+    k.press(find("Ctrl"),queue);
+    assert(k.press(find("a"),queue)&&queue.take(e,true)&&e.key.vk==0x51&&e.key.modifiers==modifierCtrl);
+    assert(k.press(find("Enter"),queue)&&queue.take(e,true)&&e.key.vk==0x0d&&e.key.scan==0x1c);
+}
+
 int main() {
     gamepadFixtures();
     gamepadMapping();
@@ -529,4 +581,5 @@ int main() {
     queueScenarios();
     keyboardScenarios();
     physicalScenarios();
+    azertyScenarios();
 }
