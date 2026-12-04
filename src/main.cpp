@@ -451,7 +451,7 @@ void* worker(void*) {
                     else cloud.refreshRegions(login.cloudToken(),id);
                 } else regionSaveError=EBUSY;
             }
-            if(action==21&&idle)cloud.refreshRegions(login.cloudToken(),id);
+            if(action==21&&idle&&cloud.refreshRegions(login.cloudToken(),id))cloud.measureRegions(login.cloudToken(),id);
             if(action==5&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
                 streamFailure[0]=0;rejected[0]=0;
                     resumeAllowed=true;profileSaveFailed=false;

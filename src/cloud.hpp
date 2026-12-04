@@ -58,6 +58,8 @@ public:
     void reset() noexcept;
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;
+    // Times one HTTPS request to each discovered region (bounded to about 12 s in total). Returns the number measured.
+    unsigned measureRegions(const char* jwt,const char* device) noexcept;
     const NetworkView& network() const noexcept {return network_;}
     const CloudView& view() const {return view_;}
     const CloudView& library() const {return library_;}

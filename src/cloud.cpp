@@ -352,6 +352,22 @@ bool Cloud::refreshRegions(const char* jwt,const char* device) noexcept {
     if(!connect(jwt,device,status,true))return false;
     return allocationEndpoint(jwt,device,status);
 }
+unsigned Cloud::measureRegions(const char* jwt,const char* device) noexcept {
+    if(*session_.id||view_.state==CloudState::starting||view_.state==CloudState::queued||view_.state==CloudState::ready)return 0;
+    const std::uint64_t began=monotonicMs();
+    unsigned measured=0;
+    for(unsigned i=0;i<network_.count&&i<maxRegions;++i) {
+        network_.latencyMs[i]=0;
+        if(!began||monotonicMs()-began>12000)continue;
+        if(trust_&&!trust_(context_,regionOrigins_[i]))continue;
+        char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",regionOrigins_[i]);
+        // The request time excludes connection setup, like the desktop client's reused-connection HTTPS ping (OpenNOW#1287).
+        const auto r=request_(context_,"GET",url,nullptr,jwt,device);
+        if(r.error||r.status<200||r.status>=300||!r.roundTripMs)continue;
+        network_.latencyMs[i]=r.roundTripMs;++measured;
+    }
+    return measured;
+}
 bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool refresh) noexcept {
     const auto failTarget=[&](const char* text){network_.endpoint[0]=0;copy(network_.error,text);target.state=CloudState::failed;std::snprintf(target.message,sizeof(target.message),"%s",text);return false;};
     if(*base_&&!refresh)return true;
@@ -383,8 +399,13 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
         parseRegions(info.p,regions);
     }
     copy(base_,discoveredBase);copy(vpc_,discoveredVpc);
+    // Selecting a region rediscovers the list: keep a measurement while its region keeps the same name and origin.
+    unsigned latency[maxRegions]{};
+    for(unsigned i=0;i<regions.count;++i)for(unsigned j=0;j<network_.count&&j<maxRegions;++j)
+        if(!std::strcmp(regions.names[i],network_.names[j])&&!std::strcmp(regions.origins[i],regionOrigins_[j])){latency[i]=network_.latencyMs[j];break;}
     network_.count=regions.count;network_.error[0]=0;
     for(unsigned i=0;i<regions.count;++i){copy(network_.names[i],regions.names[i]);copy(regionOrigins_[i],regions.origins[i]);}
+    for(unsigned i=0;i<maxRegions;++i)network_.latencyMs[i]=latency[i];
     if(!*network_.preferred)cloudControlOrigin(base_,network_.endpoint,sizeof(network_.endpoint));
     return true;
 }

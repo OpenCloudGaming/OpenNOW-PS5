@@ -22,6 +22,8 @@ struct Response {
     char* body = nullptr;
     std::size_t length = 0;
     const char* error = nullptr;
+    // Request sent to first response byte, excluding DNS, TCP and TLS setup; 0 when unknown.
+    unsigned roundTripMs = 0;
 };
 using Request = Response (*)(void*, const char*, const char*, const char*, const char*, const char*);
 // Request(method, URL, form body, bearer token, device ID). Response owned by transport.

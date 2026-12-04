@@ -11,6 +11,7 @@ static Response response(const char* s){return {200,const_cast<char*>(s),std::st
 struct Mock {
  std::map<std::string,const char*> byCursor,listsByUrl,seatByUrl;
  std::map<std::string,long> listStatuses,seatStatuses,infoStatuses;
+ std::map<std::string,unsigned> roundTrips;
  unsigned graphql=0,posts=0,deletes=0,nettests=0,puts=0,lists=0,attempts=0;
  bool reject=false,stopError=false,pollError=false,rejectTrust=false;
  const char* poll=nullptr;std::string body,netBody,catalogBody,putBody,deleteUrl;
@@ -28,7 +29,7 @@ static Response request(void* p,const char* method,const char* url,const char* b
  auto& m=*static_cast<Mock*>(p);
  m.urls.emplace_back(url);
  if(std::strstr(url,"serviceUrls"))return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
- if(std::strstr(url,"serverInfo")){auto r=response(m.serverInfo);if(auto status=m.infoStatuses.find(url);status!=m.infoStatuses.end())r.status=status->second;return r;}
+ if(std::strstr(url,"serverInfo")){auto r=response(m.serverInfo);if(auto status=m.infoStatuses.find(url);status!=m.infoStatuses.end())r.status=status->second;if(auto rtt=m.roundTrips.find(url);rtt!=m.roundTrips.end())r.roundTripMs=rtt->second;return r;}
  if(std::strstr(url,"graphql")){m.catalogBody=body;++m.graphql;
   if(!m.byCursor.empty()){auto* root=cJSON_Parse(body);std::string cursor=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root,"variables"),"cursor")->valuestring;cJSON_Delete(root);
    auto found=m.byCursor.find(cursor);if(found==m.byCursor.end()){auto r=response("{}");r.status=500;return r;}return response(found->second);}
@@ -348,6 +349,21 @@ static void regionTests() {
  assert(mock.urls.back()=="https://east.geforcenow.com/v2/serverInfo");
  assert(!std::strcmp(client.network().endpoint,"https://east.geforcenow.com/"));
  assert(mock.trusted.back()=="https://east.geforcenow.com/");
+ {
+  // Each region is timed once; failures and unknown timings stay unmeasured.
+  mock.roundTrips["https://west.geforcenow.com/v2/serverInfo"]=42;mock.roundTrips["https://east.geforcenow.com/v2/serverInfo"]=17;
+  assert(client.measureRegions("fixture-jwt","fixture-device")==2&&client.network().latencyMs[0]==42&&client.network().latencyMs[1]==17);
+  mock.infoStatuses["https://east.geforcenow.com/v2/serverInfo"]=503;mock.roundTrips["https://west.geforcenow.com/v2/serverInfo"]=0;
+  assert(client.measureRegions("fixture-jwt","fixture-device")==0&&!client.network().latencyMs[0]&&!client.network().latencyMs[1]);
+  mock.infoStatuses.clear();mock.roundTrips.clear();
+  mock.rejectTrust=true;assert(client.measureRegions("fixture-jwt","fixture-device")==0);mock.rejectTrust=false;
+  mock.roundTrips["https://east.geforcenow.com/v2/serverInfo"]=17;assert(client.measureRegions("fixture-jwt","fixture-device")==1);
+  // Selecting a region rediscovers the list; unchanged regions keep their measurement, moved ones lose it.
+  assert(client.selectRegion("west")&&client.refreshRegions("fixture-jwt","fixture-device")&&client.network().latencyMs[1]==17);
+  const char* before=mock.serverInfo;std::string moved=before;moved.replace(moved.find("https://east.geforcenow.com/"),28,"https://east2.geforcenow.com/");mock.serverInfo=moved.c_str();
+  assert(client.refreshRegions("fixture-jwt","fixture-device")&&!client.network().latencyMs[1]);
+  mock.serverInfo=before;assert(client.selectRegion("east")&&client.refreshRegions("fixture-jwt","fixture-device"));mock.roundTrips.clear();
+ }
  client.launch("fixture-jwt","fixture-device",1);
  assert(mock.urls.back().starts_with("https://east.geforcenow.com/v2/session?"));
  assert(!client.selectRegion("west")&&!client.refreshRegions("fixture-jwt","fixture-device"));
