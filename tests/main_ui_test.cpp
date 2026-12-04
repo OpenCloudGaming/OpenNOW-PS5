@@ -379,7 +379,15 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         for(unsigned i=0;i<40;++i)press(PS5_PAD_BUTTON_LEFT);
         assert(draft.mouse_sensitivity==10);
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
-        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
+        assert(!draft.swap_cross_circle);
+        press(PS5_PAD_BUTTON_CROSS);assert(draft.swap_cross_circle);
+        assert(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::buttonSwapBit);
+        press(PS5_PAD_BUTTON_LEFT);assert(!draft.swap_cross_circle);
+        press(PS5_PAD_BUTTON_RIGHT);assert(draft.swap_cross_circle);
+        press(PS5_PAD_BUTTON_CROSS);assert(!draft.swap_cross_circle);
+        press(PS5_PAD_BUTTON_UP);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
         press(PS5_PAD_BUTTON_CROSS);assert(!draft.persist_game_settings);
         press(PS5_PAD_BUTTON_RIGHT);assert(draft.persist_game_settings);
         press(PS5_PAD_BUTTON_LEFT);assert(!draft.persist_game_settings);
