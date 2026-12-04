@@ -102,6 +102,7 @@ unsigned sentMouse=0;
 // The GeForce NOW keyboard layout, from the console's system language.
 const char* keyboardLayout="en-US_qwerty";
 opennow::physical::KeyboardForwarder physicalKeys;
+opennow::physical::ButtonStates physicalButtons;
 #ifndef OPENNOW_HOST_PREVIEW
 opennow::physical::Devices physicalDevices;
 #endif
@@ -741,7 +742,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         pressed&=PS5_PAD_BUTTON_TOUCH_PAD;
     }
     if((typing&&!keyboard.open)||(pointing&&!launcher.active))suppressed|=data.buttons;
-    if(padLost||typing!=keyboard.open||pointing!=launcher.active){inputQueue.cancel();sentMouse=0;launcher.reset();physicalKeys.reset();}
+    if(padLost||typing!=keyboard.open||pointing!=launcher.active){inputQueue.cancel();sentMouse=0;launcher.reset();physicalKeys.reset();physicalButtons.reset();}
     backHeld=backHeld&&streaming&&!keyboard.open&&(data.buttons&PS5_PAD_BUTTON_SQUARE);
     PS5_PadData gamePad=data;
     gamePad.buttons=(data.buttons&~(PS5_PAD_BUTTON_TOUCH_PAD|suppressed))|(backHeld?PS5_PAD_BUTTON_TOUCH_PAD:0);
@@ -769,15 +770,17 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     inputQueue.move(motion.dx+pointer.dx,motion.dy+pointer.dy);
     if((pointer.wheelX||pointer.wheelY)&&inputQueue.wheel(pointer.wheelX,pointer.wheelY))launcher.wheelSent(now);
     // A USB or Bluetooth keyboard and mouse go to the game next to the DualSense, while streaming only.
-    static std::uint8_t physicalButtons=0;
-    const auto sendButtons=[&]{
-        const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left||(physicalButtons&opennow::physical::mouseLeft))?1U<<1:0U)|
-                              ((physicalButtons&opennow::physical::mouseMiddle)?1U<<2:0U)|
-                              ((touchMouse.held==opennow::TouchMouse::right||pointer.right||(physicalButtons&opennow::physical::mouseRight))?1U<<3:0U);
+    // Queues the transitions to the combined touchpad, launcher and physical
+    // button state; false when the input queue refused one (retried later).
+    const auto sendButtons=[&](std::uint8_t physical){
+        const unsigned wanted=((touchMouse.held==opennow::TouchMouse::left||pointer.left||(physical&opennow::physical::mouseLeft))?1U<<1:0U)|
+                              ((physical&opennow::physical::mouseMiddle)?1U<<2:0U)|
+                              ((touchMouse.held==opennow::TouchMouse::right||pointer.right||(physical&opennow::physical::mouseRight))?1U<<3:0U);
         for(const std::uint8_t b:{std::uint8_t(1),std::uint8_t(2),std::uint8_t(3)}) {
             const unsigned bit=1U<<b;
             if(((wanted^sentMouse)&bit)&&inputQueue.button(b,(wanted&bit)!=0))sentMouse^=bit;
         }
+        return sentMouse==wanted;
     };
 #ifndef OPENNOW_HOST_PREVIEW
     {
@@ -796,15 +799,16 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             if(haveMouse) {
                 inputQueue.move(mouse.dx,mouse.dy);
                 if(mouse.wheel)(void)inputQueue.wheel(0,std::clamp(mouse.wheel,-273,273)*120);
-                // Each state in order: a press and release read together stay a click.
-                for(unsigned i=0;i<mouse.stateCount;++i){physicalButtons=mouse.states[i];sendButtons();}
+                physicalButtons.add(mouse);
             }
+            // Each state in order: a press and release read together stay a click.
+            physicalButtons.drain(sendButtons);
         } else {
-            physicalKeys.reset();physicalButtons=0;
+            physicalKeys.reset();physicalButtons.reset();
         }
     }
 #endif
-    sendButtons();
+    (void)sendButtons(physicalButtons.count?physicalButtons.pending[0]:physicalButtons.current);
     pthread_mutex_lock(&viewMutex);publishedPad=gamePad;pthread_mutex_unlock(&viewMutex);
     const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen});};
     Screen screen=screenNow();

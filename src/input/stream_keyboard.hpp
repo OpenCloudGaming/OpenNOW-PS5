@@ -90,9 +90,11 @@ struct StreamKeyboard {
         const char* text=label(index);
         AzertyKey french;
         if(azerty&&k.action==Action::type&&text[0]&&!text[1]&&azertyKey(text[0],french)) {
-            if(!queue.key({french.vk,french.scan,static_cast<std::uint8_t>(french.modifiers|latched)}))return false;
-            // A dead key (` or ~) is followed by Space to type the character itself.
-            if(french.dead)(void)queue.key({0x20,0x39,0});
+            // A dead key (` or ~) is followed by Space to type the character
+            // itself; both are queued or neither, so it never combines with
+            // the next character.
+            const KeyStroke strokes[2]={{french.vk,french.scan,static_cast<std::uint8_t>(french.modifiers|latched)},{0x20,0x39,0}};
+            if(!queue.keys(strokes,french.dead?2:1))return false;
         } else {
             const std::uint8_t modifiers=(upper(k)?modifierShift:0)|latched;
             if(!queue.key({k.vk,k.scan,modifiers}))return false;

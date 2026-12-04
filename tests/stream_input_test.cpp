@@ -573,6 +573,38 @@ void azertyScenarios() {
     k.press(find("Ctrl"),queue);
     assert(k.press(find("a"),queue)&&queue.take(e,true)&&e.key.vk==0x51&&e.key.modifiers==modifierCtrl);
     assert(k.press(find("Enter"),queue)&&queue.take(e,true)&&e.key.vk==0x0d&&e.key.scan==0x1c);
+    // At the key limit, a dead key and its Space go in together or not at all.
+    queue.clear();
+    for(unsigned i=0;i+1<InputQueue::keyLimit;++i)assert(queue.key({0x41,0x1e,0}));
+    assert(!k.press(find("`"),queue)&&queue.size()==InputQueue::keyLimit-1);
+    assert(k.press(find("e"),queue)&&queue.size()==InputQueue::keyLimit);
+    queue.clear();
+    for(unsigned i=0;i+2<InputQueue::keyLimit;++i)assert(queue.key({0x41,0x1e,0}));
+    assert(k.press(find("`"),queue)&&queue.size()==InputQueue::keyLimit);
+}
+
+void buttonStateScenarios() {
+    using namespace opennow::physical;
+    ButtonStates states;
+    MouseFrame frame;frame.stateCount=2;frame.states[0]=mouseLeft;frame.states[1]=0;
+    states.add(frame);
+    assert(states.count==2);
+    // The queue refuses the press: nothing is dropped, the click waits.
+    unsigned calls=0;
+    states.drain([&](std::uint8_t){++calls;return false;});
+    assert(calls==1&&states.count==2&&states.current==0);
+    // Later the press goes in but the release is refused: only the press is consumed.
+    std::uint8_t sent[4]{};unsigned n=0;
+    states.drain([&](std::uint8_t s){if(n==1)return false;sent[n++]=s;return true;});
+    assert(n==1&&sent[0]==mouseLeft&&states.count==1&&states.pending[0]==0&&states.current==mouseLeft);
+    states.drain([&](std::uint8_t s){sent[n++]=s;return true;});
+    assert(n==2&&sent[1]==0&&states.count==0&&states.current==0);
+    // Repeated states collapse; a full buffer keeps the newest states.
+    frame.stateCount=2;frame.states[0]=mouseRight;frame.states[1]=mouseRight;
+    states.add(frame);assert(states.count==1);
+    for(unsigned i=0;i<ButtonStates::capacity+5;++i){frame.stateCount=1;frame.states[0]=static_cast<std::uint8_t>(i%2?mouseLeft:0);states.add(frame);}
+    assert(states.count==ButtonStates::capacity&&states.pending[states.count-1]==0&&states.pending[states.count-2]==mouseLeft);
+    states.reset();assert(!states.count&&!states.current);
 }
 
 int main() {
@@ -590,4 +622,5 @@ int main() {
     keyboardScenarios();
     physicalScenarios();
     azertyScenarios();
+    buttonStateScenarios();
 }

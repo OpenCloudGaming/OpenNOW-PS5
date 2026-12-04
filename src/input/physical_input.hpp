@@ -177,6 +177,34 @@ inline MouseFrame parseMouse(const std::uint8_t* records,int count,std::uint64_t
     return out;
 }
 
+// Button states waiting to reach the cloud PC, oldest first. A state is
+// dropped only once every transition it needs was queued, so a full input
+// queue delays a click instead of losing its press or release.
+struct ButtonStates {
+    static constexpr unsigned capacity=mouseRecords;
+    std::uint8_t pending[capacity]{};
+    unsigned count=0;
+    std::uint8_t current=0;   // the last state fully sent
+
+    void reset() noexcept {count=0;current=0;}
+    void add(const MouseFrame& frame) noexcept {
+        for(unsigned i=0;i<frame.stateCount;++i) {
+            const auto state=frame.states[i];
+            if(count&&pending[count-1]==state)continue;
+            // Full: the oldest waiting intermediate state gives way.
+            if(count==capacity){for(unsigned j=1;j<count;++j)pending[j-1]=pending[j];--count;}
+            pending[count++]=state;
+        }
+    }
+    // send(state) queues the transitions to state and returns whether all were queued.
+    template<class Send> void drain(Send&& send) noexcept {
+        unsigned done=0;
+        while(done<count&&send(pending[done])){current=pending[done];++done;}
+        for(unsigned j=done;j<count;++j)pending[j-done]=pending[j];
+        count-=done;
+    }
+};
+
 // Turns keyboard states into key presses and releases on the input queue.
 // Only events the queue accepted count as sent, so a full queue retries on
 // the next poll instead of leaving a key held in the game.

@@ -48,6 +48,14 @@ public:
         InputEvent e;e.kind=InputEvent::Kind::key;e.key=key;
         return push(e,keyLimit);
     }
+    // Several strokes queued together, or none (a dead key and its Space).
+    bool keys(const KeyStroke* strokes,unsigned count) noexcept {
+        pthread_mutex_lock(&lock_);
+        const bool ok=count_+count<=keyLimit;
+        if(ok)for(unsigned i=0;i<count;++i){InputEvent e;e.kind=InputEvent::Kind::key;e.key=strokes[i];append(e);}
+        pthread_mutex_unlock(&lock_);
+        return ok;
+    }
     // A physical key's press or release, sent as is (no automatic release).
     bool keyState(const KeyStroke& key,bool down) noexcept {
         InputEvent e;e.kind=InputEvent::Kind::keyState;e.key=key;e.down=down;
