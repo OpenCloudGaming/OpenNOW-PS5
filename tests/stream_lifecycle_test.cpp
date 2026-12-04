@@ -774,6 +774,7 @@ int main() {
         auto resumed=session();resumed.signalingReconnect=true;
         assert(stream.start(resumed,"test"));
         assert(connectedUrl=="wss://signaling.example/nvst/sign_in?peer_id=opennow-test&version=3.0&peer_role=1&pairing_id=session-test&reconnect=1");
+        assert(std::find(diagnostics.begin(),diagnostics.end(),std::string("SIGNALING route=none reconnect=1"))!=diagnostics.end());
         stream.stop();clean();
     }
     {

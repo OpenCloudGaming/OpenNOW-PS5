@@ -76,7 +76,7 @@ bool Stream::start(const Session& s,const char* device) {
  case SignalingSource::alternateConnection:route="alternate";break;
  case SignalingSource::sessionControl:route="control";break;
  }
- char diagnostic[192];std::snprintf(diagnostic,sizeof(diagnostic),"SIGNALING route=%s reconnect=%d",route,s.signalingReconnect?1:0);opennow_media_note(diagnostic);
+ char diagnostic[192];std::snprintf(diagnostic,sizeof(diagnostic),"SIGNALING route=%s%s",route,s.signalingReconnect?" reconnect=1":"");opennow_media_note(diagnostic);
  if(!ws_->connect()){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
  peerInfo();std::snprintf(status_,sizeof(status_),"Waiting for NVIDIA stream offer");return true;
 }
