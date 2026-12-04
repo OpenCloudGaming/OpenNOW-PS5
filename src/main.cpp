@@ -304,8 +304,10 @@ void* worker(void*) {
         const auto& session=cloud.session();
         if(!*session.id||(cloud.view().state!=CloudState::queued&&cloud.view().state!=CloudState::ready))return true;
         if(!*login.userId())return false;
+        // session.bin does not store the button swap (it is applied live from the saved defaults), so ignore it here.
+        auto retainedSettings=retainedProfile.settings;retainedSettings.swap_cross_circle=session.settings.swap_cross_circle;
         if(!std::strcmp(retainedProfile.owner,login.userId())&&!std::strcmp(retainedProfile.sessionId,session.id)&&
-           retainedProfile.settings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed)return true;
+           retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed)return true;
         return opennow::sessionFile::save(OPENNOW_SESSION_PATH,login.userId(),session,resumeAllowed)==0&&
             opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile)==opennow::sessionFile::Status::loaded;
     };

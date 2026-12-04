@@ -126,6 +126,14 @@ void storeChecks() {
     writeV1(path,StreamProfile::native_hdr120);
     store.load(path,quality,true,available);
     assert(store.info.saved&&store.info.savedUnavailable&&store.defaults==quality);
+    {
+        opennow::settingsFile::Saved swapped;swapped.hasSettings=true;
+        swapped.settings=opennow::settingsFor(StreamProfile::native_hdr120);swapped.settings.swap_cross_circle=true;
+        assert(opennow::settingsFile::save(path,swapped)==0);
+        store.load(path,quality,true,available);
+        StreamSettings expected=quality;expected.swap_cross_circle=true;
+        assert(store.info.savedUnavailable&&store.defaults==expected);
+    }
     store.save(path,smooth,available);
     assert(!store.info.savedUnavailable&&store.defaults==smooth);
     std::remove(path);
