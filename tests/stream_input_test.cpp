@@ -69,6 +69,12 @@ void gamepadMapping() {
         pad.buttons=ps[i];state=gamepadState(pad,5,5);
         assert(state.connected&&state.buttons==xb[i]&&state.triggers==65535&&state.neutral()==3);
     }
+    // Swapping exchanges only Cross (A) and Circle (B); every other button and both-held stay put.
+    pad.buttons=PS5_PAD_BUTTON_CROSS;assert(gamepadState(pad,5,5,true).buttons==8192);
+    pad.buttons=PS5_PAD_BUTTON_CIRCLE;assert(gamepadState(pad,5,5,true).buttons==4096);
+    pad.buttons=PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_CIRCLE;assert(gamepadState(pad,5,5,true).buttons==(4096|8192));
+    pad.buttons=PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_SQUARE;assert(gamepadState(pad,5,5,true).buttons==(8192|16384));
+    for(unsigned i=0;i<14;++i)if(xb[i]!=4096&&xb[i]!=8192){pad.buttons=ps[i];assert(gamepadState(pad,5,5,true).buttons==xb[i]);}
     pad.buttons=PS5_PAD_BUTTON_L2|PS5_PAD_BUTTON_R2;pad.analogButtons={0x12,0x34};
     state=gamepadState(pad,5,5);
     assert(!state.buttons&&state.triggers==0x3412);

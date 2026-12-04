@@ -1231,6 +1231,12 @@ void controllerPane(Canvas& c, const Model& m) {
     rowText(c,rowsX,y,h,"Persistent in-game settings","Keep in-game graphics settings between sessions. Only affects games that support it; applies to new sessions.",
         muted,draft.persist_game_settings!=saved.persist_game_settings,face,1000);
     toggle(c,m,1,rx,y+h/2,draft.persist_game_settings);
+    y+=h+4;
+    const unsigned swapRow=static_cast<unsigned>(ControllerRow::swapCrossCircle);
+    rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==swapRow);
+    rowText(c,rowsX,y,h,"Swap Cross and Circle in games","Cross sends B and Circle sends A while streaming. Menus keep their usual buttons.",
+        muted,draft.swap_cross_circle!=saved.swap_cross_circle,face,1000);
+    toggle(c,m,2,rx,y+h/2,draft.swap_cross_circle);
 }
 
 enum class Sheet : std::uint32_t { signOut=1, clear, fixed, editor, tile, search };

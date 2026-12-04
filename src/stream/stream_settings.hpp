@@ -20,6 +20,8 @@ struct StreamSettings {
  int controller_left_deadzone=5,controller_right_deadzone=5;
  int vibration_intensity=100,mouse_sensitivity=100;
  bool persist_game_settings=true;
+ // Swaps Cross and Circle in games only; menus keep their bindings. Applied live from the saved defaults.
+ bool swap_cross_circle=false;
  VideoCodec codec() const noexcept {return tenBit()?VideoCodec::hevc:VideoCodec::h264;}
  bool hardware() const noexcept {return mode!=VideoMode::h264Software;}
  bool hdr() const noexcept {return mode==VideoMode::hevcMain10HdrHardware;}
