@@ -283,7 +283,7 @@ if(!answerSent_)peerInfo();
  if(failed_)release();
 }
 void Stream::input(const PS5_PadData& pad,std::uint64_t now){if(!inputReady_||!pc_||failed_)return;
- const auto state=gamepadState(pad,settings_.controller_left_deadzone,settings_.controller_right_deadzone);
+ const auto state=gamepadState(pad,settings_.controller_left_deadzone,settings_.controller_right_deadzone,swapCrossCircle_);
  const auto neutral=state.neutral();
  const bool immediate=!inputSeen_||state.buttons!=previousInput_.buttons||state.triggers!=previousInput_.triggers||
   state.connected!=previousInput_.connected||(neutral&~previousInput_.neutral())!=0;

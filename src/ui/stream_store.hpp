@@ -20,6 +20,8 @@ struct StreamStore {
         info.saved=saved.hasSettings;
         info.savedUnavailable=saved.hasSettings&&!available(saved.settings);
         defaults=saved.hasSettings&&!info.savedUnavailable?saved.settings:best;
+        // The button swap does not depend on the video profile: keep it when the saved profile falls back.
+        if(info.savedUnavailable)defaults.swap_cross_circle=saved.settings.swap_cross_circle;
         artworkSaved=saved.artworkCache;
         info.revision=1;
     }

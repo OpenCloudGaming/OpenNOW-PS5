@@ -86,12 +86,21 @@ Bytes version4(const settingsFile::Saved& saved) {
     return bytes;
 }
 
-Bytes current(const settingsFile::Saved& saved) {
+Bytes version5(const settingsFile::Saved& saved) {
     auto bytes=version4(saved);
     bytes.resize(68);
     bytes.resize(68+regionNameSize);
     set32(bytes,4,5);
     std::memcpy(bytes.data()+68,saved.region,std::strlen(saved.region));
+    append32(bytes,0);sign(bytes);
+    return bytes;
+}
+
+Bytes current(const settingsFile::Saved& saved) {
+    auto bytes=version5(saved);
+    bytes.resize(68+regionNameSize);
+    set32(bytes,4,6);
+    append32(bytes,saved.settings.swap_cross_circle?1U:0U);
     append32(bytes,0);sign(bytes);
     return bytes;
 }
@@ -115,7 +124,7 @@ void assertRoundtrip(const std::string& path,const settingsFile::Saved& expected
     assert(saved.hasSettings==expected.hasSettings&&saved.settings==expected.settings&&saved.artworkCache==expected.artworkCache);
     assert(!std::strcmp(saved.region,expected.region));
     struct stat info{};
-    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==200);
+    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==204);
     assert(::lstat((path+".tmp").c_str(),&info)==-1&&errno==ENOENT);
 }
 }
@@ -130,6 +139,21 @@ int main() {
     const int notifications=::inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
     assert(notifications>=0);
     const int watch=::inotify_add_watch(notifications,root,IN_ALL_EVENTS);
+    // Drained between test groups so the kernel queue cannot overflow; account.bin must never be touched.
+    const auto drainNotifications=[&] {
+        alignas(inotify_event) char events[16384];
+        for(;;) {
+            const auto size=::read(notifications,events,sizeof(events));
+            if(size<0){assert(errno==EAGAIN);break;}
+            assert(size>0);
+            for(std::size_t offset=0;offset<static_cast<std::size_t>(size);) {
+                const auto* event=reinterpret_cast<const inotify_event*>(events+offset);
+                assert(!(event->mask&IN_Q_OVERFLOW));
+                assert(!event->len||std::strcmp(event->name,"account.bin")!=0);
+                offset+=sizeof(inotify_event)+event->len;
+            }
+        }
+    };
     assert(watch>=0);
 #endif
 
@@ -202,8 +226,9 @@ int main() {
     const auto v2=version2(custom);
     const auto v3=version3(custom);
     const auto v4=version4(custom);
-    const auto v5=current(custom);
-    for(const auto& bytes:{v2,v3,v4}) {
+    const auto v5=version5(custom);
+    const auto v6=current(custom);
+    for(const auto& bytes:{v2,v3,v4,v5}) {
         writeRaw(path,bytes);
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
         assert(saved.settings==custom.settings);
@@ -219,11 +244,22 @@ int main() {
         tuned.settings.persist_game_settings=persist;
         assertRoundtrip(path,tuned);
     }
+    for(bool swap:{false,true}){auto tuned=custom;tuned.settings.swap_cross_circle=swap;assertRoundtrip(path,tuned);}
     for(auto field:{std::pair<std::size_t,std::uint32_t>{48,51},{52,51},{56,101},{60,9},{60,301},{64,2},
                     {48,0xffffffffU},{52,0xffffffffU},{56,0xffffffffU},{60,0xffffffffU},{64,0xffffffffU}}) {
         auto bytes=v4;set32(bytes,field.first,field.second);sign(bytes);assertCorrupt(path,bytes);
     }
-    for(const auto& valid:{v1,v2,v3,v4,v5}) {
+    for(std::uint32_t swap:{2U,0xffffffffU}){auto bytes=v6;set32(bytes,196,swap);sign(bytes);assertCorrupt(path,bytes);}
+    {
+        // Older records never swap; a v6 record keeps the choice.
+        auto swapped=custom;swapped.settings.swap_cross_circle=true;
+        writeRaw(path,version5(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&!saved.settings.swap_cross_circle);
+        writeRaw(path,current(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
+    }
+    for(const auto& valid:{v1,v2,v3,v4,v5,v6}) {
+#ifdef __linux__
+        drainNotifications();
+#endif
         for(std::size_t size=0;size<valid.size();++size)
             assertCorrupt(path,Bytes(valid.begin(),valid.begin()+size));
         auto bytes=valid;
@@ -240,13 +276,13 @@ int main() {
         bytes[0]='X';
         sign(bytes);
         assertCorrupt(path,bytes);
-        for(auto version:{0U,6U,0xffffffffU}) {
+        for(auto version:{0U,7U,0xffffffffU}) {
             bytes=valid;
             set32(bytes,4,version);
             sign(bytes);
             assertCorrupt(path,bytes);
         }
-        for(auto version:{1U,2U,3U,4U,5U}) {
+        for(auto version:{1U,2U,3U,4U,5U,6U}) {
             if(version==valid[4])continue;
             bytes=valid;
             set32(bytes,4,version);
@@ -375,23 +411,12 @@ int main() {
     assert(::rmdir(path.c_str())==0);
 
 #ifdef __linux__
-    alignas(inotify_event) char events[16384];
-    for(;;) {
-        const auto size=::read(notifications,events,sizeof(events));
-        if(size<0){assert(errno==EAGAIN);break;}
-        assert(size>0);
-        for(std::size_t offset=0;offset<static_cast<std::size_t>(size);) {
-            const auto* event=reinterpret_cast<const inotify_event*>(events+offset);
-            assert(!(event->mask&IN_Q_OVERFLOW));
-            assert(!event->len||std::strcmp(event->name,"account.bin")!=0);
-            offset+=sizeof(inotify_event)+event->len;
-        }
-    }
+    drainNotifications();
     assert(::inotify_rm_watch(notifications,watch)==0);
     assert(::close(notifications)==0);
 #endif
     assert(readRaw(account)==Bytes({'t','o','k','e','n'}));
     assert(::unlink(account.c_str())==0);
     assert(::rmdir(root)==0);
-    std::puts("V1-V4 migration, V5 region preferences, corruption, atomic saves and account isolation passed");
+    std::puts("V1-V5 migration, V6 Cross/Circle swap, region preferences, corruption, atomic saves and account isolation passed");
 }
