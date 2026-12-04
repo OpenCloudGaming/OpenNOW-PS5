@@ -180,10 +180,17 @@ inline MouseFrame parseMouse(const std::uint8_t* records,int count,std::uint64_t
 // Button states waiting to reach the cloud PC, oldest first. A state is
 // dropped only once every transition it needs was queued, so a full input
 // queue delays a click instead of losing its press or release.
+//
+// The buffer is bounded: it overflows only when the input queue refuses
+// buttons for more than `capacity` changes in a row (a stalled stream). Then
+// the newest waiting state merges with the incoming one: the oldest
+// transitions and the final state are kept, the merged intermediate states
+// are lost and counted in `merged` so the loss is reported (main logs it).
 struct ButtonStates {
     static constexpr unsigned capacity=mouseRecords;
     std::uint8_t pending[capacity]{};
     unsigned count=0;
+    unsigned merged=0;        // intermediate states lost to overflow
     std::uint8_t current=0;   // the last state fully sent
 
     void reset() noexcept {count=0;current=0;}
@@ -191,12 +198,11 @@ struct ButtonStates {
         for(unsigned i=0;i<frame.stateCount;++i) {
             const auto state=frame.states[i];
             if(count&&pending[count-1]==state)continue;
-            // Full: the newest waiting state takes the new value, so the oldest
-            // transitions (the ones being retried) are never dropped and the
-            // final state stays right; only the newest intermediate state merges.
             if(count==capacity) {
-                if(pending[count-2]==state)--count;
-                else pending[count-1]=state;
+                // Replacing the newest state with one equal to the state before
+                // it removes both (a press/release pair); otherwise one is lost.
+                if(pending[count-2]==state){--count;merged+=2;}
+                else{pending[count-1]=state;++merged;}
                 continue;
             }
             pending[count++]=state;

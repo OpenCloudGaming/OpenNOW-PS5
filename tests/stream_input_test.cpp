@@ -602,18 +602,27 @@ void buttonStateScenarios() {
     // Repeated states collapse.
     frame.stateCount=2;frame.states[0]=mouseRight;frame.states[1]=mouseRight;
     states.add(frame);assert(states.count==1);
-    // A full buffer that the queue keeps refusing: the oldest press and release
-    // stay first in line and the final state is the newest one.
+    // Below capacity, the complete transition sequence is kept while the queue refuses.
     states.reset();
-    for(unsigned i=0;i<ButtonStates::capacity+7;++i){frame.stateCount=1;frame.states[0]=static_cast<std::uint8_t>(i%2?0:mouseLeft);states.add(frame);}
-    assert(states.count<=ButtonStates::capacity&&states.pending[0]==mouseLeft&&states.pending[1]==0);
-    assert(states.pending[states.count-1]==mouseLeft);
-    frame.states[0]=mouseRight|mouseLeft;states.add(frame);
-    assert(states.pending[0]==mouseLeft&&states.pending[states.count-1]==(mouseRight|mouseLeft));
-    for(unsigned i=1;i<states.count;++i)assert(states.pending[i]!=states.pending[i-1]);
-    std::uint8_t last=0;n=0;
-    states.drain([&](std::uint8_t s){if(n++==0)assert(s==mouseLeft);last=s;return true;});
-    assert(!states.count&&last==(mouseRight|mouseLeft)&&states.current==last);
+    const auto feed=[&](std::uint8_t state){frame.stateCount=1;frame.states[0]=state;states.add(frame);};
+    for(unsigned i=0;i<ButtonStates::capacity;++i)feed(static_cast<std::uint8_t>(i%2?0:mouseLeft));
+    assert(states.count==ButtonStates::capacity&&states.merged==0);
+    for(unsigned i=0;i<states.count;++i)assert(states.pending[i]==(i%2?0:mouseLeft));
+    // Overflow: ending "left, 0" plus "left" merges a release/press pair, and it is counted.
+    assert(states.pending[states.count-2]==mouseLeft&&states.pending[states.count-1]==0);
+    feed(mouseLeft);
+    assert(states.count==ButtonStates::capacity-1&&states.merged==2&&states.pending[states.count-1]==mouseLeft);
+    // A different state replaces the newest one: one lost, counted.
+    feed(mouseLeft|mouseRight);
+    assert(states.count==ButtonStates::capacity&&states.merged==2&&states.pending[states.count-1]==(mouseLeft|mouseRight));
+    feed(mouseRight);
+    assert(states.count==ButtonStates::capacity&&states.merged==3&&states.pending[states.count-1]==mouseRight);
+    // Drained in full: every kept transition arrives in order, the oldest untouched.
+    std::uint8_t drained[ButtonStates::capacity]{};n=0;
+    states.drain([&](std::uint8_t s){drained[n++]=s;return true;});
+    assert(n==ButtonStates::capacity&&states.current==mouseRight);
+    for(unsigned i=0;i+2<n;++i)assert(drained[i]==(i%2?0:mouseLeft));
+    assert(drained[n-2]==mouseLeft&&drained[n-1]==mouseRight);
     states.reset();assert(!states.count&&!states.current);
 }
 

@@ -803,6 +803,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             }
             // Each state in order: a press and release read together stay a click.
             physicalButtons.drain(sendButtons);
+            static unsigned reportedMerges=0;
+            if(physicalButtons.merged!=reportedMerges) {
+                reportedMerges=physicalButtons.merged;
+                char note[96];std::snprintf(note,sizeof(note),"INPUT mouse button states merged=%u (input queue stalled)",reportedMerges);
+                opennow_media_note(note);
+            }
         } else {
             physicalKeys.reset();physicalButtons.reset();
         }
