@@ -35,6 +35,8 @@ struct Session {
     StreamSettings settings{};
     unsigned audioChannels=2;
     bool recovered=false;
+    // Set when resuming a seat this console already streamed: signaling then registers with reconnect=1.
+    bool signalingReconnect=false;
 };
 static_assert(std::is_trivially_copyable_v<Session> && std::is_standard_layout_v<Session>);
 class Cloud {

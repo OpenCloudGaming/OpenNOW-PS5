@@ -104,7 +104,7 @@ static void retainedProfileTests() {
   const auto listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();Session saved;std::snprintf(saved.id,sizeof(saved.id),"%s",retainedKind==2?"different-id":"fixture-id");saved.settings=settingsFor(StreamProfile::smooth);saved.settings.bitrate_kbps=17000;
   Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},2,retainedKind?&saved:nullptr)==(retainedKind==1?RecoveryResult::pending:RecoveryResult::failed));
-  if(retainedKind==1)assert(client.session().settings.width==1280&&client.session().settings.height==720&&client.session().settings.fps==60&&client.session().settings.bitrate_kbps==17000&&mock.puts==1);
+  if(retainedKind==1)assert(client.session().settings.width==1280&&client.session().settings.height==720&&client.session().settings.fps==60&&client.session().settings.bitrate_kbps==17000&&mock.puts==1&&client.session().signalingReconnect);
   else assert(mock.puts==0);
   assert(mock.deletes==0&&mock.posts==0);assert(client.stop("fixture-jwt","fixture-device"));
  }
@@ -143,7 +143,9 @@ static void acceptedProfileTests() {
  for(bool matches:{false,true}) {
   Mock mock;const auto seat=existingSeat(),listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();Session saved;std::strcpy(saved.id,matches?"fixture-id":"different-id");Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},2,&saved,false)==(matches?RecoveryResult::failed:RecoveryResult::pending));
-  assert(mock.puts==static_cast<unsigned>(!matches)&&*client.session().id&&client.session().recovered&&mock.deletes==0);assert(client.stop("fixture-jwt","fixture-device"));
+  assert(mock.puts==static_cast<unsigned>(!matches)&&*client.session().id&&client.session().recovered&&mock.deletes==0);
+  // A seat this console never saved is not its own reconnect.
+  assert(!client.session().signalingReconnect);assert(client.stop("fixture-jwt","fixture-device"));
  }
  for(long status:{200L,500L,503L}) {
   Mock mock;mock.created="{}";mock.createStatus=status;Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);assert(client.recoveryRequired()&&!*client.session().id);client.dismissLaunchError();client.launch("fixture-jwt","fixture-device",2);assert(mock.attempts==1);

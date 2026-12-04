@@ -719,6 +719,8 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
         if(resumed.error||resumed.status==401||resumed.status==403||(!notPaused&&(resumed.status<200||resumed.status>=300||number(statusData,"statusCode")!=1)))return failed("Cloud session resume failed. The existing session is retained");
     }
     session_.signaling[0]=session_.mediaIp[0]=0;session_.mediaPort=0;session_.signalingSource=SignalingSource::none;
+    // A seat this console launched already had a signaling peer: register as a reconnect, as the desktop client does.
+    session_.signalingReconnect=hasRetained;
     resumePending_=true;resumeDeadline_=now+90;resumePolls_=pollFailures_=unusableReadyPolls_=0;nextPoll_=now+1;
     recoveryBlocked_=false;view_.launchError=view_.sessionConflict=false;view_.queuePosition=view_.setupStep=-1;
     view_.state=CloudState::queued;copy(view_.message,"Cloud session resuming. Waiting for fresh server status...");return RecoveryResult::pending;
