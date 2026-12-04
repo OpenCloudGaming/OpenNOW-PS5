@@ -1686,8 +1686,11 @@ void failure(Canvas& c, const Model& m) {
     if(game)gameHeader(c,*game);
     statusPill(c,1800,93,s==Screen::streamEnded?"STREAM ENDED":s==Screen::cleanupFailed?"SESSION RUNNING":"NOT STARTED",coral);
     eyebrow(c,120,223,s==Screen::streamEnded?"Stream ended":s==Screen::cleanupFailed?"Session still running":"Couldn\xE2\x80\x99t start",coral,16);
-    const char* head=s==Screen::streamEnded?"The connection to your game dropped":s==Screen::cleanupFailed?"We couldn\xE2\x80\x99t end the cloud session":"The game didn\xE2\x80\x99t start";
+    // A retained session that cannot continue was never asked to end: only claim a failed cleanup when one happened.
+    const bool stuck=s==Screen::cleanupFailed&&!cv.stopFailed;
+    const char* head=s==Screen::streamEnded?"The connection to your game dropped":stuck?"This cloud session can\xE2\x80\x99t continue":s==Screen::cleanupFailed?"We couldn\xE2\x80\x99t end the cloud session":"The game didn\xE2\x80\x99t start";
     const char* text=s==Screen::streamEnded?"OpenNOW stopped the cloud session, so nothing keeps running on your account. You can try again right away.":
+        stuck?"It is still running on your account. End it, then start your game again.":
         s==Screen::cleanupFailed?"It may still be running on your account. End it before starting another game.":
         "The cloud session could not be started or confirmed. You can try again or go back.";
     const unsigned lines=drawWrapped(c,Face::black,72,120,250,80,head,1200,2,face);

@@ -223,7 +223,10 @@ static void recoveryTests() {
   mock.remote=listed.c_str();mock.lookup=lookup.c_str();Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
   assert(client.recover("fixture-jwt","fixture-device",10,StreamSettings{})==RecoveryResult::failed);
   assert(mock.puts==0&&mock.posts==0&&mock.deletes==0&&std::strstr(client.view().message,"older OpenNOW version"));
-  assert(client.stop("fixture-jwt","fixture-device")&&mock.deleteUrl=="https://203.0.113.50/v2/session/fixture-id");
+  // Nothing tried to end this session yet: the UI must not claim a failed cleanup.
+  assert(client.view().state==CloudState::failed&&!client.view().stopFailed&&*client.session().id);
+  mock.stopStatus=500;assert(!client.stop("fixture-jwt","fixture-device")&&client.view().stopFailed&&*client.session().id);
+  mock.stopStatus=200;assert(client.stop("fixture-jwt","fixture-device")&&!client.view().stopFailed&&mock.deleteUrl=="https://203.0.113.50/v2/session/fixture-id");
  }
  {
   // The stored platform is compared case-insensitively.
@@ -323,7 +326,7 @@ static void progressAndCleanupTests() {
  client.tick("fixture-jwt","fixture-device",5);assert(client.view().state==CloudState::queued);
  client.tick("fixture-jwt","fixture-device",6);assert(client.view().state==CloudState::failed&&*client.session().id);
  assert(client.stop("fixture-jwt","fixture-device"));mock.pollStatus=200;
- for(const char* body:{"not json",R"({"requestStatus":{"statusCode":"4"}})"}){client.launch("fixture-jwt","fixture-device",1);mock.stopBody=body;assert(!client.stop("fixture-jwt","fixture-device")&&*client.session().id);mock.stopBody="{}";assert(client.stop("fixture-jwt","fixture-device"));}
+ for(const char* body:{"not json",R"({"requestStatus":{"statusCode":"4"}})"}){client.launch("fixture-jwt","fixture-device",1);mock.stopBody=body;assert(!client.stop("fixture-jwt","fixture-device")&&*client.session().id&&client.view().stopFailed);mock.stopBody="{}";assert(client.stop("fixture-jwt","fixture-device"));}
  for(bool missing:{false,true}) {
   client.launch("fixture-jwt","fixture-device",1);const auto deletes=mock.deletes;mock.pollStatus=missing?404:200;mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"status":7}})";
   client.tick("fixture-jwt","fixture-device",4);assert(!*client.session().id&&mock.deletes==deletes);client.dismissLaunchError();assert(client.view().state==CloudState::catalog);mock.pollStatus=200;

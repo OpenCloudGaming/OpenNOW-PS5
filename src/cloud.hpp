@@ -25,6 +25,8 @@ struct CloudView {
     bool hasNext=false;
     bool launchError=false;
     bool sessionConflict=false;
+    // True only when ending the session was attempted and failed; a retained session that cannot continue leaves it false.
+    bool stopFailed=false;
     Game current{};
     char message[192]{};
 };

@@ -320,7 +320,7 @@ bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capa
     copy(parsed.message,parsed.count?"Choose a game and store":ownedOnly?"No games in your library":"No games found in this catalog page");out=parsed;return true;
 }
 void Cloud::fail(const char* text) noexcept {view_.state=CloudState::failed;std::snprintf(view_.message,sizeof(view_.message),"%s",text);}
-void Cloud::failLaunch(const char* text) noexcept {fail(text);view_.launchError=true;}
+void Cloud::failLaunch(const char* text) noexcept {fail(text);view_.launchError=true;view_.stopFailed=false;}
 void Cloud::clearSession() noexcept {
     secureErase(&session_,sizeof(session_));session_={};allocationSettings_={};controlBase_[0]=0;
     nextPoll_=resumeDeadline_=0;pollFailures_=resumePolls_=unusableReadyPolls_=0;audioCapacity_=2;resumePending_=false;
@@ -818,10 +818,10 @@ bool Cloud::stop(const char* jwt,const char* device) noexcept {
     if(*session_.id){
         char url[768];std::snprintf(url,sizeof(url),"%sv2/session/%s",*controlBase_?controlBase_:base_,session_.id);
         auto r=request_(context_,"DELETE",url,nullptr,jwt,device);
-        if(r.error||((r.status!=404&&r.status!=410)&&(r.status<200||r.status>=300))){fail("Unable to stop cloud session");return false;}
-        if(r.status!=204&&r.status!=404&&r.status!=410&&r.length){Json root(r);if(!root.p||(obj(root.p,"requestStatus")&&number(obj(root.p,"requestStatus"),"statusCode")!=1)){fail("Cloud service rejected session cleanup. The session is retained");return false;}}
+        if(r.error||((r.status!=404&&r.status!=410)&&(r.status<200||r.status>=300))){fail("Unable to stop cloud session");view_.stopFailed=true;return false;}
+        if(r.status!=204&&r.status!=404&&r.status!=410&&r.length){Json root(r);if(!root.p||(obj(root.p,"requestStatus")&&number(obj(root.p,"requestStatus"),"statusCode")!=1)){fail("Cloud service rejected session cleanup. The session is retained");view_.stopFailed=true;return false;}}
     }
     clearSession();recoveryBlocked_=false;remote_={};remoteCount_=0;conflictUntil_=0;
-    view_.launchError=view_.sessionConflict=false;view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");return true;
+    view_.launchError=view_.sessionConflict=view_.stopFailed=false;view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");return true;
 }
 }
