@@ -3,8 +3,11 @@
 // stream, ANNOUNCE (upstream build_announce), PLAY, then receive, decrypt and assemble video
 // on the dedicated UDP socket for a bounded time, feeding complete access units to a sink.
 // The bundle runs ICE (controlling) and a DTLS client (classic_dtls) that must connect before
-// PLAY, as upstream waits for it; no SCTP yet, no audio, input, FEC repair or NACK. Receiver reports go over SRTCP on the video socket, so the ANNOUNCE
-// asks rtcpOnSctp:0 unless told to keep the server's value.
+// PLAY, as upstream waits for it. After DTLS an SCTP association (classic_sctp) carries
+// upstream's six data channels: control keepalive, input activation, RFI/IDR loss recovery,
+// frame ACKs and QoS reports (classic_control). No audio, input, FEC repair or NACK yet.
+// Receiver reports go over SRTCP on the video socket, so the ANNOUNCE asks rtcpOnSctp:0
+// unless told to keep the server's value.
 #pragma once
 #include "classic_rtsp.hpp"
 #include <cstddef>
@@ -26,7 +29,7 @@ struct Udp {
     // IPv4 of a host name (public STUN servers for the receive-path check); optional.
     bool (*resolve)(void*,const char* host,std::uint32_t& ip)=nullptr;
 };
-struct SinkStats {unsigned decoded=0,presented=0,dropped=0,idr=0;int error=0,width=0,height=0;};
+struct SinkStats {unsigned decoded=0,presented=0,dropped=0,idr=0,queueDepth=0,queuePeak=0,queueDrops=0,recoveryResets=0,decodeCalls=0;int error=0,width=0,height=0;};
 // Decoder/presenter for assembled Annex-B access units (the PS5 build wires Media).
 struct Sink {
     void* context=nullptr;

@@ -3,18 +3,23 @@
 // PreparedNvstRtspSession::finish and nvst.rs run_nvst_video_receiver (see classic_stream.hpp).
 // Never logs keys, ICE credentials, ping payloads or the session ID.
 #include "classic_stream.hpp"
+#include "classic_control.hpp"
 #include "classic_dtls.hpp"
 #include "classic_media.hpp"
+#include "classic_sctp.hpp"
 #include "random.hpp"
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
 namespace opennow::classic::stream {
 namespace m=opennow::classic::media;
+namespace sc=opennow::classic::sctp;
+namespace ctl=opennow::classic::control;
 namespace {
 struct Log {
     const Context& c;
@@ -90,6 +95,23 @@ struct Sockets {
         return true;
     }
 };
+// "32:24 33:61 34:7 39:30 19:8000" (NAL type:bytes, start codes excluded) for the decoder log.
+std::string nalSummary(const std::vector<std::uint8_t>& b,bool hevc) {
+    std::vector<std::pair<std::size_t,std::size_t>> starts;
+    for(std::size_t i=0;i+3<=b.size();++i) {
+        if(b[i]||b[i+1])continue;
+        if(b[i+2]==1){starts.emplace_back(i,i+3);i+=2;}
+        else if(i+3<b.size()&&b[i+2]==0&&b[i+3]==1){starts.emplace_back(i,i+4);i+=3;}
+    }
+    std::string out;char t[32];
+    for(std::size_t k=0;k<starts.size()&&k<12;++k) {
+        const auto nal=starts[k].second;const auto end=k+1<starts.size()?starts[k+1].first:b.size();
+        if(nal>=b.size())break;
+        std::snprintf(t,sizeof(t),"%s%u:%zu",out.empty()?"":" ",hevc?(b[nal]>>1)&63u:b[nal]&31u,end-nal);out+=t;
+    }
+    if(starts.size()>12)out+=" ...";
+    return out.empty()?"no-start-code":out;
+}
 // RFC 3550 reception statistics for the receiver report.
 struct Reception {
     std::uint32_t ssrc=0;std::optional<std::uint64_t> base;std::uint64_t highest=0;std::uint64_t received=0;
@@ -268,6 +290,21 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     unsigned long long statsFrames=0;std::uint32_t srtcpIndex=0;
     std::vector<std::uint8_t> datagram(65536);m::Bytes payload,response;
     std::vector<dtls::Bytes> records;
+    // SCTP association + upstream's six data channels on the DTLS bundle, and the NVST control
+    // plane on top (keepalive, activation, IDR/RFI recovery, frame ACKs, QoS with bandwidth).
+    std::uint32_t sctpTag=0,sctpTsn=0;randomBytes(&sctpTag,sizeof(sctpTag));randomBytes(&sctpTsn,sizeof(sctpTsn));
+    sc::Association association(sctpTag|1u,sctpTsn);sc::DataChannels channels(association);sc::addNvstChannels(channels);
+    std::vector<sc::Bytes> sctpOut;std::uint64_t dtlsConnectedAt=0;bool sctpConnectTried=false,sctpWasEstablished=false;
+    ctl::Recovery recovery;ctl::BandwidthEstimator bandwidth;
+    std::optional<std::uint16_t> inputVersion;bool activationSent=false;
+    std::uint64_t lastControlKeepalive=0,lastQos=0,lastControlLog=0;ctl::Bytes reportBatch;std::uint32_t qosSequence=0;
+    struct QosSnapshot{std::uint32_t ssrc=0;std::uint64_t base=0,highest=0,received=0;bool valid=false;} lastQosSnapshot;
+    std::uint32_t lastSenderFrame=0;std::uint64_t completedBytes=0;
+    std::map<std::uint32_t,std::uint64_t> firstPacketAt;
+    std::map<unsigned,unsigned long long> controlCodes;
+    unsigned long long controlIn=0,controlKeepalives=0,qosSent=0,acksSent=0,controlSendFailed=0,withheld=0,sinkRejectLogs=0,gapLogs=0,
+                       packetIndexJumps=0,auLogs=0,keyframeLogs=0;
+    std::optional<std::uint32_t> lastPacketIndex;unsigned lastLossCount=0;unsigned long long jumpsAtLastFrame=0;
     std::uint64_t tiebreaker=0;randomBytes(&tiebreaker,sizeof(tiebreaker));
     const char* stopReason="time limit reached";
     const bool useDtls=dtlsReady&&!unified;
@@ -297,13 +334,32 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         }
         records.clear();
     };
+    auto flushSctp=[&]{
+        if(sctpOut.empty())return;
+        for(const auto& packet:sctpOut)endpoint.write(packet.data(),packet.size(),records);
+        sctpOut.clear();flushDtls();
+    };
+    auto sendControl=[&](std::uint16_t sid,const ctl::Bytes& bytes,std::uint64_t t)->bool {
+        const bool ok=channels.send(sid,bytes.data(),bytes.size(),t/1000,sctpOut);
+        if(!ok&&++controlSendFailed<=4)log("CLASSIC-STREAM control send failed sid=%u bytes=%zu established=%d open=%d outstanding=%zu",sid,bytes.size(),association.established(),channels.isOpen(sid),association.outstanding());
+        return ok;
+    };
+    auto flushReports=[&](std::uint64_t t) {
+        if(reportBatch.empty())return;
+        if(sendControl(sc::sidControlPartial,reportBatch,t))reportBatch.clear();
+        else if(reportBatch.size()>ctl::maxReportBytes)reportBatch.clear();
+    };
     auto driveDtls=[&](std::uint64_t t) {
         if(!useDtls||!dtlsStartedAt)return;
         const auto before=endpoint.state();
         endpoint.step(t/1000,records);flushDtls();
         if(endpoint.state()==dtls::State::connected) {
             std::uint8_t app[2048];
-            for(int i=0;i<16;++i){const long n=endpoint.read(app,sizeof(app),records);if(n<=0)break;if(++bundleApp<=4)log("CLASSIC-STREAM bundle DTLS application data #%llu bytes=%ld first=%02x",bundleApp,n,app[0]);}
+            for(int i=0;i<32;++i) {
+                const long n=endpoint.read(app,sizeof(app),records);if(n<=0)break;
+                if(++bundleApp<=4)log("CLASSIC-STREAM bundle DTLS application data #%llu bytes=%ld first=%02x",bundleApp,n,app[0]);
+                association.input(app,static_cast<std::size_t>(n),t/1000,sctpOut);
+            }
             flushDtls();
         }
         if(before==dtls::State::handshake&&endpoint.state()!=dtls::State::handshake&&!dtlsLogged) {
@@ -316,6 +372,80 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
                        static_cast<unsigned>(-endpoint.lastError()),endpoint.records());
         }
+    };
+    // SCTP timers, channel opening, inbound control messages, and the client control plane
+    // (upstream run_nvst_webrtc_bundle: only after PLAY for keepalive/QoS/IDR).
+    auto driveControl=[&](std::uint64_t t) {
+        if(!useDtls||endpoint.state()!=dtls::State::connected)return;
+        if(!dtlsConnectedAt)dtlsConnectedAt=t;
+        // Upstream (str0m client) sends its own INIT right away; the seat sends one too. Answer
+        // the seat's INIT, and send ours only if none arrived within 500 ms.
+        if(!sctpConnectTried&&!association.peerInitSeen()&&t-dtlsConnectedAt>=500000){sctpConnectTried=true;association.connect(t/1000,sctpOut);}
+        association.poll(t/1000,sctpOut);
+        if(association.established()&&!sctpWasEstablished){sctpWasEstablished=true;log("CLASSIC-PROBE stream sctp established after=%llums (dtls+%llums)",ms(armed),(unsigned long long)((t-dtlsConnectedAt)/1000));}
+        channels.openAll(t/1000,sctpOut);
+        std::vector<sc::Message> application;std::vector<std::string> events;
+        channels.process(t/1000,sctpOut,application,events);
+        for(const auto& e:association.events)log("CLASSIC-STREAM sctp %s",e.c_str());
+        association.events.clear();
+        for(const auto& e:events)log("CLASSIC-PROBE stream sctp %s",e.c_str());
+        for(const auto& message:application) {
+            ++controlIn;
+            const auto* channel=channels.find(message.sid);
+            const char* label=channel?channel->label.c_str():"?";
+            ctl::Bytes data=message.data;
+            for(std::size_t at=0;data.size()-at>=4;) {
+                const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
+                ++controlCodes[static_cast<unsigned>(data[at]|data[at+1]<<8)];at+=4+len;
+            }
+            if(controlIn<=40)log("CLASSIC-STREAM control in #%llu sid=%u label=%s bytes=%zu %s",controlIn,message.sid,label,data.size(),ctl::describe(data.data(),data.size()).c_str());
+            if(message.sid==sc::sidControlReliable&&!inputVersion) {
+                if(const auto v=ctl::inputProtocolVersion(data.data(),data.size())){inputVersion=v;log("CLASSIC-PROBE stream control input version=%u after=%llums",*v,ms(armed));}
+            }
+        }
+        if(playing&&channels.isOpen(sc::sidControlReliable)) {
+            if(!lastControlKeepalive||t-lastControlKeepalive>=3000000){if(sendControl(sc::sidControlReliable,ctl::keepalive(0),t))++controlKeepalives;lastControlKeepalive=t;}
+            if(inputVersion&&!activationSent) {
+                bool all=true;for(const auto& command:ctl::activationChain((t-armed)))all=sendControl(sc::sidControlReliable,command,t)&&all;
+                activationSent=true;log("CLASSIC-PROBE stream control activation sent=%d (window state 19, cursor capture, input enable)",all);
+            }
+            if(const auto range=recovery.rfiDue(t)) {
+                const bool ok=sendControl(sc::sidControlReliable,ctl::frameInvalidation(range->first,range->second,0),t);
+                if(recovery.rfiSent<=5)log("CLASSIC-PROBE stream recovery RFI frames=%llu..%llu sent=%d #%llu",(unsigned long long)range->first,(unsigned long long)range->second,ok,recovery.rfiSent);
+            }
+            if(recovery.idrDue(t)) {
+                const bool ok=sendControl(sc::sidControlReliable,ctl::idrRequest(),t);
+                if(recovery.idrSent<=5||recovery.idrSent%50==0)log("CLASSIC-PROBE stream recovery IDR request #%llu sent=%d waiting=%llums",recovery.idrSent,ok,(unsigned long long)((t-recovery.keyframeRequestedAt)/1000));
+            }
+        } else if(playing) {
+            recovery.rfiDue(t); // keep the backstop timer running; the IDR stays armed until the channel opens
+        }
+        // Frame ACKs + QoS every 50 ms on control_channel_partially_reliable (one message per batch).
+        if(playing&&channels.isOpen(sc::sidControlPartial)&&t-lastQos>=50000) {
+            ctl::QosReport report;report.sequence=++qosSequence;report.senderFrame=lastSenderFrame;report.bytesReceived=static_cast<std::uint32_t>(completedBytes);
+            report.clientTime90khz=static_cast<std::uint32_t>(((t-armed)/1000)*90);report.bandwidth=bandwidth.report(t);
+            QosSnapshot current{reception.ssrc,reception.base.value_or(0),reception.highest,reception.received,reception.ssrc!=0};
+            if(lastQosSnapshot.valid&&current.valid&&current.ssrc==lastQosSnapshot.ssrc&&current.highest>=lastQosSnapshot.highest&&current.received>=lastQosSnapshot.received) {
+                const auto expected=current.highest-lastQosSnapshot.highest,received=current.received-lastQosSnapshot.received;
+                if(expected)report.lossPerTenThousand=static_cast<std::uint16_t>((expected>received?expected-received:0)*10000/expected);
+            }
+            if(current.valid)lastQosSnapshot=current;
+            const auto bytes=report.command();
+            if(reportBatch.size()+bytes.size()>ctl::maxReportBytes)flushReports(t);
+            reportBatch.insert(reportBatch.end(),bytes.begin(),bytes.end());
+            flushReports(t);
+            ++qosSent;lastQos=t;
+            if(qosSent==1||qosSent%200==0)log("CLASSIC-STREAM qos #%llu acks=%llu estimateKbps=%u utilization=%u%% queueDelayUs=%u jitterUs=%u lossyFrames=%u loss=%u/10000 framesObserved=%u",
+                qosSent,acksSent,report.bandwidth.estimateKbps,report.bandwidth.utilizationPercent,report.bandwidth.queueDelayUs,report.bandwidth.jitterUs,
+                report.bandwidth.lossyFrames,report.lossPerTenThousand,bandwidth.framesObserved());
+        }
+        if(t-lastControlLog>=10000000&&association.established()) {
+            lastControlLog=t;std::string codes;char c[32];
+            for(const auto& [code,count]:controlCodes){std::snprintf(c,sizeof(c),"%s0x%04x:%llu",codes.empty()?"":" ",code,count);codes+=c;}
+            log("CLASSIC-STREAM control stats in=%llu codes=[%s] keepalive=%llu qos=%llu acks=%llu rfi=%llu idr=%llu sendFailed=%llu sctp in=%llu out=%llu retx=%llu outstanding=%zu",
+                controlIn,codes.c_str(),controlKeepalives,qosSent,acksSent,recovery.rfiSent,recovery.idrSent,controlSendFailed,association.stats.packetsIn,association.stats.packetsOut,association.stats.retransmits,association.outstanding());
+        }
+        flushSctp();
     };
     // One pass over both sockets; false on a socket error.
     auto pump=[&]()->bool {
@@ -388,6 +518,19 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             const auto nv=m::parseNv(header.nv);
             if(out.decrypted<=6)log("CLASSIC-STREAM packet #%llu bytes=%zu seq=%u pt=%u ssrc=%08x frame=%u packet=%u flags=%x block=%u/%u shard=%u/%u fec=%u%%",
                 out.decrypted,size,header.sequence,header.payloadType,header.ssrc,nv.frameIndex,nv.packetIndex,nv.flags,nv.block,nv.lastBlock,nv.shard,nv.dataShards,nv.repairPercent);
+            // The 24-bit stream packet index runs across frames (data and parity): a jump means
+            // packets the socket never delivered (upstream FrameDiscontinuity).
+            if(lastPacketIndex&&nv.packetIndex!=((*lastPacketIndex+1)&0xffffffu)) {
+                ++packetIndexJumps;
+                if(packetIndexJumps<=5)log("CLASSIC-STREAM packet index jump %u -> %u (frame=%u seq=%u)",*lastPacketIndex,nv.packetIndex,nv.frameIndex,header.sequence);
+            }
+            lastPacketIndex=nv.packetIndex;
+            const auto arrived=now();
+            if(nv.fec)bandwidth.observeParity(nv.frameIndex,static_cast<std::uint32_t>(index));
+            else {
+                bandwidth.observe(nv.frameIndex,static_cast<std::uint32_t>(index),header.timestamp,payload.size(),nv.startOfFrame(),nv.endOfFrame(),arrived);
+                firstPacketAt.emplace(nv.frameIndex,arrived);
+            }
             m::Frame frame;
             if(!assembler.push(nv,index,payload.data(),payload.size(),frame))continue;
             ++out.frames;if(frame.keyframe)++out.keyframes;
@@ -396,7 +539,43 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(out.frames<=5||(frame.keyframe&&out.keyframes<=3))
                 log("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
                     frame.keyframe,frame.frameType,frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
-            if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe))++sinkRejected;
+            if(frame.keyframe&&out.keyframes>1&&++keyframeLogs<=10)
+                log("CLASSIC-PROBE stream keyframe #%llu index=%u bytes=%zu type=%d (recovery requests=%llu idrSent=%llu)",out.keyframes,frame.index,frame.bytes.size(),frame.frameType,recovery.keyframeRequests,recovery.idrSent);
+            // Frame ACK record (upstream CompletedFrameFeedback): first packet time from the transport origin.
+            std::optional<double> firstMs;
+            if(const auto at=firstPacketAt.find(frame.index);at!=firstPacketAt.end())firstMs=double(at->second-armed)/1000.0;
+            for(auto it=firstPacketAt.begin();it!=firstPacketAt.end()&&static_cast<std::int32_t>(it->first-frame.index)<=0;)it=firstPacketAt.erase(it);
+            while(firstPacketAt.size()>64)firstPacketAt.erase(firstPacketAt.begin());
+            lastSenderFrame=frame.index;completedBytes+=frame.bytes.size();
+            if(playing&&channels.isOpen(sc::sidControlPartial)) {
+                const auto ack=ctl::frameAck(frame.index,firstMs,static_cast<std::uint32_t>(frame.bytes.size()));
+                if(reportBatch.size()+ack.size()>ctl::maxReportBytes)flushReports(arrived);
+                reportBatch.insert(reportBatch.end(),ack.begin(),ack.end());++acksSent;
+            }
+            // nvst_invalidation.rs: a frame-index gap or a loss inside the assembler withholds
+            // frames until an I / intra-refresh / RefPicI frame; RFI then IDR go out on SID 0.
+            const unsigned lossCount=assembler.dropped+assembler.malformed;
+            const bool lossBefore=lossCount!=lastLossCount||packetIndexJumps!=jumpsAtLastFrame;
+            const auto gapsBefore=recovery.gaps;
+            const bool admitted=recovery.admit(frame.index,frame.frameType,frame.keyframe,lossBefore,arrived);
+            if(recovery.gaps!=gapsBefore&&++gapLogs<=5)
+                log("CLASSIC-PROBE stream frame gap #%llu before index=%u lossBefore=%d packetIndexJumps=%llu rtpLost=%lld assemblerLost=%u",recovery.gaps,frame.index,lossBefore,packetIndexJumps,
+                    reception.base?static_cast<long long>(reception.highest-*reception.base+1)-static_cast<long long>(reception.received):0LL,assembler.dropped);
+            lastLossCount=lossCount;jumpsAtLastFrame=packetIndexJumps;
+            if(!admitted){++withheld;continue;}
+            if(sinkStarted&&auLogs<5){++auLogs;log("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
+            if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe)) {
+                ++sinkRejected;
+                // The decoder waits for an IDR (decode error, queue overflow): ask for one now.
+                if(!recovery.keyframeNeeded()) {
+                    recovery.requestKeyframe(arrived);
+                    if(++sinkRejectLogs<=5) {
+                        SinkStats sink;if(c.sink.stats)c.sink.stats(c.sink.context,sink);
+                        log("CLASSIC-PROBE stream decoder refused AU index=%u type=%d bytes=%zu nals=[%s] decoded=%u error=%d queue=%u/%u queueDrops=%u resets=%u: requesting IDR",
+                            frame.index,frame.frameType,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str(),sink.decoded,sink.error,sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets);
+                    }
+                }
+            }
         }
         if(!unified)for(int burst=0;burst<64;++burst) {
             std::uint32_t ip=0;std::uint16_t port=0;
@@ -415,6 +594,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(bundleIn<=6)log("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
         }
         driveDtls(now());
+        driveControl(now());
         const auto t2=now();
         // SrtcpSender::poll_receiver_report: once per second after the media SSRC is known.
         if(sendReports&&reception.ssrc&&t2-lastReport>=1000000) {
@@ -436,6 +616,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 (unsigned long long)((t2-armed)/1000000),playing,out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,
                 assembler.dropped,assembler.malformed,reports,natt,out.stunOk,bundleIn,bundleStun,static_cast<int>(useDtls?endpoint.state():dtls::State::idle),bundleDtls,dtlsSent,
                 sink.decoded,sink.presented,sink.error);
+            log("CLASSIC-STREAM recovery t=%llus sinkRejected=%llu withheld=%llu gaps=%llu pktJumps=%llu rtpLost=%lld keyframeNeeded=%d rfi=%llu idr=%llu recovered=I%llu/IR%llu/RPI%llu queue=%u peak=%u queueDrops=%u resets=%u decodeCalls=%u sctp=%d ch0=%d ch6=%d ctlIn=%llu qos=%llu acks=%llu",
+                (unsigned long long)((t2-armed)/1000000),sinkRejected,withheld,recovery.gaps,packetIndexJumps,
+                reception.base?static_cast<long long>(reception.highest-*reception.base+1)-static_cast<long long>(reception.received):0LL,
+                recovery.keyframeNeeded(),recovery.rfiSent,recovery.idrSent,recovery.recoveredI,recovery.recoveredIntraRefresh,recovery.recoveredRefPicI,
+                sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets,sink.decodeCalls,association.established(),channels.isOpen(sc::sidControlReliable),
+                channels.isOpen(sc::sidControlPartial),controlIn,qosSent,acksSent);
             statsFrames=out.frames;lastStats=t2;
         }
         return true;
@@ -484,6 +670,18 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     log("CLASSIC-PROBE stream frames=%llu keyframes=%llu fps=%.1f bytes=%llu fecPackets=%u lostFrames=%u malformed=%u stale=%u sinkRejected=%llu decoded=%u presented=%u decoderDropped=%u idr=%u decodeError=%d decoded=%dx%d",
         out.frames,out.keyframes,out.fps,out.bytes,assembler.fecPackets,assembler.dropped,assembler.malformed,assembler.stale,sinkRejected,
         out.sink.decoded,out.sink.presented,out.sink.dropped,out.sink.idr,out.sink.error,out.sink.width,out.sink.height);
+    {
+        std::string codes;char cc[32];
+        for(const auto& [code,count]:controlCodes){std::snprintf(cc,sizeof(cc),"%s0x%04x:%llu",codes.empty()?"":" ",code,count);codes+=cc;}
+        log("CLASSIC-PROBE stream recovery gaps=%llu withheld=%llu pktJumps=%llu rfi=%llu idr=%llu keyframeRequests=%llu backstops=%llu recovered=I%llu/IR%llu/RPI%llu keyframes=%llu sinkRejected=%llu",
+            recovery.gaps,withheld,packetIndexJumps,recovery.rfiSent,recovery.idrSent,recovery.keyframeRequests,recovery.backstops,recovery.recoveredI,recovery.recoveredIntraRefresh,
+            recovery.recoveredRefPicI,out.keyframes,sinkRejected);
+        const auto bw=bandwidth.report(now());
+        log("CLASSIC-PROBE stream control sctp=%d channelsOpen=%zu inputVersion=%d activation=%d in=%llu codes=[%.200s] keepalive=%llu qos=%llu acks=%llu estimateKbps=%u sctpIn=%llu sctpOut=%llu retx=%llu badChecksum=%llu",
+            association.established(),static_cast<std::size_t>(std::count_if(channels.channels().begin(),channels.channels().end(),[](const sc::DataChannels::Channel& ch){return ch.open;})),
+            inputVersion?static_cast<int>(*inputVersion):-1,activationSent,controlIn,codes.c_str(),controlKeepalives,qosSent,acksSent,bw.estimateKbps,
+            association.stats.packetsIn,association.stats.packetsOut,association.stats.retransmits,association.stats.badChecksum);
+    }
     std::snprintf(out.message,sizeof(out.message),"%s: %llu frames (%llu key) %.1f fps, decoded %u presented %u %dx%d",stopReason,out.frames,out.keyframes,out.fps,
                   out.sink.decoded,out.sink.presented,out.sink.width,out.sink.height);
     return out;

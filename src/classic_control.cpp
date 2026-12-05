@@ -135,6 +135,9 @@ void BandwidthEstimator::observe(std::uint32_t frame,std::uint32_t sequence,std:
     }
     active_=Frame{frame,at,at,extended,extended,sequence,bytes,0,started,ended,true};
 }
+void BandwidthEstimator::observeParity(std::uint32_t frame,std::uint32_t sequence) {
+    if(active_&&active_->number==frame&&sequence>active_->lastSequence){if(sequence!=active_->lastSequence+1)active_->contiguous=false;active_->lastSequence=sequence;}
+}
 BandwidthFeedback BandwidthEstimator::report(std::uint64_t at) const {
     if(!firstArrival_||!minimumTransit_||!transitCount_)return {};
     double samples[16];std::copy(transits_,transits_+16,samples);std::sort(samples,samples+transitCount_);

@@ -2,7 +2,9 @@
 // Level-3 probe end to end against a scripted seat: CloudMatch ready, RTSP OPTIONS/DESCRIBE/
 // SETUP/ANNOUNCE/PLAY/TEARDOWN, then a fake Mjolnir peer that answers the NATT ping and sends
 // two SRTP-GCM video frames (FEC-sharded keyframe + delta) encrypted with the ANNOUNCEd key.
+#include "classic_control.hpp"
 #include "classic_dtls.hpp"
+#include "classic_sctp.hpp"
 #include "classic_media.hpp"
 #include "classic_probe.hpp"
 #include <cassert>
@@ -50,7 +52,37 @@ struct Net {
     Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<media::Bytes>> inbox;
     bool served=false,nattAnswered=false;unsigned rr=0,natt=0,bundleIce=0,dtlsIn=0,stunProbes=0;media::Bytes keyframe,delta;
     classic::dtls::Endpoint* seat=nullptr;const std::uint64_t* clock=nullptr; // seat-side DTLS server
+    // Seat-side SCTP: sends INIT first (as the live seat does), accepts the client's channels,
+    // sends its input version on control_channel_reliable, records the control codes it gets.
+    classic::sctp::Association* sctp=nullptr;classic::sctp::DataChannels* channels=nullptr;
+    bool sctpInit=false,versionSent=false;std::map<unsigned,unsigned> codes;std::map<unsigned,unsigned> codesBySid;media::Bytes rfi;
 };
+void seatPump(Net& n,int h) {
+    std::vector<classic::dtls::Bytes> records;n.seat->step(*n.clock/1000,records);
+    if(n.seat->state()==classic::dtls::State::connected) {
+        const auto ms=*n.clock/1000;std::vector<classic::sctp::Bytes> out;
+        std::uint8_t app[4096];
+        for(long got;(got=n.seat->read(app,sizeof(app),records))>0;)n.sctp->input(app,static_cast<std::size_t>(got),ms,out);
+        if(!n.sctpInit){n.sctpInit=true;n.sctp->connect(ms,out);}
+        n.sctp->poll(ms,out);
+        std::vector<classic::sctp::Message> messages;std::vector<std::string> events;n.channels->process(ms,out,messages,events);
+        for(const auto& m:messages) {
+            for(std::size_t at=0;m.data.size()-at>=4;) {
+                const unsigned code=m.data[at]|m.data[at+1]<<8;const std::size_t len=m.data[at+2]|m.data[at+3]<<8;
+                if(at+4+len>m.data.size())break;
+                ++n.codes[code];++n.codesBySid[code<<8|m.sid];
+                if(code==0x0301&&n.rfi.empty())n.rfi.assign(m.data.begin()+static_cast<std::ptrdiff_t>(at),m.data.begin()+static_cast<std::ptrdiff_t>(at+4+len));
+                at+=4+len;
+            }
+        }
+        if(!n.versionSent&&n.channels->isOpen(0)) {
+            const std::uint8_t version[]={0x0e,0x02,0x02,0x00,0x02,0x00};
+            n.versionSent=n.channels->send(0,version,sizeof(version),ms,out);
+        }
+        for(const auto& packet:out)n.seat->write(packet.data(),packet.size(),records);
+    }
+    for(auto& r:records)n.inbox[h].push_back(r);
+}
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
 int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;if(!port){port=n.next;n.next=static_cast<std::uint16_t>(n.next+n.step);}n.ports[h]=port;return h;}
 std::uint16_t udpPort(void* p,int h){return static_cast<Net*>(p)->ports[h];}
@@ -81,11 +113,10 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     if(size>=2&&data[0]==0x81&&data[1]==201){assert(port==47998&&n.ports[h]==49005);++n.rr;return true;}
     if(port==47999) {
         assert(n.ports[h]==49006);
-        if(data[0]<20||data[0]>63){++n.bundleIce;return true;}
+        if(data[0]<20||data[0]>63){++n.bundleIce;seatPump(n,h);return true;}
         // DTLS record for the seat: let its server endpoint answer on the bundle socket.
         ++n.dtlsIn;n.seat->input(data,size);
-        std::vector<classic::dtls::Bytes> records;n.seat->step(*n.clock/1000,records);
-        for(auto& r:records)n.inbox[h].push_back(r);
+        seatPump(n,h);
         return true;
     }
     assert(port==47998&&n.ports[h]==49005);++n.natt;
@@ -113,6 +144,9 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     media::Bytes second={0x01,8,0,2,0,0,0,0};second.insert(second.end(),n.delta.begin(),n.delta.end());
     n.inbox[h].push_back(nvPacket(keys,104,2,0x07,0,1,second));
     auto forged=nvPacket(keys,105,3,0x07,0,1,second);forged[30]^=1;n.inbox[h].push_back(forged);
+    // Frame 3 never arrives intact: P-frame 4 must be withheld and frames 3..3 invalidated.
+    media::Bytes fourth={0x01,8,0,1,0,0,0,0};fourth.insert(fourth.end(),n.delta.begin(),n.delta.end());
+    n.inbox[h].push_back(nvPacket(keys,106,4,0x07,0,1,fourth));
     n.served=true;return true;
 }
 long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned) {
@@ -131,6 +165,8 @@ int main() {
     Channel channel;Net net;net.channel=&channel;Decoder decoder;std::uint64_t clock=0;
     classic::dtls::Endpoint seat;std::string seatFingerprint,seatError;assert(seat.init(false,seatFingerprint,seatError));
     net.seat=&seat;net.clock=&clock;
+    classic::sctp::Association seatSctp(0x5ea75ea7,4242);classic::sctp::DataChannels seatChannels(seatSctp);
+    net.sctp=&seatSctp;net.channels=&seatChannels;
     const auto describeSdp=describeFor(seatFingerprint);
     net.keyframe={0,0,0,1,0x40,0x01,0x0c,0x01,0,0,0,1,0x26,0x01,0xaf,0x09,0x77,0x31,0x55};
     net.delta={0,0,0,1,0x02,0x01,0xd0,0x11};
@@ -161,7 +197,7 @@ int main() {
     assert(net.served&&net.natt>1&&net.bundleIce>0&&net.rr>=1);
     assert(decoder.started&&decoder.stopped&&decoder.hevc&&decoder.w==3840&&decoder.h==2160&&decoder.fps==120);
     assert(decoder.units.size()==2&&decoder.units[0]==net.keyframe&&decoder.keys[0]&&decoder.units[1]==net.delta&&!decoder.keys[1]);
-    assert(result.frames==2&&result.keyframes==1&&result.decoded==2);
+    assert(result.frames==3&&result.keyframes==1&&result.decoded==2);
     assert(logged("CLASSIC-PROBE stream ANNOUNCE status=200")&&logged("decrypt failed #1")&&logged("video peer answered STUN (success)"));
     assert(logged("CLASSIC-PROBE stream reserved selection=preferred video=49005 bundle=49006"));
     // DTLS: started (no inbound ICE from this fake seat, so after 3 s), connected before PLAY, both
@@ -170,12 +206,24 @@ int main() {
     assert(seat.state()==classic::dtls::State::connected&&net.dtlsIn>=2);
     assert(classic::dtls::normalizeFingerprint(seat.peerFingerprint())==classic::dtls::normalizeFingerprint(media::attribute(announce,"fingerprint").value()));
     assert(!logged("DTLS not connected before PLAY"));
+    // SCTP: the seat's INIT answered, upstream's six channels opened, the input version read,
+    // then keepalive, activation (window state 0x0320), QoS and frame ACKs on their channels.
+    assert(seatSctp.established()&&logged("CLASSIC-PROBE stream sctp established")&&logged("CLASSIC-STREAM sctp INIT in"));
+    for(const auto sid:{0,2,4,6,8,10})assert(seatChannels.isOpen(static_cast<std::uint16_t>(sid)));
+    assert(seatChannels.find(6)->label=="control_channel_partially_reliable"&&!seatChannels.find(6)->ordered);
+    assert(logged("CLASSIC-PROBE stream control input version=2")&&logged("CLASSIC-PROBE stream control activation sent=1"));
+    assert(net.codesBySid[0x0200<<8|0]>=1&&net.codesBySid[0x0320<<8|0]==1&&net.codesBySid[0x020b<<8|0]==2);
+    assert(net.codesBySid[0x0207<<8|6]>=10&&net.codesBySid[0x0204<<8|6]>=2);
+    // Recovery: frame 3 lost, 4 withheld, RFI 3..3 on SID 0 then the IDR backstop.
+    assert(logged("CLASSIC-PROBE stream frame gap #1 before index=4")&&logged("CLASSIC-PROBE stream recovery RFI frames=3..3 sent=1"));
+    assert(net.rfi==classic::control::frameInvalidation(3,3,0)&&net.codesBySid[0x0302<<8|0]>=1&&logged("CLASSIC-PROBE stream recovery IDR request #1 sent=1"));
+    assert(logged("withheld=1")&&logged("CLASSIC-PROBE stream AU #1 index=1 type=1 key=1")&&logged("nals=[32:"));
     // Receive-path check against the public STUN server, from both sockets.
     assert(net.stunProbes==2&&logged("stun-probe s1.stun.gamestream.nvidia.com socket=video local=49005 mapped=203.0.x.x:50005 portPreserved=0"));
     assert(logged("stun-probe s1.stun.gamestream.nvidia.com socket=bundle local=49006 mapped=203.0.x.x:50006"));
     assert(logged("CLASSIC-STREAM resolve")==false&&logged("bundle targets 203.0.113.9:{47999}"));
     assert(logged("shape=type=0001 len=")&&logged("0024:4 802a:8 0025:0 0008:20 8028:4]"));
-    assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=2 key=1"));
+    assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=3 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
     const auto key=media::attribute(announce,"runtime.encryptionKey").value();
     const auto pwd=media::attribute(announce,"ice-pwd").value();

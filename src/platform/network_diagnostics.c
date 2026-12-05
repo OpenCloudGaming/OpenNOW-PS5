@@ -22,9 +22,19 @@ void opennow_network_result(const char* operation,int result,int error) {
     opennow_network_note(line);
 }
 
+void opennow_classic_note(const char* message);
+// Classic stream attempt: decoder notes are mirrored into classic-probe.log ("MEDIA ..."),
+// with their own budget, so the stream log alone explains a decoder failure.
+static int media_mirror;
+static unsigned media_mirrored;
+void opennow_media_mirror_classic(int enabled) {__atomic_store_n(&media_mirror,enabled,__ATOMIC_RELAXED);}
+
 // Whitelisted media counters/SDP codec lines only, never ICE credentials or payloads.
 void opennow_media_note(const char* message) {
     static unsigned count;
+    if (message&&__atomic_load_n(&media_mirror,__ATOMIC_RELAXED)&&__atomic_fetch_add(&media_mirrored,1,__ATOMIC_RELAXED)<80) {
+        char line[400];snprintf(line,sizeof(line),"MEDIA %.390s",message);opennow_classic_note(line);
+    }
     if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=160) return;
     int fd=sceKernelOpen(opennow_storage_file("media.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
     if(fd<0)return;

@@ -56,6 +56,7 @@ int sceSystemServiceLoadExec(const char*,const char**);
 int sceSystemServiceParamGetInt(int,int*);
 void opennow_media_note(const char*);
 void opennow_classic_note(const char*);
+void opennow_media_mirror_classic(int);
 #ifndef OPENNOW_HOST_PREVIEW
 int ps5_socket_close(int);
 int ps5_socket_poll(struct pollfd*,nfds_t,int);
@@ -412,6 +413,8 @@ bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fp
     const opennow::StreamSettings settings{static_cast<int>(width),static_cast<int>(height),static_cast<int>(fps),100000,
         hevc?VideoMode::hevcMain10SdrHardware:VideoMode::h264Hardware,opennow::QualityMode::original,opennow::NetworkPolicy::fixed};
     const bool qualified=acceptSettings(settings);
+    // Decoder notes (NATIVE decode rc/error, HEVC SPS, VIDEO units) also go to classic-probe.log.
+    opennow_media_mirror_classic(1);
     const bool started=qualified&&media.start(settings,2);
     char line[160];std::snprintf(line,sizeof(line),"CLASSIC-PROBE stream decoder qualified=%d started=%d mode=%s %ux%u@%u",
         qualified,started,hevc?"hevc-main10-sdr":"h264",width,height,fps);opennow_classic_note(line);
@@ -424,10 +427,13 @@ bool classicSinkFrame(void*,const std::uint8_t* data,std::size_t size,bool) {ret
 void classicSinkStats(void*,opennow::classic::stream::SinkStats& stats) {
     stats.decoded=media.frames.load();stats.presented=media.presented.load();stats.dropped=media.dropped.load();stats.idr=media.idrFrames.load();
     stats.error=media.decodeError.load();stats.width=media.decodedWidth.load();stats.height=media.decodedHeight.load();
+    stats.queueDepth=media.queueDepth.load();stats.queuePeak=media.queuePeak.load();stats.queueDrops=media.queueDrops.load();
+    stats.recoveryResets=media.recoveryResets.load();stats.decodeCalls=media.decodeCalls.load();
 }
 void classicSinkStop(void*) {
     pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
+    opennow_media_mirror_classic(0);
 }
 #endif
 void setArtwork(bool enabled) noexcept {

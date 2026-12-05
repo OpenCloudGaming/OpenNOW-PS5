@@ -44,6 +44,8 @@ struct QosReport {
 class BandwidthEstimator {
 public:
     void observe(std::uint32_t frame,std::uint32_t sequence,std::uint32_t timestamp,std::size_t bytes,bool started,bool ended,std::uint64_t atUs);
+    // FEC parity packets only advance the frame's sequence (observe_parity).
+    void observeParity(std::uint32_t frame,std::uint32_t sequence);
     BandwidthFeedback report(std::uint64_t atUs) const;
     std::uint32_t framesObserved() const {return framesObserved_;}
 private:
