@@ -105,6 +105,6 @@ struct Model {
     const NetworkView* network=nullptr;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
-struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; };
+struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats=""; };
 void renderOverlay(ps5::demo::Canvas& canvas, const Overlay& overlay) noexcept;
 }

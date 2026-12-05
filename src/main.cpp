@@ -103,6 +103,8 @@ opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
 constexpr unsigned audioCapacity=2;
+// One-line stream statistics for the launcher overlay (classic: per second; WebRTC: status).
+char publishedStats[192]{};
 pthread_mutex_t viewMutex=PTHREAD_MUTEX_INITIALIZER;
 std::atomic_int command{0};
 opennow::Http* activeHttp=nullptr; // Set before UI loop; lifetime is the process.
@@ -480,6 +482,13 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
     pthread_mutex_unlock(&viewMutex);
 }
+void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
+    char line[sizeof(publishedStats)];
+    std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch \xC2\xB7 RTT n/a",
+        s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
+        s.lostFrames,s.rfi,s.idr,s.audioChannels);
+    pthread_mutex_lock(&viewMutex);std::memcpy(publishedStats,line,sizeof(line));pthread_mutex_unlock(&viewMutex);
+}
 void classicProgress(void*,const char* line) {
     pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",line);pthread_mutex_unlock(&viewMutex);
 }
@@ -801,7 +810,8 @@ void* worker(void*) {
                             env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
                             classicPlay.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
-                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl};
+                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
+                            pthread_mutex_lock(&viewMutex);publishedStats[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;
                             pthread_mutex_lock(&viewMutex);publishedLaunch=*chosen;pthread_mutex_unlock(&viewMutex);
                         }
@@ -918,6 +928,8 @@ void* worker(void*) {
         if(stream.takeRumble(rumble))publishedRumble={rumble,now,publishedRumble.revision+1,streamGeneration};
         if(stream.active()) {
             std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",stream.status());
+            std::snprintf(publishedStats,sizeof(publishedStats),"WEBRTC %dx%d %s%s %d fps \xC2\xB7 %s",launchSettings.width,launchSettings.height,
+                launchSettings.tenBit()?"HEVC":"H.264",launchSettings.hdr()?" HDR":"",launchSettings.fps,stream.status());
             const auto& timer=stream.sessionTimer();
             if(timer.active) {
                 const auto elapsed=now>=timer.receivedAt?(now-timer.receivedAt)/1000000:0;
@@ -1043,6 +1055,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::uint64_t rumbleSession=0;
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
     static opennow::NetworkView network;
+    static char stats[sizeof(publishedStats)];
     unsigned cancelledRegion=0;
     static opennow::ui::HomeTile tile;
     static char tileStep[96];
@@ -1053,6 +1066,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
     network=publishedNetwork;
+    const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0;
+    std::memcpy(stats,publishedStats,sizeof(stats));
     cancelledRegion=supersededRegion;
     rumbleNotice=publishedRumble;rumbleSession=publishedStreamGeneration;
     pthread_mutex_unlock(&viewMutex);
@@ -1346,10 +1361,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if(confirmSignOut&&screen!=Screen::settings)confirmSignOut=false;
     const bool overlay=streaming&&(keyboard.open||launcher.active);
     static bool previousOverlay=false,previousOverlayReady=false,previousStreaming=false;
-    const bool overlayChanged=overlay&&(input||!previousOverlay||previousOverlayReady!=inputReady);
+    const bool overlayChanged=overlay&&(input||!previousOverlay||previousOverlayReady!=inputReady||statsChanged);
     [[maybe_unused]] const bool overlayClosed=previousOverlay&&!overlay;
     previousOverlay=overlay;previousOverlayReady=inputReady;
-    const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server};
+    const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server,stats};
 #ifndef OPENNOW_HOST_PREVIEW
     if(streaming!=previousStreaming){opennow::gpu::invalidateVideo();previousStreaming=streaming;}
     if(streaming&&media.frames.load()) {

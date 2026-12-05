@@ -49,6 +49,13 @@ struct Sink {
     bool (*audioStart)(void*,int payload,int redPayload,unsigned channels)=nullptr;
     void (*audio)(void*,const std::uint8_t*,std::size_t,std::uint16_t sequence,std::uint8_t payloadType,std::uint32_t timestamp)=nullptr;
 };
+// Once a second while playing, for the in-stream stats overlay.
+struct LiveStats {
+    unsigned width=0,height=0,targetFps=0,bitDepth=8;bool hevc=false;
+    double receivedFps=0,decodedFps=0,presentedFps=0;unsigned kbps=0;
+    unsigned long long frames=0,lostFrames=0,fecRepaired=0,rfi=0,idr=0;
+    unsigned audioChannels=0;
+};
 // Playable session hooks (all optional; none set = bounded probe).
 struct Session {
     void* context=nullptr;
@@ -61,6 +68,7 @@ struct Session {
     void (*collectInput)(void*,std::uint64_t stampUs,bool final,std::vector<std::vector<std::uint8_t>>& packets)=nullptr;
     // Server control records from control_channel_reliable / _partially_reliable (rumble 0x010b, ...).
     void (*control)(void*,const std::uint8_t*,std::size_t)=nullptr;
+    void (*stats)(void*,const LiveStats&)=nullptr;
     bool active() const {return stopRequested||collectInput;}
 };
 struct Config {

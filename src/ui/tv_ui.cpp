@@ -1824,10 +1824,17 @@ void renderOverlay(Canvas& c, const Overlay& o) noexcept {
     } else items[count++]={Glyph::circle,o.launcher?"Back to mouse":"Close"};
     items[count++]=o.launcher?Hint{Glyph::options,"Exit",Glyph::r3}:Hint{Glyph::options,"Close",Glyph::triangle};
     hintRow(c,items,count,x+w-28-hintRowWidth(items,count),cy);
+    float below=y+h+12;
     if(o.server&&*o.server) {
-        c.roundRect(x,y+h+12,680,44,22,shell);
+        c.roundRect(x,below,680,44,22,shell);
         char text[192];std::snprintf(text,sizeof(text),"Server: %s",o.server);
-        fitted(c,Face::mono,15,x+22,y+h+34,text,636,muted);
+        fitted(c,Face::mono,15,x+22,below+22,text,636,muted);
+        below+=56;
+    }
+    // Stream statistics (resolution, codec, received/decoded/shown fps, bitrate, losses).
+    if(o.stats&&*o.stats&&!k.open) {
+        c.roundRect(x,below,w,44,22,shell);
+        fitted(c,Face::mono,15,x+22,below+22,o.stats,w-44,muted);
     }
     if(!k.open)return;
     const float ph=500, py=1080-40-ph;

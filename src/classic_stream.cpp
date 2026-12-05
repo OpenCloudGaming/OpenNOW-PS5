@@ -292,6 +292,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     bool videoPeerSeen=false,bundlePeerSeen=false,playing=false,inExchange=false,socketError=false,dtlsLogged=false;
     unsigned long long natt=0,ice=0,bundleIn=0,bundleStun=0,bundleDtls=0,bundleApp=0,dtlsSent=0,wrongSource=0,stunInvalid=0,rtcpIn=0,other=0,reports=0,noNv=0,sinkRejected=0,prePlay=0;
     unsigned long long statsFrames=0;std::uint32_t srtcpIndex=0;
+    std::uint64_t lastLive=armed;unsigned long long liveFrames=0,liveBytes=0;unsigned liveDecoded=0,livePresented=0;
     std::vector<std::uint8_t> datagram(65536);m::Bytes payload,response;
     std::vector<dtls::Bytes> records;
     // SCTP association + upstream's six data channels on the DTLS bundle, and the NVST control
@@ -683,6 +684,20 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         }
         // The keepalive drains the RTSP buffer, so never while an exchange waits for its reply.
         if(!inExchange&&c.keepalive&&t2-lastKeepalive>=2000000){c.keepalive();lastKeepalive=t2;}
+        if(playing&&c.play.stats&&t2-lastLive>=1000000) {
+            // In-stream overlay: rates over the last second.
+            SinkStats sink;if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,sink);
+            const double seconds=double(t2-lastLive)/1e6;
+            LiveStats live;live.width=sink.width>0?static_cast<unsigned>(sink.width):config.width;live.height=sink.height>0?static_cast<unsigned>(sink.height):config.height;
+            live.targetFps=config.fps;live.hevc=config.hevc;live.bitDepth=config.hevc?config.bitDepth:8;
+            live.receivedFps=double(out.frames-liveFrames)/seconds;
+            live.decodedFps=double(sink.decoded-liveDecoded)/seconds;live.presentedFps=double(sink.presented-livePresented)/seconds;
+            live.kbps=static_cast<unsigned>(double(out.bytes-liveBytes)*8/1000/seconds);
+            live.frames=out.frames;live.lostFrames=assembler.dropped+assembler.malformed+recovery.gaps;
+            live.rfi=recovery.rfiSent;live.idr=recovery.idrSent;live.audioChannels=sink.audioChannels;
+            c.play.stats(c.play.context,live);
+            liveFrames=out.frames;liveDecoded=sink.decoded;livePresented=sink.presented;liveBytes=out.bytes;lastLive=t2;
+        }
         if(t2-lastStats>=5000000) {
             SinkStats sink;if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,sink);
             log("CLASSIC-STREAM stats t=%llus playing=%d datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu dtls=%d in=%llu out=%llu decoded=%u presented=%u decodeError=%d",
