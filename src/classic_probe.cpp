@@ -146,8 +146,8 @@ std::uint64_t steadyMicros(void*) {return static_cast<std::uint64_t>(std::chrono
 // Milestones 3-4 between DESCRIBE and TEARDOWN; classic_stream.cpp bounds it to env.streamMs.
 template<class Exchange>
 void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string& target,const rtsp::Headers& common,const std::string& session,
-                   const std::string& describe,const ProbeTarget& probe,Result& result,std::string& buffer) {
-    stream::Context context;
+                   const std::string& describe,const ProbeTarget& probe,Result& result,std::string& buffer,std::function<void()>& idle) {
+    stream::Context context;context.idle=&idle;
     context.exchange=[&](const char* method,const std::string& uri,const rtsp::Headers& headers,const std::string& body,rtsp::Response& response,unsigned timeoutMs) {
         return exchangeTo(method,uri,headers,body,response,timeoutMs);
     };
@@ -187,14 +187,20 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
     if(!channel.open(channel.context,websocket.c_str(),sessionId,error,sizeof(error))){note(env,"CLASSIC-RTSP connect failed: %s",error);return;}
     const rtsp::Headers common{{"X-GS-Version","14.2"},{"Host",target.substr(8)},{"x-nv-sessionid",sessionId}};
     unsigned cseq=0;std::string buffer;
+    // While PLAY is in flight the stream attempt installs a pump here (short polls, UDP serviced).
+    std::function<void()> idle;
     auto exchangeTo=[&](const char* method,const std::string& uri,const rtsp::Headers& headers,const std::string& body,rtsp::Response& response,unsigned timeoutMs)->bool {
         ++cseq;
         if(!channel.send(channel.context,rtsp::request(method,uri,cseq,headers,body))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
+        const bool verbose=std::strcmp(method,"OPTIONS")&&std::strcmp(method,"DESCRIBE");
         unsigned waited=0;bool previewed=false;
         while(waited<timeoutMs) {
+            // Stray CRLF padding (a SETUP reply carried one extra) is not a reply: drop it before looking.
+            const auto start=buffer.find_first_not_of("\r\n");
+            buffer.erase(0,start==std::string::npos?buffer.size():start);
             if(!previewed&&!buffer.empty()) {
                 previewed=true;
-                note(env,"CLASSIC-RTSP %s raw bytes=%zu first=\"%s\"",method,buffer.size(),rtsp::preview(buffer,300).c_str());
+                note(env,"CLASSIC-RTSP %s raw bytes=%zu first=\"%s\"",method,buffer.size(),rtsp::preview(buffer,verbose?600:300).c_str());
             }
             for(;;) {
                 const int taken=rtsp::take(buffer,response);
@@ -206,17 +212,24 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
                     buffer.erase(0,next);continue;
                 }
                 if(!taken)break;
-                if(response.request){note(env,"CLASSIC-RTSP server request method=%.24s cseq=%u body=%zu (ignored)",response.method.c_str(),response.cseq,response.body.size());continue;}
-                if(response.cseq==cseq||!response.cseq) {
+                previewed=false;
+                if(response.request) {
+                    note(env,"CLASSIC-RTSP server request method=%.24s cseq=%u body=%zu headers=%zu (ignored) body=\"%s\"",response.method.c_str(),response.cseq,
+                         response.body.size(),response.headers.size(),rtsp::preview(response.body,200).c_str());
+                    continue;
+                }
+                if(response.status>0&&(response.cseq==cseq||!response.cseq)) {
                     note(env,"CLASSIC-RTSP %s status=%d cseq=%u body=%zu public=%.120s",method,response.status,response.cseq,response.body.size(),response.header("Public").c_str());
                     return true;
                 }
                 note(env,"CLASSIC-RTSP %s skipped response status=%d cseq=%u (expected %u)",method,response.status,response.cseq,cseq);
             }
-            if(!channel.receive(channel.context,buffer,100)){note(env,"CLASSIC-RTSP %s channel closed",method);return false;}
-            waited+=100;
+            const unsigned slice=idle?5:100;
+            if(!channel.receive(channel.context,buffer,slice)){note(env,"CLASSIC-RTSP %s channel closed",method);return false;}
+            if(idle)idle();
+            waited+=slice;
         }
-        note(env,"CLASSIC-RTSP %s timed out",method);return false;
+        note(env,"CLASSIC-RTSP %s timed out after %ums (buffer=%zu)",method,timeoutMs,buffer.size());return false;
     };
     auto exchange=[&](const char* method,const rtsp::Headers& headers,rtsp::Response& response,unsigned timeoutMs) {
         return exchangeTo(method,target,headers,{},response,timeoutMs);
@@ -232,7 +245,7 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
             if(const auto semi=session.find(';');semi!=std::string::npos)session.resize(semi);
             note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
             rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env));
-            if(env.level>=3&&!session.empty()&&describe.status==200)streamAttempt(env,exchangeTo,target,common,session,describe.body,probe,result,buffer);
+            if(env.level>=3&&!session.empty()&&describe.status==200)streamAttempt(env,exchangeTo,target,common,session,describe.body,probe,result,buffer,idle);
             if(!session.empty()) {
                 auto teardown=common;teardown.emplace_back("Session",session);
                 rtsp::Response closed;exchange("TEARDOWN",teardown,closed,1000);

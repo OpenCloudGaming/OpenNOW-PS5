@@ -2,8 +2,8 @@
 // Piste 2 milestones 3-4 (docs/CLASSIC_STREAMER.md): after DESCRIBE, SETUP the Mjolnir video
 // stream, ANNOUNCE (upstream build_announce), PLAY, then receive, decrypt and assemble video
 // on the dedicated UDP socket for a bounded time, feeding complete access units to a sink.
-// No audio, input, FEC repair, NACK or bundle DTLS/SCTP: the bundle socket only answers and
-// sends ICE/NATT STUN. Receiver reports go over SRTCP on the video socket, so the ANNOUNCE
+// The bundle runs ICE (controlling) and a DTLS client (classic_dtls) that must connect before
+// PLAY, as upstream waits for it; no SCTP yet, no audio, input, FEC repair or NACK. Receiver reports go over SRTCP on the video socket, so the ANNOUNCE
 // asks rtcpOnSctp:0 unless told to keep the server's value.
 #pragma once
 #include "classic_rtsp.hpp"
@@ -55,6 +55,9 @@ using Exchange=std::function<bool(const char* method,const std::string& uri,cons
 struct Context {
     Exchange exchange;
     std::function<void()> keepalive; // WebSocket ping + drain, every 2 s while streaming
+    // Set by run() while PLAY is in flight; the exchange calls it between short channel polls
+    // so the UDP receivers keep running (upstream runs them on their own threads).
+    std::function<void()>* idle=nullptr;
     std::string target;rtsp::Headers common;std::string session;
     Udp udp;Sink sink;Clock clock=nullptr;void* clockContext=nullptr;
     Note note=nullptr;void* noteContext=nullptr;

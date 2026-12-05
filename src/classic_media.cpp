@@ -517,6 +517,12 @@ std::uint32_t crc32(const std::uint8_t* data,std::size_t size) {
 Bytes stunRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12]) {
     return stunPacket(0x0001,transaction,key,{{0x0006,Bytes(username.begin(),username.end())}});
 }
+Bytes iceRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12],std::uint32_t priority,std::uint64_t tiebreaker,bool useCandidate) {
+    Bytes p;put32(p,priority);Bytes t;put32(t,static_cast<std::uint32_t>(tiebreaker>>32));put32(t,static_cast<std::uint32_t>(tiebreaker));
+    std::vector<std::pair<std::uint16_t,Bytes>> attributes{{0x0006,Bytes(username.begin(),username.end())},{0x0024,p},{0x802a,t}};
+    if(useCandidate)attributes.emplace_back(0x0025,Bytes{});
+    return stunPacket(0x0001,transaction,key,attributes);
+}
 Stun handleStun(const std::uint8_t* d,std::size_t size,const StunCredentials& c,std::uint32_t sourceIpv4,std::uint16_t sourcePort,Bytes& response) {
     // response may alias data: it is only written once everything was read.
     auto done=[&response](Stun result){response.clear();return result;};

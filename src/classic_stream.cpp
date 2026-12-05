@@ -3,6 +3,7 @@
 // PreparedNvstRtspSession::finish and nvst.rs run_nvst_video_receiver (see classic_stream.hpp).
 // Never logs keys, ICE credentials, ping payloads or the session ID.
 #include "classic_stream.hpp"
+#include "classic_dtls.hpp"
 #include "classic_media.hpp"
 #include "random.hpp"
 #include <algorithm>
@@ -139,7 +140,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         setupHeaders.back().second=form?"unicast;X-GS-ClientPort="+std::to_string(clientPort)+"-"+std::to_string(clientPort+1):"";
         for(std::size_t i=0;i<candidates.size()&&!done;++i) {
             rtsp::Response response;
-            if(!c.exchange("SETUP",candidates[i],setupHeaders,"",response,10000))STOP("SETUP got no answer (candidate %zu)",i+1);
+            if(!c.exchange("SETUP",candidates[i],setupHeaders,"",response,20000))STOP("SETUP got no answer (candidate %zu)",i+1);
             const auto transport=response.header("Transport");
             std::string ip;std::uint16_t port=0,end=0;std::uint32_t parsed;
             const bool peer=!transport.empty()&&m::parseVideoPeer(transport,ip,port,end)&&ipv4(ip,parsed);
@@ -185,7 +186,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     if(!m::hexBytes(keyHex,master,32)||!m::deriveKeys(master,keyId,profile=="AEAD_AES_256_GCM"?16:8,keys))STOP("runtime key unusable");
     std::memset(master,0,sizeof(master));
     m::StunCredentials credentials{randomText(8),randomText(24),resolvedUfrag,*remotePassword};
-    const auto fingerprint=fingerprintText();
+    // The bundle's DTLS certificate: its fingerprint is what ANNOUNCE advertises.
+    dtls::Endpoint endpoint;std::string fingerprint,dtlsError;
+    const bool dtlsReady=endpoint.init(true,fingerprint,dtlsError);
+    if(!dtlsReady){log("CLASSIC-PROBE stream DTLS certificate failed: %s (random fingerprint)",dtlsError.c_str());fingerprint=fingerprintText();}
+    else log("CLASSIC-STREAM DTLS certificate ready (ECDSA P-256, self-signed)");
     if(credentials.localUfrag.empty()||credentials.localPassword.empty()||fingerprint.empty())STOP("no entropy for ICE credentials");
 
     m::AnnounceParams params;
@@ -200,68 +205,107 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     {
         auto headers=c.common;headers.emplace_back("Session",c.session);headers.emplace_back("Content-Type","application/sdp");
         rtsp::Response response;
-        if(!c.exchange("ANNOUNCE",c.target,headers,announce,response,10000))STOP("ANNOUNCE got no answer");
+        if(!c.exchange("ANNOUNCE",c.target,headers,announce,response,20000))STOP("ANNOUNCE got no answer");
         out.announce=response.status;
         log("CLASSIC-PROBE stream ANNOUNCE status=%d body=%zu",response.status,response.body.size());
         if(response.status!=200)STOP("server refused ANNOUNCE with status %d",response.status);
     }
-    if(!disablePlay) {
-        auto headers=c.common;headers.emplace_back("Session",c.session);
-        rtsp::Response response;
-        if(!c.exchange("PLAY",c.target,headers,"",response,10000))STOP("PLAY got no answer");
-        out.play=response.status;log("CLASSIC-PROBE stream PLAY status=%d",response.status);
-        if(response.status!=200)STOP("PLAY failed with status %d",response.status);
-    } else {out.play=0;log("CLASSIC-PROBE stream PLAY skipped (disablePlay=1)");}
-
-    const bool sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,config.width,config.height,config.fps);
-    log("CLASSIC-PROBE stream decoder %s codec=%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",config.width,config.height,config.fps);
-
-    // run_nvst_video_receiver, bounded.
+    bool sinkStarted=false;
+    // Upstream arms the Mjolnir receiver and the ICE/DTLS bundle right after ANNOUNCE, waits up
+    // to 20 s for DTLS (wait_authenticated_transport) and only then sends PLAY; the receivers
+    // keep running while PLAY is in flight. Everything below shares one pump.
     m::SrtpReceiver srtp(keys);m::FrameAssembler assembler(config.hevc);Reception reception;
     const bool sendReports=!params.rtcpOnSctp;
-    const auto started=now();const auto deadline=started+std::uint64_t(config.streamMs)*1000;
-    std::uint64_t lastVideoPing=0,lastBundlePing=0,lastReport=0,lastKeepalive=started,lastStats=started,firstFrameAt=0,lastFrameAt=0,lastPacketAt=0;
-    bool videoPeerSeen=false,bundlePeerSeen=false;
-    unsigned long long natt=0,ice=0,bundleIn=0,bundleStun=0,bundleDtls=0,wrongSource=0,stunInvalid=0,rtcpIn=0,other=0,reports=0,noNv=0,sinkRejected=0;
+    const auto armed=now();const auto deadline=armed+std::uint64_t(config.streamMs)*1000;
+    std::uint64_t started=armed,lastVideoPing=0,lastBundlePing=0,lastReport=0,lastKeepalive=armed,lastStats=armed,firstFrameAt=0,lastFrameAt=0,lastPacketAt=0;
+    std::uint64_t dtlsStartedAt=0;
+    bool videoPeerSeen=false,bundlePeerSeen=false,playing=false,inExchange=false,socketError=false,dtlsLogged=false;
+    unsigned long long natt=0,ice=0,bundleIn=0,bundleStun=0,bundleDtls=0,bundleApp=0,dtlsSent=0,wrongSource=0,stunInvalid=0,rtcpIn=0,other=0,reports=0,noNv=0,sinkRejected=0,prePlay=0;
     unsigned long long statsFrames=0;std::uint32_t srtcpIndex=0;
     std::vector<std::uint8_t> datagram(65536);m::Bytes payload,response;
+    std::vector<dtls::Bytes> records;
+    std::uint64_t tiebreaker=0;randomBytes(&tiebreaker,sizeof(tiebreaker));
     const char* stopReason="time limit reached";
+    const bool useDtls=dtlsReady&&!unified;
+    if(!useDtls)log("CLASSIC-PROBE stream bundle DTLS off (%s)",unified?"unified socket":"no local certificate");
+    auto ms=[&](std::uint64_t from){return static_cast<unsigned long long>((now()-from)/1000);};
     auto sendStun=[&](int socket,const std::string& username,const std::string& key,std::uint32_t ip,std::uint16_t port) {
         std::uint8_t tid[12];if(!randomBytes(tid,sizeof(tid)))return false;
         const auto packet=m::stunRequest(username,key,tid);
         return c.udp.send(c.udp.context,socket,packet.data(),packet.size(),ip,port);
     };
-    for(;;) {
+    auto flushDtls=[&]{
+        for(const auto& r:records)if(c.udp.send(c.udp.context,sockets.bundle,r.data(),r.size(),bundlePeer,bundlePeerPort)){
+            if(++dtlsSent<=6)log("CLASSIC-STREAM bundle DTLS out #%llu bytes=%zu type=%u",dtlsSent,r.size(),static_cast<unsigned>(r[0]));
+        }
+        records.clear();
+    };
+    auto driveDtls=[&](std::uint64_t t) {
+        if(!useDtls||!dtlsStartedAt)return;
+        const auto before=endpoint.state();
+        endpoint.step(t/1000,records);flushDtls();
+        if(endpoint.state()==dtls::State::connected) {
+            std::uint8_t app[2048];
+            for(int i=0;i<16;++i){const long n=endpoint.read(app,sizeof(app),records);if(n<=0)break;if(++bundleApp<=4)log("CLASSIC-STREAM bundle DTLS application data #%llu bytes=%ld first=%02x",bundleApp,n,app[0]);}
+            flushDtls();
+        }
+        if(before==dtls::State::handshake&&endpoint.state()!=dtls::State::handshake&&!dtlsLogged) {
+            dtlsLogged=true;
+            if(endpoint.state()==dtls::State::connected) {
+                const auto peer=dtls::normalizeFingerprint(endpoint.peerFingerprint());
+                const auto described=dtls::normalizeFingerprint(remoteFingerprint.value_or(""));
+                log("CLASSIC-PROBE stream DTLS connected after=%llums cipher=%s srtp=%s peerFingerprintMatch=%d records=%u",
+                    (unsigned long long)((t-dtlsStartedAt)/1000),endpoint.cipher().c_str(),endpoint.srtpProfile().c_str(),!peer.empty()&&peer==described,endpoint.records());
+            } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
+                       static_cast<unsigned>(-endpoint.lastError()),endpoint.records());
+        }
+    };
+    // One pass over both sockets; false on a socket error.
+    auto pump=[&]()->bool {
         const auto t=now();
-        if(t>=deadline)break;
-        if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){stopReason="no video within the startup window";break;}
-        if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){stopReason="video stopped";break;}
         // NattHolePunch::SendPing (v6: USERNAME pingPayload:localUfrag, HMAC with the DESCRIBE password).
         if(t-lastVideoPing>=(videoPeerSeen?100000u:20000u)) {
-            if(pingVersion==6){if(sendStun(videoSocket,pingText+":"+credentials.localUfrag,credentials.remotePassword,videoPeer,videoPeerPort))++natt;}
-            else if(c.udp.send(c.udp.context,videoSocket,reinterpret_cast<const std::uint8_t*>(pingText.data()),pingText.size(),videoPeer,videoPeerPort))++natt;
+            bool sent=false;
+            if(pingVersion==6)sent=sendStun(videoSocket,pingText+":"+credentials.localUfrag,credentials.remotePassword,videoPeer,videoPeerPort);
+            else sent=c.udp.send(c.udp.context,videoSocket,reinterpret_cast<const std::uint8_t*>(pingText.data()),pingText.size(),videoPeer,videoPeerPort);
+            if(sent)++natt;
+            if(natt<=2||!sent)log("CLASSIC-STREAM video NATT send #%llu to %s:%u ok=%d",natt,videoPeerIp.c_str(),videoPeerPort,sent);
             lastVideoPing=t;
         }
-        // Bundle: ICE binding (remote:local) + NATT, as run_nvst_webrtc_bundle does before DTLS.
+        // Bundle: ICE connectivity check as the controlling agent (str0m) + the NATT ping.
         if(!unified&&t-lastBundlePing>=(bundlePeerSeen?100000u:20000u)) {
-            if(sendStun(sockets.bundle,credentials.remoteUfrag+":"+credentials.localUfrag,credentials.remotePassword,bundlePeer,bundlePeerPort))++ice;
+            std::uint8_t tid[12];
+            if(randomBytes(tid,sizeof(tid))) {
+                const auto check=m::iceRequest(credentials.remoteUfrag+":"+credentials.localUfrag,credentials.remotePassword,tid,2130706431u,tiebreaker,true);
+                const bool sent=c.udp.send(c.udp.context,sockets.bundle,check.data(),check.size(),bundlePeer,bundlePeerPort);
+                if(sent)++ice;
+                if(ice<=2||!sent)log("CLASSIC-STREAM bundle ICE check #%llu to %s:%u ok=%d",ice,bundlePeerIp.c_str(),bundlePeerPort,sent);
+            }
             if(pingVersion==6)sendStun(sockets.bundle,pingText+":"+credentials.localUfrag,credentials.remotePassword,bundlePeer,bundlePeerPort);
             lastBundlePing=t;
         }
+        // Upstream starts DTLS once the bundle saw real inbound STUN; we also start after 3 s
+        // without it so a silent ICE peer still gets a ClientHello (logged).
+        if(useDtls&&!dtlsStartedAt&&(bundlePeerSeen||t-armed>=3000000)) {
+            dtlsStartedAt=t;
+            log("CLASSIC-PROBE stream DTLS start after=%llums trigger=%s",(unsigned long long)((t-armed)/1000),bundlePeerSeen?"inbound-stun":"timeout");
+        }
+        driveDtls(t);
         // Video socket: drain what is queued.
         for(int burst=0;burst<512;++burst) {
             std::uint32_t ip=0;std::uint16_t port=0;
             const long n=c.udp.receive(c.udp.context,videoSocket,datagram.data(),datagram.size(),ip,port,burst?0:2);
-            if(n<0){stopReason="video socket error";goto finished;}
+            if(n<0)return false;
             if(!n)break;
-            ++out.datagrams;const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
-            if(out.datagrams<=4)log("CLASSIC-STREAM video datagram #%llu from=%s:%u bytes=%ld first=%02x%02x",out.datagrams,dotted(ip).c_str(),port,n,d[0],size>1?d[1]:0);
+            ++out.datagrams;if(!playing)++prePlay;
+            const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
+            if(out.datagrams<=4)log("CLASSIC-STREAM video datagram #%llu from=%s:%u bytes=%ld first=%02x%02x playing=%d",out.datagrams,dotted(ip).c_str(),port,n,d[0],size>1?d[1]:0,playing);
             if(ip!=videoPeer){++wrongSource;continue;}
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun!=m::Stun::notStun) {
                 if(stun==m::Stun::request&&!response.empty())c.udp.send(c.udp.context,videoSocket,response.data(),response.size(),ip,port);
                 if(stun==m::Stun::invalid)++stunInvalid;
-                else{if(!videoPeerSeen)log("CLASSIC-STREAM video peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",(unsigned long long)((now()-started)/1000));videoPeerSeen=true;++out.stunOk;}
+                else{if(!videoPeerSeen)log("CLASSIC-STREAM video peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",ms(armed));videoPeerSeen=true;++out.stunOk;}
                 continue;
             }
             if(size>=4&&d[0]>>6==2&&d[1]>=192&&d[1]<=223){++rtcpIn;continue;}
@@ -285,17 +329,20 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     frame.keyframe,frame.frameType,frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
             if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe))++sinkRejected;
         }
-        if(!unified)for(int burst=0;burst<32;++burst) {
+        if(!unified)for(int burst=0;burst<64;++burst) {
             std::uint32_t ip=0;std::uint16_t port=0;
             const long n=c.udp.receive(c.udp.context,sockets.bundle,datagram.data(),datagram.size(),ip,port,0);
-            if(n<=0)break;
+            if(n<0)return false;
+            if(!n)break;
             ++bundleIn;const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun==m::Stun::request&&!response.empty())c.udp.send(c.udp.context,sockets.bundle,response.data(),response.size(),ip,port);
-            if(stun==m::Stun::request||stun==m::Stun::success){++bundleStun;if(!bundlePeerSeen)log("CLASSIC-STREAM bundle peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",(unsigned long long)((now()-started)/1000));bundlePeerSeen=true;}
-            else if(d[0]>=20&&d[0]<=63)++bundleDtls;
-            if(bundleIn<=4)log("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
+            if(stun==m::Stun::request||stun==m::Stun::success){++bundleStun;if(!bundlePeerSeen)log("CLASSIC-STREAM bundle peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",ms(armed));bundlePeerSeen=true;}
+            else if(stun==m::Stun::notStun&&d[0]>=20&&d[0]<=63){++bundleDtls;if(useDtls)endpoint.input(d,size);}
+            else if(stun==m::Stun::notStun)++other;
+            if(bundleIn<=6)log("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
         }
+        driveDtls(now());
         const auto t2=now();
         // SrtcpSender::poll_receiver_report: once per second after the media SSRC is known.
         if(sendReports&&reception.ssrc&&t2-lastReport>=1000000) {
@@ -309,23 +356,59 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(c.udp.send(c.udp.context,videoSocket,rr.data(),rr.size(),videoPeer,videoPeerPort))++reports;
             lastReport=t2;
         }
-        if(c.keepalive&&t2-lastKeepalive>=2000000){c.keepalive();lastKeepalive=t2;}
+        // The keepalive drains the RTSP buffer, so never while an exchange waits for its reply.
+        if(!inExchange&&c.keepalive&&t2-lastKeepalive>=2000000){c.keepalive();lastKeepalive=t2;}
         if(t2-lastStats>=5000000) {
             SinkStats sink;if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,sink);
-            log("CLASSIC-STREAM stats t=%llus datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu decoded=%u presented=%u decodeError=%d",
-                (unsigned long long)((t2-started)/1000000),out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,
-                assembler.dropped,assembler.malformed,reports,natt,out.stunOk,bundleIn,bundleStun,sink.decoded,sink.presented,sink.error);
+            log("CLASSIC-STREAM stats t=%llus playing=%d datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu dtls=%d in=%llu out=%llu decoded=%u presented=%u decodeError=%d",
+                (unsigned long long)((t2-armed)/1000000),playing,out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,
+                assembler.dropped,assembler.malformed,reports,natt,out.stunOk,bundleIn,bundleStun,static_cast<int>(useDtls?endpoint.state():dtls::State::idle),bundleDtls,dtlsSent,
+                sink.decoded,sink.presented,sink.error);
             statsFrames=out.frames;lastStats=t2;
         }
+        return true;
+    };
+    // wait_authenticated_transport: DTLS before PLAY, at most 20 s.
+    if(useDtls) {
+        const auto until=armed+20000000;
+        while(now()<until&&now()<deadline&&endpoint.state()!=dtls::State::connected&&endpoint.state()!=dtls::State::failed)
+            if(!pump()){socketError=true;break;}
+        if(endpoint.state()!=dtls::State::connected)
+            log("CLASSIC-PROBE stream DTLS not connected before PLAY (state=%d after %llums, bundleIn=%llu stun=%llu dtlsIn=%llu dtlsOut=%llu): sending PLAY anyway",
+                static_cast<int>(endpoint.state()),ms(armed),bundleIn,bundleStun,bundleDtls,dtlsSent);
     }
-finished:
+    if(socketError)STOP("UDP socket error before PLAY");
+    if(!disablePlay) {
+        auto headers=c.common;headers.emplace_back("Session",c.session);
+        rtsp::Response response;
+        // The receivers keep running while PLAY is in flight (the server may hold its reply).
+        inExchange=true;
+        if(c.idle)*c.idle=[&]{if(!socketError&&!pump())socketError=true;};
+        const bool answered=c.exchange("PLAY",c.target,headers,"",response,20000);
+        if(c.idle)*c.idle=nullptr;
+        inExchange=false;
+        if(!answered){log("CLASSIC-PROBE stream PLAY no answer: datagrams=%llu prePlay=%llu bundleIn=%llu dtls=%d",out.datagrams,prePlay,bundleIn,static_cast<int>(useDtls?endpoint.state():dtls::State::idle));STOP("PLAY got no answer");}
+        out.play=response.status;log("CLASSIC-PROBE stream PLAY status=%d after=%llums prePlayDatagrams=%llu",response.status,ms(armed),prePlay);
+        if(response.status!=200)STOP("PLAY failed with status %d",response.status);
+    } else {out.play=0;log("CLASSIC-PROBE stream PLAY skipped (disablePlay=1)");}
+
+    sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,config.width,config.height,config.fps);
+    log("CLASSIC-PROBE stream decoder %s codec=%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",config.width,config.height,config.fps);
+    playing=true;started=now();
+    for(;;) {
+        const auto t=now();
+        if(t>=deadline)break;
+        if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){stopReason="no video within the startup window";break;}
+        if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){stopReason="video stopped";break;}
+        if(!pump()){stopReason="socket error";break;}
+    }
     if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,out.sink);
     if(sinkStarted&&c.sink.stop)c.sink.stop(c.sink.context);
     const auto elapsed=now()-started;
     if(out.frames>1&&lastFrameAt>firstFrameAt)out.fps=double(out.frames-1)*1e6/double(lastFrameAt-firstFrameAt);
     out.width=static_cast<unsigned>(out.sink.width);out.height=static_cast<unsigned>(out.sink.height);
-    log("CLASSIC-PROBE stream end reason=\"%s\" after=%llums datagrams=%llu decrypted=%llu decryptFailed=%llu wrongSource=%llu stunOk=%llu stunInvalid=%llu rtcpIn=%llu noNv=%llu natt=%llu ice=%llu rr=%llu bundleIn=%llu bundleStun=%llu bundleDtls=%llu other=%llu",
-        stopReason,(unsigned long long)(elapsed/1000),out.datagrams,out.decrypted,out.decryptFailed,wrongSource,out.stunOk,stunInvalid,rtcpIn,noNv,natt,ice,reports,bundleIn,bundleStun,bundleDtls,other);
+    log("CLASSIC-PROBE stream end reason=\"%s\" after=%llums datagrams=%llu decrypted=%llu decryptFailed=%llu wrongSource=%llu stunOk=%llu stunInvalid=%llu rtcpIn=%llu noNv=%llu natt=%llu ice=%llu rr=%llu bundleIn=%llu bundleStun=%llu bundleDtls=%llu dtlsOut=%llu dtlsApp=%llu prePlay=%llu other=%llu",
+        stopReason,(unsigned long long)(elapsed/1000),out.datagrams,out.decrypted,out.decryptFailed,wrongSource,out.stunOk,stunInvalid,rtcpIn,noNv,natt,ice,reports,bundleIn,bundleStun,bundleDtls,dtlsSent,bundleApp,prePlay,other);
     log("CLASSIC-PROBE stream frames=%llu keyframes=%llu fps=%.1f bytes=%llu fecPackets=%u lostFrames=%u malformed=%u stale=%u sinkRejected=%llu decoded=%u presented=%u decoderDropped=%u idr=%u decodeError=%d decoded=%dx%d",
         out.frames,out.keyframes,out.fps,out.bytes,assembler.fecPackets,assembler.dropped,assembler.malformed,assembler.stale,sinkRejected,
         out.sink.decoded,out.sink.presented,out.sink.dropped,out.sink.idr,out.sink.error,out.sink.width,out.sink.height);

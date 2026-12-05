@@ -2,6 +2,7 @@
 // Level-3 probe end to end against a scripted seat: CloudMatch ready, RTSP OPTIONS/DESCRIBE/
 // SETUP/ANNOUNCE/PLAY/TEARDOWN, then a fake Mjolnir peer that answers the NATT ping and sends
 // two SRTP-GCM video frames (FEC-sharded keyframe + delta) encrypted with the ANNOUNCEd key.
+#include "classic_dtls.hpp"
 #include "classic_media.hpp"
 #include "classic_probe.hpp"
 #include <cassert>
@@ -21,11 +22,11 @@ void note(void*,const char* line){notes.emplace_back(line);}
 bool logged(const char* text){for(const auto& l:notes)if(l.find(text)!=std::string::npos)return true;return false;}
 const char* serverPassword="server-ice-password-0123";
 const char* pingPayload="9f3a7c11";
-const std::string describeSdp=std::string("v=0\r\ns=NVIDIA\r\n")+
+std::string describeFor(const std::string& fingerprint){return std::string("v=0\r\ns=NVIDIA\r\n")+
  "a=x-nv-general.nativeRtcOnBundlePort:1\r\na=x-nv-general.enableUnifiedSocket:0\r\na=x-nv-general.rtcpOnSctp:1\r\n"
  "a=x-nv-general.pingVersion:6\r\na=x-nv-general.serverBundlePort:47999\r\na=x-nv-general.iceUserNameFragmentV2:srvu\r\n"
- "a=x-nv-general.icePasswordV2:"+serverPassword+"\r\na=x-nv-general.dtlsFingerprintV2:AA:BB:CC\r\n"
- "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:streamid=video/0\r\nm=audio 0 RTP/AVP 111\r\na=control:streamid=audio/0\r\n";
+ "a=x-nv-general.icePasswordV2:"+serverPassword+"\r\na=x-nv-general.dtlsFingerprintV2:"+fingerprint+"\r\n"
+ "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:streamid=video/0\r\nm=audio 0 RTP/AVP 111\r\na=control:streamid=audio/0\r\n";}
 struct Channel {
     std::vector<std::string> sent;std::deque<std::string> replies;std::size_t answered=0;unsigned pings=0;bool closed=false;
 };
@@ -47,7 +48,8 @@ Response cloud(void*,const char* method,const char*,const char*,const char*,cons
 // Fake Mjolnir/bundle peer.
 struct Net {
     Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<media::Bytes>> inbox;
-    bool served=false;unsigned rr=0,natt=0,bundleIce=0;media::Bytes keyframe,delta;
+    bool served=false,nattAnswered=false;unsigned rr=0,natt=0,bundleIce=0,dtlsIn=0;media::Bytes keyframe,delta;
+    classic::dtls::Endpoint* seat=nullptr;const std::uint64_t* clock=nullptr; // seat-side DTLS server
 };
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
 int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;if(!port){port=n.next;n.next=static_cast<std::uint16_t>(n.next+n.step);}n.ports[h]=port;return h;}
@@ -64,16 +66,27 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     auto& n=*static_cast<Net*>(p);
     assert(ip==peer);
     if(size>=2&&data[0]==0x81&&data[1]==201){assert(port==47998&&n.ports[h]==49005);++n.rr;return true;}
-    if(port==47999){++n.bundleIce;return true;}
+    if(port==47999) {
+        assert(n.ports[h]==49006);
+        if(data[0]<20||data[0]>63){++n.bundleIce;return true;}
+        // DTLS record for the seat: let its server endpoint answer on the bundle socket.
+        ++n.dtlsIn;n.seat->input(data,size);
+        std::vector<classic::dtls::Bytes> records;n.seat->step(*n.clock/1000,records);
+        for(auto& r:records)n.inbox[h].push_back(r);
+        return true;
+    }
     assert(port==47998&&n.ports[h]==49005);++n.natt;
-    if(n.served)return true;
-    // Verify the NATT request the way the seat would: USERNAME payload:clientUfrag, server password.
     const auto& announce=n.channel->sent.at(3);
-    const auto ufrag=media::attribute(announce,"ice-ufrag").value();
-    media::Bytes response;
-    const media::StunCredentials seatSide{pingPayload,serverPassword,ufrag,"unused"};
-    assert(media::handleStun(data,size,seatSide,0xc0a80114u,49005,response)==media::Stun::request);
-    n.inbox[h].push_back(response);
+    if(!n.nattAnswered) {
+        // Verify the NATT request the way the seat would: USERNAME payload:clientUfrag, server password.
+        const auto ufrag=media::attribute(announce,"ice-ufrag").value();
+        media::Bytes response;
+        const media::StunCredentials seatSide{pingPayload,serverPassword,ufrag,"unused"};
+        assert(media::handleStun(data,size,seatSide,0xc0a80114u,49005,response)==media::Stun::request);
+        n.inbox[h].push_back(response);n.nattAnswered=true;
+    }
+    // Video only flows once PLAY went out (which itself waits for DTLS).
+    if(n.served||n.channel->sent.size()<5||n.channel->sent[4].rfind("PLAY ",0)!=0)return true;
     std::uint8_t master[32];assert(media::hexBytes(media::attribute(announce,"runtime.encryptionKey").value(),master,32));
     media::SrtpKeys keys;assert(media::deriveKeys(master,static_cast<std::uint32_t>(std::stoul(media::attribute(announce,"runtime.encryptionKeyId").value())),8,keys));
     // Keyframe: GFN v1 header + VPS/IDR, three data shards (one arrives last) and a parity shard.
@@ -103,6 +116,9 @@ std::uint64_t fakeClock(void* p){auto& t=*static_cast<std::uint64_t*>(p);t+=250;
 }
 int main() {
     Channel channel;Net net;net.channel=&channel;Decoder decoder;std::uint64_t clock=0;
+    classic::dtls::Endpoint seat;std::string seatFingerprint,seatError;assert(seat.init(false,seatFingerprint,seatError));
+    net.seat=&seat;net.clock=&clock;
+    const auto describeSdp=describeFor(seatFingerprint);
     net.keyframe={0,0,0,1,0x40,0x01,0x0c,0x01,0,0,0,1,0x26,0x01,0xaf,0x09,0x77,0x31,0x55};
     net.delta={0,0,0,1,0x02,0x01,0xd0,0x11};
     const std::string describeReply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(describeSdp.size())+"\r\n\r\n"+describeSdp;
@@ -111,7 +127,7 @@ int main() {
         "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
     classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;
     env.rtsp={&channel,open,send,receive,close,ping};
-    env.level=3;env.streamMs=3000;
+    env.level=3;env.streamMs=8000;
     env.udp={&net,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};
     env.sink={&decoder,sinkStart,sinkFrame,sinkStats,sinkStop};
     env.clock=fakeClock;env.clockContext=&clock;
@@ -135,6 +151,12 @@ int main() {
     assert(result.frames==2&&result.keyframes==1&&result.decoded==2);
     assert(logged("CLASSIC-PROBE stream ANNOUNCE status=200")&&logged("decrypt failed #1")&&logged("video peer answered STUN (success)"));
     assert(logged("CLASSIC-PROBE stream reserved selection=preferred video=49005 bundle=49006"));
+    // DTLS: started (no inbound ICE from this fake seat, so after 3 s), connected before PLAY, both
+    // fingerprints check out: the seat's against DESCRIBE, ours against ANNOUNCE.
+    assert(logged("CLASSIC-PROBE stream DTLS start after=")&&logged("trigger=timeout")&&logged("peerFingerprintMatch=1"));
+    assert(seat.state()==classic::dtls::State::connected&&net.dtlsIn>=2);
+    assert(classic::dtls::normalizeFingerprint(seat.peerFingerprint())==classic::dtls::normalizeFingerprint(media::attribute(announce,"fingerprint").value()));
+    assert(!logged("DTLS not connected before PLAY"));
     assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=2 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
     const auto key=media::attribute(announce,"runtime.encryptionKey").value();
@@ -153,5 +175,5 @@ int main() {
         else assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-independent video=50000 bundle=50007 pool=64")&&busy.ports.size()==64&&busy.closed==64);
         assert(logged("CLASSIC-PROBE stream sockets video="));
     }
-    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback and release passed");
+    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback, bundle DTLS before PLAY and release passed");
 }

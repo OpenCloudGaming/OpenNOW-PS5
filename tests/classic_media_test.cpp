@@ -12,6 +12,7 @@ namespace {
 Bytes hex(const char* text){Bytes out(std::strlen(text)/2);assert(hexBytes(text,out.data(),out.size()));return out;}
 std::string tohex(const std::uint8_t* p,std::size_t n){std::string s;char b[3];for(std::size_t i=0;i<n;++i){std::snprintf(b,sizeof(b),"%02x",p[i]);s+=b;}return s;}
 bool has(const std::string& text,const char* needle){return text.find(needle)!=std::string::npos;}
+bool has(const std::string& text,const std::string& needle){return text.find(needle)!=std::string::npos;}
 // NV extension words (little endian) as upstream NvVideoPacket::parse reads them.
 std::array<std::uint8_t,16> nv(std::uint32_t packet,std::uint32_t frame,std::uint8_t flags,std::uint8_t block,std::uint8_t last,unsigned shard,unsigned data,unsigned repair) {
     std::array<std::uint8_t,16> e{};
@@ -61,6 +62,11 @@ int main() {
     auto bad=ice;bad[25]^=1;assert(handleStun(bad.data(),bad.size(),server,0,0,response)==Stun::invalid);
     assert(handleStun(packet.data(),packet.size(),server,0,0,response)==Stun::notStun);
     assert(handleStun(ice.data(),ice.size(),client,0,0,response)==Stun::invalid); // wrong username order
+    // ICE-controlling check: PRIORITY, ICE-CONTROLLING and USE-CANDIDATE before the integrity.
+    const auto check=iceRequest(server.localUfrag+":"+server.remoteUfrag,server.localPassword,tid,2130706431u,0x0102030405060708ull,true);
+    const std::string checkText(check.begin(),check.end());
+    assert(has(checkText,std::string("\x00\x24\x00\x04\x7e\xff\xff\xff",8))&&has(checkText,std::string("\x80\x2a\x00\x08\x01\x02\x03\x04\x05\x06\x07\x08",12))&&has(checkText,std::string("\x00\x25\x00\x00",4)));
+    assert(handleStun(check.data(),check.size(),server,0xcb007109u,49005,response)==Stun::request&&!response.empty());
 
     // SDP helpers (nvst_rtsp.rs).
     const std::string describe=

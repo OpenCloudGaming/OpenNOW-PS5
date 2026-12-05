@@ -286,15 +286,28 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
    32-bit id; SRTP salt `{keyId:024X}`; GFN KDF labels 0x00/0x02 (RTP) and 0x03/0x05 (RTCP);
    `AEAD_AES_256_GCM_8` unless SETUP/DESCRIBE advertise another GCM profile.
 4. `build_announce` line for line (HEVC `bitStreamFormat:1`, `bitDepth:10`, `chromaFormat:0`,
-   100 Mbps, `packetSize:1280`, random ICE ufrag/pwd and a random DTLS fingerprint since no
-   DTLS runs yet), then `negotiated_announce` and `omit_server_announce_attributes`.
+   100 Mbps, `packetSize:1280`, random ICE ufrag/pwd and the SHA-256 fingerprint of a fresh
+   self-signed ECDSA P-256 certificate, `src/classic_dtls.cpp`), then `negotiated_announce` and
+   `omit_server_announce_attributes`.
    **Deviation:** `rtcpOnSctp:0` is announced (marker word `rtcpsctp` keeps the server's 1)
    so receiver reports can go over SRTCP on the video socket without the SCTP bundle.
-5. `PLAY` unless `disablePlay=1`, then the decoder: `Media` with
-   `hevcMain10SdrHardware` 3840x2160@120 (H.264 with the word `h264`), drawn by the render
-   loop while the attempt runs.
+5. Upstream order after ANNOUNCE (`opennow-streamer-core/src/lib.rs` start path): arm the
+   Mjolnir receiver and the ICE/DTLS bundle, `wait_authenticated_transport` (DTLS connected,
+   20 s), then `PLAY`; its test asserts "DTLS readiness must precede PLAY". The first live
+   level-3 run sent PLAY with no DTLS and the seat never answered it. Now: one pump drives both
+   sockets from ANNOUNCE on; the bundle sends str0m-style ICE checks (PRIORITY, ICE-CONTROLLING,
+   USE-CANDIDATE) and NATT; the DTLS client starts on the first inbound bundle STUN (upstream)
+   or after 3 s without one (logged `trigger=timeout`); PLAY goes out once DTLS connects (or
+   after 20 s anyway, logged) and the pump keeps running while PLAY waits (20 s, upstream's
+   request timeout). The bundle peer is upstream's: CloudMatch usage 17, else the media
+   connection, else the SETUP video peer (the live seat only lists usage 14, so 5004 like
+   upstream). No SCTP association yet (upstream starts it after DTLS and opens its data
+   channels; the server's version message over `control_channel_reliable` normally precedes
+   PLAY), so a PLAY that still hangs after DTLS points at SCTP next.
+   Then the decoder: `Media` with `hevcMain10SdrHardware` 3840x2160@120 (H.264 with the word
+   `h264`), drawn by the render loop while the attempt runs.
 6. Receive loop (`run_nvst_video_receiver`): NATT v6 STUN to the video peer every 20 ms
-   (100 ms once it answers), ICE binding + NATT to the bundle peer, STUN answers on both
+   (100 ms once it answers), ICE check + NATT to the bundle peer, STUN answers on both
    sockets, SRTP-GCM decrypt, NV header (0x4753) parse, shard-based frame assembly (FEC shards
    counted, not used), GFN frame header strip, access units to `Media`, SRTCP RR every 1 s,
    WebSocket ping every 2 s. Stops on the time limit, no video 20 s after PLAY, or 5 s
@@ -313,7 +326,14 @@ Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
   bundle=..->ip:port ping=6 ...`.
 * `stream ANNOUNCE 3840x2160@120 format=1 ...` then `stream ANNOUNCE status=..` — a non-200
   here is the hard blocker ("server refused ANNOUNCE").
-* `stream PLAY status=..`, `stream decoder qualified=.. started=..`.
+* `stream DTLS start after=..ms trigger=inbound-stun|timeout`, `CLASSIC-STREAM bundle ICE check
+  #n`, `bundle datagram #n from=.. first=.. stun=..`, `bundle DTLS out #n bytes=.. type=..`,
+  then `stream DTLS connected after=..ms cipher=.. srtp=.. peerFingerprintMatch=1` or
+  `stream DTLS failed ... error=-0x....` / `DTLS not connected before PLAY (...)`.
+* RTSP: `CLASSIC-RTSP <METHOD> raw bytes=.. first="..."` shows each reply (stray CRLF padding
+  is dropped first), `server request method=..` for anything the seat pushes.
+* `stream PLAY status=.. after=..ms prePlayDatagrams=..` or `stream PLAY no answer: ...`,
+  `stream decoder qualified=.. started=..`.
 * `CLASSIC-STREAM video peer answered STUN ...`, `video datagram #n from=.. bytes=..`,
   `packet #n ... frame=.. flags=.. shard=a/b fec=..%`, `decrypt failed #n` (key/KDF mismatch),
   `frame #n bytes=.. keyframe=..`, `stats t=..s ... frames=.. decoded=.. presented=..` every 5 s.
@@ -322,7 +342,7 @@ Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
   `CLASSIC-PROBE result ... setup=.. announce=.. play=.. frames=.. fps=.. released=1`.
 
 Not done yet: FEC repair, NACK, PLI/RFI (a lost frame waits for the next IDR), frame ACKs/QoS,
-the DTLS/SCTP bundle, audio and input.
+the SCTP association and data channels on the bundle, audio and input.
 
 Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
 (RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`

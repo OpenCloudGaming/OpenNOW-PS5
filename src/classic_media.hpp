@@ -93,6 +93,9 @@ inline constexpr std::uint32_t stunMagic=0x2112a442;
 std::uint32_t crc32(const std::uint8_t* data,std::size_t size);
 // Binding request with USERNAME, MESSAGE-INTEGRITY (HMAC-SHA1 with key) and FINGERPRINT.
 Bytes stunRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12]);
+// ICE connectivity check as an ICE-controlling agent sends it (str0m): USERNAME, PRIORITY,
+// ICE-CONTROLLING (tiebreaker), USE-CANDIDATE when nominating, then MESSAGE-INTEGRITY and FINGERPRINT.
+Bytes iceRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12],std::uint32_t priority,std::uint64_t tiebreaker,bool useCandidate);
 struct StunCredentials {std::string localUfrag,localPassword,remoteUfrag,remotePassword;};
 enum class Stun {notStun,invalid,request,success};
 // handle_stun_datagram: answers valid requests ("local:remote" + local password) with an
