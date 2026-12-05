@@ -17,6 +17,8 @@ using Headers=std::vector<std::pair<std::string,std::string>>;
 std::string request(const char* method,const std::string& uri,unsigned cseq,const Headers& headers,const std::string& body={});
 struct Response {
     int status=0;
+    bool request=false;   // The server sent a request (method set) instead of a response.
+    std::string method;
     unsigned cseq=0;
     Headers headers;
     std::string body;
@@ -29,4 +31,7 @@ using Note=void(*)(void*,const char*);
 // (ICE user/password, fingerprints, keys, ping payloads) are replaced by their length.
 void summarize(const std::string& sdp,Note note,void* context);
 bool sensitive(const std::string& name);
+// Printable, escaped (\r \n \xNN) prefix of raw channel bytes, at most limit characters,
+// with credential-like header/attribute values and candidates redacted.
+std::string preview(const std::string& raw,std::size_t limit=300);
 }

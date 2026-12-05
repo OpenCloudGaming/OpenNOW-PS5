@@ -391,6 +391,8 @@ void WebSocketClient::poll() {
         // Remove parsed frame from buffer
         rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + header_size + payload_len);
         frames_processed++;
+        if (on_frame_)
+            on_frame_(opcode, payload_len, final);
         
         // Handle frame
         if (!control) {

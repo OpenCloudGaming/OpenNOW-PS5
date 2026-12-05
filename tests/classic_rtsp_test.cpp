@@ -60,7 +60,17 @@ int main() {
     buffer+="0\r\nRTSP/1.0 200 OK\r\nRequest-Id: 3\r\n\r\n";
     assert(rtsp::take(buffer,response)==1&&response.status==200&&response.cseq==2&&response.body=="v=0\r"&&response.header("session")=="ABC;timeout=60");
     assert(rtsp::take(buffer,response)==1&&response.cseq==3&&buffer.empty());
-    buffer="HTTP/1.1 200 OK\r\n\r\n";assert(rtsp::take(buffer,response)==-1);
+    buffer="hello world\r\n\r\n";assert(rtsp::take(buffer,response)==-1);
+    // Lenient status line (upstream only needs "<protocol> <code>") and server-initiated requests.
+    buffer="rtsp/1.0 200\r\ncseq: 4\r\n\r\n";assert(rtsp::take(buffer,response)==1&&response.status==200&&response.cseq==4&&!response.request);
+    buffer="GET_PARAMETER rtsps://x RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 2\r\n\r\nabRTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n";
+    assert(rtsp::take(buffer,response)==1&&response.request&&response.method=="GET_PARAMETER"&&response.body=="ab");
+    assert(rtsp::take(buffer,response)==1&&!response.request&&response.status==200);
+    // Raw preview: escaped, bounded, credentials and candidates redacted.
+    const auto shown=rtsp::preview("RTSP/1.0 200 OK\r\nx-nv-sessionid: seat-secret-id\r\na=x-nv-general.icePasswordV2:pw123\r\na=candidate:1 1 udp 1 203.0.113.9 49005 typ host\r\n\x01",300);
+    assert(shown.find("RTSP/1.0 200 OK\\r\\n")==0&&shown.find("x-nv-sessionid:<redacted>")!=std::string::npos&&shown.find("\\x01")!=std::string::npos);
+    assert(shown.find("seat-secret")==std::string::npos&&shown.find("pw123")==std::string::npos&&shown.find("49005")==std::string::npos);
+    assert(rtsp::preview(std::string(1000,'a'),50).size()==53);
     buffer="RTSP/1.0 200 OK\r\nContent-Length: 99999999999\r\n\r\n";assert(rtsp::take(buffer,response)==-1);
 
     // DESCRIBE summary keeps transport flags, hides credentials and keys.
@@ -88,6 +98,18 @@ int main() {
         assert(server.sent[1].find("x-nv-abtesting: 2\r\n")!=std::string::npos&&server.sent[2].rfind("TEARDOWN ",0)==0&&server.sent[2].find("Session: 77AB\r\n")!=std::string::npos);
         assert(logged("CLASSIC-RTSP DESCRIBE status=200")&&logged("general.nativeRtcOnBundlePort=1")&&logged("rtsp=200/200 released=1"));
         for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find("super-secret")==std::string::npos);
+    }
+    // Unexpected leading bytes: logged raw, then the parser resynchronises on the response.
+    {
+        Server server;
+        server.replies={"\x01\x02junk\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",
+            "ANNOUNCE rtsps://x RTSP/1.0\r\nCSeq: 9\r\n\r\nRTSP/1.0 404 Not Found\r\nCSeq: 2\r\n\r\n"};
+        classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;env.rtsp={&server,open,send,receive,close};
+        notes.clear();Game game;std::snprintf(game.id,sizeof(game.id),"%s","42");
+        const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+        assert(result.rtspOptions==200&&result.rtspDescribe==404&&result.released);
+        assert(logged("CLASSIC-RTSP OPTIONS raw bytes=")&&logged("\\x01\\x02junk")&&logged("OPTIONS malformed response"));
+        assert(logged("server request method=ANNOUNCE"));
     }
     // TLS or upgrade failure is logged and the seat is still released.
     {

@@ -90,6 +90,7 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
         std::snprintf(line,sizeof(line),"CLASSIC-PROBE echo clientPlatformName=%.24s streamerVersion=%d secureRTSPSupported=%d sdkVersion=%.8s sdrHdrMode=%d gsStreamerTypeWebRTC=%d requested=%dx%d@%d",
             str(r,"clientPlatformName"),field(r,"streamerVersion"),field(r,"secureRTSPSupported"),str(r,"sdkVersion"),field(r,"sdrHdrMode"),webrtc?1:0,
             field(mon,"widthInPixels"),field(mon,"heightInPixels"),field(mon,"framesPerSecond"));emit();
+        if(field(mon,"sdrHdrMode")==1&&field(r,"sdrHdrMode")==0){std::snprintf(line,sizeof(line),"CLASSIC-PROBE note: server echoes sdrHdrMode=0 for an HDR request (HDR refused for this title/seat)");emit();}
     }
     if(*str(session,"signalingUrl")) {
         char resource[256];sanitizedResource(str(session,"signalingUrl"),resource,sizeof(resource));
@@ -139,16 +140,28 @@ void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
     auto exchange=[&](const char* method,const rtsp::Headers& headers,rtsp::Response& response,unsigned timeoutMs)->bool {
         ++cseq;
         if(!channel.send(channel.context,rtsp::request(method,target,cseq,headers))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
-        unsigned waited=0;
+        unsigned waited=0;bool previewed=false;
         while(waited<timeoutMs) {
+            if(!previewed&&!buffer.empty()) {
+                previewed=true;
+                note(env,"CLASSIC-RTSP %s raw bytes=%zu first=\"%s\"",method,buffer.size(),rtsp::preview(buffer,300).c_str());
+            }
             for(;;) {
                 const int taken=rtsp::take(buffer,response);
-                if(taken<0){note(env,"CLASSIC-RTSP %s malformed response",method);return false;}
+                if(taken<0) {
+                    note(env,"CLASSIC-RTSP %s malformed response bytes=%zu raw=\"%s\"",method,buffer.size(),rtsp::preview(buffer,300).c_str());
+                    // Resynchronise on the next status line instead of giving up on the channel.
+                    const auto next=buffer.find("RTSP/1.0 ",1);
+                    if(next==std::string::npos){buffer.clear();break;}
+                    buffer.erase(0,next);continue;
+                }
                 if(!taken)break;
+                if(response.request){note(env,"CLASSIC-RTSP server request method=%.24s cseq=%u body=%zu (ignored)",response.method.c_str(),response.cseq,response.body.size());continue;}
                 if(response.cseq==cseq||!response.cseq) {
                     note(env,"CLASSIC-RTSP %s status=%d cseq=%u body=%zu public=%.120s",method,response.status,response.cseq,response.body.size(),response.header("Public").c_str());
                     return true;
                 }
+                note(env,"CLASSIC-RTSP %s skipped response status=%d cseq=%u (expected %u)",method,response.status,response.cseq,cseq);
             }
             if(!channel.receive(channel.context,buffer,100)){note(env,"CLASSIC-RTSP %s channel closed",method);return false;}
             waited+=100;
@@ -188,10 +201,12 @@ bool parseTarget(const char* text,ProbeTarget& target) noexcept {
     if(std::sscanf(text,"%dx%d@%d%n",&w,&h,&fps,&used)!=3)return false;
     if(w<640||w>7680||h<360||h>4320||fps<30||fps>240)return false;
     parsed.width=w;parsed.height=h;parsed.fps=fps;
-    char mode[16]{};
-    if(std::sscanf(text+used,"%15s",mode)==1) {
+    char mode[16]{};int consumed=0;const char* rest=text+used;
+    while(std::sscanf(rest,"%15s%n",mode,&consumed)==1) {
+        rest+=consumed;
         if(!std::strcmp(mode,"sdr"))parsed.hdr=false;
         else if(!std::strcmp(mode,"8bit")){parsed.hdr=false;parsed.tenBit=false;}
+        else if(!std::strcmp(mode,"hevc"))parsed.hevcHint=true;
         else if(std::strcmp(mode,"hdr"))return false;
     }
     target=parsed;return true;
@@ -250,6 +265,9 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     auto* dlss=cJSON_AddObjectToObject(f,"dlssOverrides");
     for(const char* key:{"srMode","srModel","rrModel","fgMode","fgModel"})cJSON_AddNumberToObject(dlss,key,0);
     cJSON_AddNumberToObject(dlss,"srScale",100);
+    // Off by default (upstream announces the codec at RTSP time). "hevc" adds the codec hint the
+    // WebRTC body carries, to see whether CloudMatch needs it before keeping HDR.
+    if(target.hevcHint)cJSON_AddNumberToObject(f,"codec",2);
     cJSON_AddNumberToObject(f,"mouseMovementFlags",0);cJSON_AddBoolToObject(f,"trueHdr",false);cJSON_AddNullToObject(f,"hidDevices");
     cJSON_AddNullToObject(r,"transport");
     char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
@@ -263,9 +281,17 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     const int appId=std::atoi(game.id);
     if(!env.request||!allocationBase||!*allocationBase||appId<=0)FINISH("not started: missing endpoint or game");
     char subSession[37];if(!newUuid(subSession))FINISH("not started: no entropy");
-    note(env,"CLASSIC-PROBE start target=%dx%d@%d hdr=%d tenBit=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
-         target.width,target.height,target.fps,target.hdr,target.tenBit,appId);
+    note(env,"CLASSIC-PROBE start target=%dx%d@%d hdr=%d tenBit=%d hevcHint=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
+         target.width,target.height,target.fps,target.hdr,target.tenBit,target.hevcHint,appId);
     const std::string body=createBody(target,appId,game.title,game.owned,device,subSession);
+    {
+        // What actually went on the wire for HDR (the server echo may differ: see "echo" below).
+        auto* sent=cJSON_Parse(body.c_str());const auto* r=obj(sent,"sessionRequestData");
+        const auto* m=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);const auto* f=obj(r,"requestedStreamingFeatures");
+        note(env,"CLASSIC-PROBE sent sdrHdrMode=%d monitor.sdrHdrMode=%d monitor.displayData=%d bitDepth=%d chromaFormat=%d codec=%d",
+             field(r,"sdrHdrMode"),field(m,"sdrHdrMode"),cJSON_IsObject(obj(m,"displayData"))?1:0,field(f,"bitDepth"),field(f,"chromaFormat"),field(f,"codec"));
+        cJSON_Delete(sent);
+    }
     char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
     char sessionId[128]{},control[512];std::snprintf(control,sizeof(control),"%s",allocationBase);
     {

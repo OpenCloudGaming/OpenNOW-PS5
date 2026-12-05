@@ -218,10 +218,19 @@ void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Gam
 #ifndef OPENNOW_HOST_PREVIEW
 // Piste 2 opt-in: a "classic-probe" file in the storage folder turns a game launch into a
 // CloudMatch probe with the native classic identity (see docs/CLASSIC_STREAMER.md). Its optional
-// text picks the target ("3840x2160@120", "... sdr", "... 8bit"); the result goes to classic-probe.log.
+// text picks the target ("3840x2160@120", "... sdr", "... 8bit", "... hevc"); the result goes to
+// classic-probe.log. Test builds without FTP access to the sandbox set the compile-time default:
+// OPENNOW_CLASSIC_PROBE_DEFAULT=1 probes 3840x2160@120 HDR with upstream's exact body,
+// =2 adds the HEVC codec hint. 0 (default) keeps launches normal unless the file exists.
+#ifndef OPENNOW_CLASSIC_PROBE_DEFAULT
+#define OPENNOW_CLASSIC_PROBE_DEFAULT 0
+#endif
 bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
     const int fd=opennow::accountFile::open(opennow_storage_file("classic-probe"),O_RDONLY|O_NOFOLLOW);
-    if(fd<0)return false;
+    if(fd<0) {
+        target={};target.hevcHint=OPENNOW_CLASSIC_PROBE_DEFAULT==2;
+        return OPENNOW_CLASSIC_PROBE_DEFAULT!=0;
+    }
     char text[64]{};
     auto n=opennow::accountFile::read(fd,text,sizeof(text)-1);
     opennow::accountFile::close(fd);
@@ -235,13 +244,17 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
 void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
 // Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
-struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;};
+struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0;};
 bool classicRtspOpen(void* p,const char* url,const char* session,char* error,std::size_t size) {
-    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();
+    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();s.frames=0;
     s.ws=std::make_unique<WebSocketClient>(url);
     s.ws->set_custom_headers({std::string("x-nv-sessionid: ")+session,"content-length: 0"});
     s.ws->set_on_message([&s](const std::string& message){if(s.inbox.size()<4*1024*1024)s.inbox+=message;});
-    if(s.ws->connect())return true;
+    s.ws->set_on_frame([&s](std::uint8_t opcode,std::size_t size,bool final){
+        // Frame shape only (first 12): tells text/binary/ping framing apart if parsing fails.
+        if(s.frames++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP frame opcode=%u size=%zu fin=%d",static_cast<unsigned>(opcode),size,final?1:0);opennow_classic_note(line);}
+    });
+    if(s.ws->connect()){opennow_classic_note("CLASSIC-RTSP websocket upgraded");return true;}
     std::snprintf(error,size,"%s",s.ws->get_last_error().c_str());s.ws.reset();return false;
 }
 bool classicRtspSend(void* p,const std::string& text) {
@@ -253,7 +266,10 @@ bool classicRtspReceive(void* p,std::string& buffer,unsigned timeoutMs) {
     for(unsigned waited=0;;waited+=10) {
         s.ws->poll();
         if(!s.inbox.empty()){buffer+=s.inbox;s.inbox.clear();return true;}
-        if(!s.ws->is_connected())return false;
+        if(!s.ws->is_connected()){
+            char line[256];std::snprintf(line,sizeof(line),"CLASSIC-RTSP websocket closed: %.200s",s.ws->get_last_error().c_str());opennow_classic_note(line);
+            return false;
+        }
         if(waited>=timeoutMs)return true;
         sceKernelUsleep(10000);
     }

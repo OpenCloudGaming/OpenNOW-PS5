@@ -15,9 +15,11 @@ namespace opennow::classic {
 struct ProbeTarget {
     int width=3840,height=2160,fps=120;
     bool hdr=true,tenBit=true;
+    bool hevcHint=false; // requestedStreamingFeatures.codec=2 (not in upstream's native body)
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
-// "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit) or "hdr". Empty text keeps the defaults.
+// any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint).
+// Empty text keeps the defaults.
 bool parseTarget(const char* text,ProbeTarget& target) noexcept;
 // Upstream build_create_body (native/opennow-core/src/cloudmatch.rs) field for field.
 std::string createBody(const ProbeTarget& target,int appId,const char* title,bool accountLinked,

@@ -48,7 +48,12 @@ int main() {
     assert(classic::parseTarget("",t)&&t.width==3840&&t.height==2160&&t.fps==120&&t.hdr&&t.tenBit);
     assert(classic::parseTarget("2560x1440@120 sdr\n",t)&&t.width==2560&&t.height==1440&&t.fps==120&&!t.hdr&&t.tenBit);
     assert(classic::parseTarget("1920x1080@60 8bit",t)&&!t.hdr&&!t.tenBit);
-    assert(classic::parseTarget(" 3840x2160@60 hdr",t)&&t.hdr&&t.fps==60);
+    assert(classic::parseTarget(" 3840x2160@60 hdr",t)&&t.hdr&&t.fps==60&&!t.hevcHint);
+    assert(classic::parseTarget("3840x2160@120 hdr hevc\n",t)&&t.hdr&&t.hevcHint);
+    {
+        auto* root=cJSON_Parse(classic::createBody(t,42,"x",false,"d","s").c_str());
+        assert(item(item(item(root,"sessionRequestData"),"requestedStreamingFeatures"),"codec")->valueint==2);cJSON_Delete(root);
+    }
     for(const char* bad:{"4k","3840x2160","3840x2160@500","100x100@60","3840x2160@120 dolby"})assert(!classic::parseTarget(bad,t));
     assert(!classic::parseTarget(nullptr,t));
 
@@ -91,6 +96,7 @@ int main() {
         assert(m.pollIndex==2&&m.sleeps==2&&m.trusted.size()==1);
         assert(logged(m,"monitorSettings[0] 3840x2160@120 sdrHdrMode=1")&&logged(m,"codec=H265")&&logged(m,"gpuType=RTX4080"));
         assert(logged(m,"echo clientPlatformName=Windows streamerVersion=14 secureRTSPSupported=1"));
+        assert(logged(m,"CLASSIC-PROBE sent sdrHdrMode=1 monitor.sdrHdrMode=1 monitor.displayData=1 bitDepth=1 chromaFormat=0 codec=-1"));
         assert(logged(m,"usage=14 appLevelProtocol=6")&&logged(m,"resourcePath=rtsps://seat.example:48322/nvst")&&logged(m,"usage=16")&&logged(m,"port=322"));
         assert(logged(m,"CLASSIC-PROBE release http=200")&&logged(m,"CLASSIC-PROBE result granted 3840x2160@120"));
         for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos&&line.find("secret")==std::string::npos&&line.find("pw@")==std::string::npos);

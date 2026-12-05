@@ -90,9 +90,14 @@ int take(std::string& buffer,Response& out) {
         line=next+1;
         if(first) {
             first=false;
-            if(text.rfind("RTSP/",0))return -1;
+            // Upstream take_rtsp_response only needs "<protocol> <code> ...". A line ending in
+            // " RTSP/1.0" is a request the server sends us (kept so the caller can skip it).
             const auto space=text.find(' ');if(space==std::string::npos)return -1;
-            parsed.status=std::atoi(text.c_str()+space+1);if(parsed.status<100||parsed.status>999)return -1;
+            const auto protocol=lower(text.substr(0,space));
+            char* stop=nullptr;const long code=std::strtol(text.c_str()+space+1,&stop,10);
+            if(stop&&(*stop==' '||!*stop)&&code>=100&&code<=999&&(protocol.rfind("rtsp/",0)==0||protocol.find('/')!=std::string::npos))parsed.status=static_cast<int>(code);
+            else if(text.size()>9&&lower(text.substr(text.size()-9))==" rtsp/1.0"){parsed.request=true;parsed.method=text.substr(0,space);}
+            else return -1;
             continue;
         }
         const auto colon=text.find(':');if(colon==std::string::npos)continue;
@@ -109,9 +114,31 @@ int take(std::string& buffer,Response& out) {
     buffer.erase(0,end+separator+length);
     out=std::move(parsed);return 1;
 }
+std::string preview(const std::string& raw,std::size_t limit) {
+    std::string out;std::size_t at=0;
+    while(at<raw.size()&&out.size()<limit) {
+        auto end=raw.find('\n',at);if(end==std::string::npos)end=raw.size();else ++end;
+        std::string line=raw.substr(at,end-at);at=end;
+        // "a=x-nv-...Key:value" and "Name: value" lines with credential-like names keep only the name.
+        std::string name=line.rfind("a=",0)==0?line.substr(2):line;
+        if(const auto colon=name.find(':');colon!=std::string::npos&&sensitive(name.substr(0,colon))) {
+            const auto cut=line.find(':');line=line.substr(0,cut+1)+"<redacted>"+(line.back()=='\n'?(line.size()>1&&line[line.size()-2]=='\r'?"\r\n":"\n"):"");
+        }
+        if(line.rfind("a=candidate",0)==0)line="a=candidate:<redacted>\r\n";
+        for(const char c:line) {
+            if(out.size()>=limit)break;
+            const auto u=static_cast<unsigned char>(c);
+            if(c=='\r')out+="\\r";else if(c=='\n')out+="\\n";else if(c=='\\')out+="\\\\";
+            else if(u<32||u>126){char hex[8];std::snprintf(hex,sizeof(hex),"\\x%02x",u);out+=hex;}
+            else out+=c;
+        }
+    }
+    if(at<raw.size()||out.size()>=limit)out+="...";
+    return out;
+}
 bool sensitive(const std::string& name) {
     const auto key=lower(name);
-    for(const char* marker:{"iceuser","icepass","icepwd","iceufrag","ice-ufrag","ice-pwd","icecred","fingerprint","key","password","passwd","token","secret","payload","cert","signature"})
+    for(const char* marker:{"iceuser","icepass","icepwd","iceufrag","ice-ufrag","ice-pwd","icecred","fingerprint","key","password","passwd","token","secret","payload","cert","signature","sessionid"})
         if(key.find(marker)!=std::string::npos)return true;
     return false;
 }

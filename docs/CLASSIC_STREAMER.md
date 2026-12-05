@@ -205,6 +205,23 @@ codec=H265 bitDepth=10 hdr=1 status=2 released=1` (or the refusal). Delete the f
 to normal WebRTC launches. The WebRTC path is unchanged (`Http::request` keeps the browser
 identity; only `Http::requestNative` switches).
 
+Test builds (the FTP cannot write into the sandbox): `OPENNOW_CLASSIC_PROBE_DEFAULT` makes the
+probe the default when the file is absent — `0` (default) off, `1` 3840x2160@120 HDR with
+upstream's exact body, `2` the same plus `requestedStreamingFeatures.codec=2` (HEVC hint, token
+`hevc` in the file). Build: `OPENNOW_EXTRA_DEFINITIONS=OPENNOW_CLASSIC_PROBE_DEFAULT=2 bash
+tools/gpu/build-app.sh`.
+
+First live result (5080 seat, upstream-exact body): `create http=200 statusCode=1`, status 2,
+`monitorSettings[0] 3840x2160@120 sdrHdrMode=0`, `finalizedStreamingFeatures bitDepth=1`, no
+`negotiatedStreamProfile`; the server echoed `sdrHdrMode=0` although we sent 1 (now logged as
+`CLASSIC-PROBE sent ...` and `CLASSIC-PROBE note: server echoes sdrHdrMode=0 ...`): HDR was
+refused for that title/seat, 4K120 10-bit was granted. RTSPS endpoint:
+`usage=14 appLevelProtocol=6 rtsps://<ip-dashed>.cloudmatchbeta.nvidiagrid.net:322`. OPTIONS
+failed to parse; the probe now logs the raw first bytes (`CLASSIC-RTSP <METHOD> raw bytes=N
+first="..."`, escaped, credentials redacted), each WebSocket frame (`CLASSIC-RTSP frame
+opcode=1|2 size=N fin=1`), the close reason, accepts upstream's lenient status line, skips
+server-initiated requests and resynchronises on the next `RTSP/1.0` status line.
+
 Log: `classic-probe.log` in the same folder (append, ≤400 lines per run, no session IDs, tokens
 or query strings). Lines to read:
 
