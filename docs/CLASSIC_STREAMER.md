@@ -166,7 +166,7 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | # | Milestone | New code | Test |
 | --- | --- | --- | --- |
 | 1 | **CloudMatch probe** (this branch): does NVIDIA grant 3840x2160@120 HEVC 10-bit HDR to the native identity? | ~450 lines incl. tests | host + one live launch |
-| 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) | ~400 | host parser tests + live |
+| 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) — **done on this branch** | ~400 | host parser tests + live |
 | 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams | ~600 | live: "first video packets" |
 | 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, request IDR via RTCP PLI | ~1,200 | host vectors + live picture |
 | 5 | Bundle via libpeer (ICE/DTLS/SCTP), audio, data channels, input, control keepalive | ~700 | live: playable |
@@ -219,4 +219,22 @@ or query strings). Lines to read:
 * `CLASSIC-PROBE connectionInfo[i] usage=.. appLevelProtocol=.. ip=.. port=.. resourcePath=..` —
   the RTSPS endpoint for milestone 2 (`usage=16`, or `usage=14` with protocol 1/6, port 322/48322).
 * `CLASSIC-PROBE keys ...` — the field names the classic seat returns.
-* `CLASSIC-PROBE release http=200` and `CLASSIC-PROBE result ...` — the seat was freed.
+* `CLASSIC-RTSP connect wss://host:port/rtsp` then `CLASSIC-RTSP OPTIONS status=200 ...` and
+  `CLASSIC-RTSP DESCRIBE status=200 ...` (milestone 2, runs only when the seat reached status
+  2/3): the NVST RTSP channel accepts us. `CLASSIC-RTSP connect failed: ...` is the TLS/upgrade
+  error (e.g. a certificate that does not cover an IP-literal endpoint).
+* `CLASSIC-RTSP describe bytes=...`, `CLASSIC-RTSP sdp-line m=...` and `CLASSIC-RTSP sdp ...`:
+  the server offer, attribute by attribute; credential-like values (ICE user/password,
+  fingerprints, keys, ping payloads, candidates) are replaced by `<N bytes>`. Key flags to read:
+  `general.nativeRtcOnBundlePort`, `general.enableUnifiedSocket`, `general.rtcpOnSctp`,
+  `general.pingVersion`, `general.disablePlay`, `video[0].*`/`vqos[0].*` limits, `a=control`.
+  Then a `TEARDOWN` closes the RTSP session (no SETUP, so no media is started).
+* `CLASSIC-PROBE release http=200` and `CLASSIC-PROBE result ... rtsp=OPTIONS/DESCRIBE
+  released=1` — the seat was freed.
+
+Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
+(RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`
+(`classicProbeRequested`, WebSocketClient channel), tests `tests/classic_probe_test.cpp`,
+`tests/classic_rtsp_test.cpp`, `tests/http_test.cpp` (native headers). The WebSocket client
+caps one message at 64 KiB (`src/stream/WebSocketClient.cpp:24`); a larger DESCRIBE would show
+as `channel closed`.

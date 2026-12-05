@@ -28,6 +28,8 @@
 #ifndef OPENNOW_HOST_PREVIEW
 #include "stream/stream.hpp"
 #include "classic_probe.hpp"
+#include "stream/WebSocketClient.hpp"
+#include <memory>
 #endif
 #include "vendor/qrcodegen.h"
 #include <algorithm>
@@ -232,6 +234,31 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
 }
 void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
+// Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
+struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;};
+bool classicRtspOpen(void* p,const char* url,const char* session,char* error,std::size_t size) {
+    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();
+    s.ws=std::make_unique<WebSocketClient>(url);
+    s.ws->set_custom_headers({std::string("x-nv-sessionid: ")+session,"content-length: 0"});
+    s.ws->set_on_message([&s](const std::string& message){if(s.inbox.size()<4*1024*1024)s.inbox+=message;});
+    if(s.ws->connect())return true;
+    std::snprintf(error,size,"%s",s.ws->get_last_error().c_str());s.ws.reset();return false;
+}
+bool classicRtspSend(void* p,const std::string& text) {
+    auto& s=*static_cast<ClassicRtspSocket*>(p);if(!s.ws)return false;
+    s.ws->send_message(text);return s.ws->is_connected();
+}
+bool classicRtspReceive(void* p,std::string& buffer,unsigned timeoutMs) {
+    auto& s=*static_cast<ClassicRtspSocket*>(p);if(!s.ws)return false;
+    for(unsigned waited=0;;waited+=10) {
+        s.ws->poll();
+        if(!s.inbox.empty()){buffer+=s.inbox;s.inbox.clear();return true;}
+        if(!s.ws->is_connected())return false;
+        if(waited>=timeoutMs)return true;
+        sceKernelUsleep(10000);
+    }
+}
+void classicRtspClose(void* p) {auto& s=*static_cast<ClassicRtspSocket*>(p);if(s.ws){s.ws->disconnect();s.ws.reset();}s.inbox.clear();}
 #endif
 void setArtwork(bool enabled) noexcept {
     pthread_mutex_lock(&viewMutex);const bool changed=artworkWanted!=enabled;artworkWanted=enabled;pthread_mutex_unlock(&viewMutex);
@@ -505,6 +532,8 @@ void* worker(void*) {
                         opennow::classic::Environment env;
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;
+                        ClassicRtspSocket rtspSocket;
+                        env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose};
                         const auto result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         std::snprintf(rejected,sizeof(rejected),"classic probe %.100s",result.message);
                     } else std::snprintf(rejected,sizeof(rejected),"classic probe: %.100s",cloud.view().message);

@@ -2,6 +2,7 @@
 // Request body and identity mirror upstream OpenNOW f9f59c83 native/opennow-core/src/cloudmatch.rs
 // (build_create_body, cloudmatch_headers). See docs/CLASSIC_STREAMER.md.
 #include "classic_probe.hpp"
+#include "classic_rtsp.hpp"
 #include "cloud_endpoint.hpp"
 #include "random.hpp"
 #include "vendor/cJSON.h"
@@ -109,6 +110,7 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
 }
 void capture(const cJSON* session,Result& result) {
     result.status=field(session,"status");
+    if(std::string endpoint;rtsp::endpoint(session,endpoint))std::snprintf(result.rtsps,sizeof(result.rtsps),"%s",endpoint.c_str());
     if(const auto* m=cJSON_GetArrayItem(obj(session,"monitorSettings"),0)){result.width=field(m,"widthInPixels",0);result.height=field(m,"heightInPixels",0);result.fps=field(m,"framesPerSecond",0);result.hdr=field(m,"sdrHdrMode");}
     if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
         if(const char* resolution=str(p,"resolution");*resolution){int w=0,h=0;if(std::sscanf(resolution,"%dx%d",&w,&h)==2){result.width=w;result.height=h;}}
@@ -122,6 +124,55 @@ void capture(const cJSON* session,Result& result) {
         if(field(p,"enableHdr")>=0)result.hdr=field(p,"enableHdr");
     }
     if(result.bitDepth<0)if(const auto* f=obj(session,"finalizedStreamingFeatures")){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
+}
+void noteSink(void* context,const char* line) {const auto& env=*static_cast<const Environment*>(context);if(env.note)env.note(env.noteContext,line);}
+// Milestone 2: OPTIONS + DESCRIBE over the NVST RTSP WebSocket, then TEARDOWN. No SETUP, so no media.
+void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
+    const auto& channel=env.rtsp;
+    std::string websocket,target;
+    if(!*result.rtsps||!rtsp::urls(result.rtsps,websocket,target)){note(env,"CLASSIC-RTSP skipped: no RTSPS endpoint in connectionInfo");return;}
+    note(env,"CLASSIC-RTSP connect %s",websocket.c_str());
+    char error[160]{};
+    if(!channel.open(channel.context,websocket.c_str(),sessionId,error,sizeof(error))){note(env,"CLASSIC-RTSP connect failed: %s",error);return;}
+    const rtsp::Headers common{{"X-GS-Version","14.2"},{"Host",target.substr(8)},{"x-nv-sessionid",sessionId}};
+    unsigned cseq=0;std::string buffer;
+    auto exchange=[&](const char* method,const rtsp::Headers& headers,rtsp::Response& response,unsigned timeoutMs)->bool {
+        ++cseq;
+        if(!channel.send(channel.context,rtsp::request(method,target,cseq,headers))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
+        unsigned waited=0;
+        while(waited<timeoutMs) {
+            for(;;) {
+                const int taken=rtsp::take(buffer,response);
+                if(taken<0){note(env,"CLASSIC-RTSP %s malformed response",method);return false;}
+                if(!taken)break;
+                if(response.cseq==cseq||!response.cseq) {
+                    note(env,"CLASSIC-RTSP %s status=%d cseq=%u body=%zu public=%.120s",method,response.status,response.cseq,response.body.size(),response.header("Public").c_str());
+                    return true;
+                }
+            }
+            if(!channel.receive(channel.context,buffer,100)){note(env,"CLASSIC-RTSP %s channel closed",method);return false;}
+            waited+=100;
+        }
+        note(env,"CLASSIC-RTSP %s timed out",method);return false;
+    };
+    rtsp::Response options;
+    if(exchange("OPTIONS",common,options,env.rtspTimeoutMs)) {
+        result.rtspOptions=options.status;
+        auto describeHeaders=common;describeHeaders.emplace_back("Accept","application/sdp");describeHeaders.emplace_back("x-nv-abtesting","2");
+        rtsp::Response describe;
+        if(exchange("DESCRIBE",describeHeaders,describe,env.rtspTimeoutMs)) {
+            result.rtspDescribe=describe.status;
+            std::string session=describe.header("Session");
+            if(const auto semi=session.find(';');semi!=std::string::npos)session.resize(semi);
+            note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
+            rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env));
+            if(!session.empty()) {
+                auto teardown=common;teardown.emplace_back("Session",session);
+                rtsp::Response closed;exchange("TEARDOWN",teardown,closed,1000);
+            }
+        }
+    }
+    channel.close(channel.context);
 }
 bool conflict(const cJSON* root) {
     const auto* status=obj(root,"requestStatus");
@@ -247,6 +298,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
     }
     result.ready=result.status==2||result.status==3;
+    if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
     for(const char* base:{static_cast<const char*>(control),allocationBase}) {
         char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
@@ -255,8 +307,9 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410)){result.released=true;break;}
         if(base==allocationBase||!std::strcmp(control,allocationBase))break;
     }
-    FINISH("%s %dx%d@%d codec=%s bitDepth=%d hdr=%d status=%d released=%d",result.ready?"granted":"not ready",
-                  result.width,result.height,result.fps,*result.codec?result.codec:"?",result.bitDepth,result.hdr,result.status,result.released?1:0);
+    FINISH("%s %dx%d@%d codec=%s bitDepth=%d hdr=%d status=%d rtsp=%d/%d released=%d",result.ready?"granted":"not ready",
+                  result.width,result.height,result.fps,*result.codec?result.codec:"?",result.bitDepth,result.hdr,result.status,
+                  result.rtspOptions,result.rtspDescribe,result.released?1:0);
 #undef FINISH
 }
 }
