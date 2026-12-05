@@ -8,6 +8,11 @@ caps browsers at 2560x1440 @ 120. Upstream desktop OpenNOW gets 4K with the *nat
 identity and its own classic NVST streamer. This document maps that streamer onto
 OpenNOW-PS5 and records the first measurable step (the probe).
 
+**Status (production):** the classic streamer is the default runtime path. Settings ->
+Streaming -> *Streaming engine* picks Auto (classic first, WebRTC fallback), Classic or WebRTC;
+see section 8 for the behaviour, the log and the known limits. Sections 5-7 describe the
+milestones that led there; their probe levels now need a debug build (`OPENNOW_CLASSIC_DEBUG`).
+
 Upstream references are to `OpenCloudGaming/OpenNOW` commit `f9f59c83`
 (`native/...` paths shortened: `cm` = `opennow-core/src/cloudmatch.rs`,
 `rtsp` = `opennow-streamer/crates/opennow-streamer-core/src/nvst_rtsp.rs`,
@@ -168,10 +173,10 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | 1 | **CloudMatch probe** (this branch): does NVIDIA grant 3840x2160@120 HEVC 10-bit HDR to the native identity? | ~450 lines incl. tests | host + one live launch |
 | 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) — **done on this branch** | ~400 | host parser tests + live |
 | 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams — **implemented (level 3)** | ~600 | live: "first video packets" |
-| 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, SRTCP RR — **implemented (level 3, no PLI yet)** | ~1,200 | host vectors + live picture |
+| 4 | SRTP-GCM decrypt, NV packet + assembler, feed `Media`, SRTCP RR — **implemented** | ~1,200 | host vectors + live picture |
 | 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; DTLS-SRTP Opus audio, gamepad/keyboard/mouse input, rumble, quit — **implemented (level 4, section 7)** | ~700 | live: playable |
-| 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS — **implemented**; FEC, NACK | ~900 | live: loss resilience |
-| 7 | Resume, session.bin, settings UI, error mapping | ~300 | host + live |
+| 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS, Cauchy Reed-Solomon FEC repair — **implemented**; NACK not yet | ~900 | live: loss resilience |
+| 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume / session.bin not yet | ~300 | host + live |
 
 Total ≈ 4.5k lines of C++; roughly 3–5 weeks of focused work with live access. Steps 3–4 are
 the go/no-go: if video packets arrive and decrypt, the rest is engineering.
@@ -208,8 +213,9 @@ identity; only `Http::requestNative` switches).
 Test builds (the FTP cannot write into the sandbox): `OPENNOW_CLASSIC_PROBE_DEFAULT` makes the
 probe the default when the file is absent — `0` (default) off, `1` 3840x2160@120 HDR with
 upstream's exact body, `2` the same plus `requestedStreamingFeatures.codec=2` (HEVC hint, token
-`hevc` in the file). Build: `OPENNOW_EXTRA_DEFINITIONS=OPENNOW_CLASSIC_PROBE_DEFAULT=2 bash
-tools/gpu/build-app.sh`.
+`hevc` in the file). Build (debug builds only since the production engine setting):
+`OPENNOW_EXTRA_DEFINITIONS="OPENNOW_CLASSIC_DEBUG=1 OPENNOW_CLASSIC_PROBE_DEFAULT=2" bash
+tools/gpu/build-app.sh`. The default build ignores the marker file and the macro.
 
 First live result (5080 seat, upstream-exact body): `create http=200 statusCode=1`, status 2,
 `monitorSettings[0] 3840x2160@120 sdrHdrMode=0`, `finalizedStreamingFeatures bitDepth=1`, no
@@ -443,7 +449,10 @@ and `src/classic_control.cpp` / `tests/classic_control_test.cpp` (upstream byte 
 
 ## 7. Playable classic session (level 4)
 
-`OPENNOW_CLASSIC_PROBE_DEFAULT=4` (or the word `play` in the `classic-probe` marker file, e.g.
+(Historical: this was the opt-in milestone. Production behaviour is in section 8; in debug
+builds the level still works as described.)
+
+`OPENNOW_CLASSIC_DEBUG` with `OPENNOW_CLASSIC_PROBE_DEFAULT=4` (or the word `play` in the `classic-probe` marker file, e.g.
 `3840x2160@120 sdr play`) turns a game launch into a full classic session at the level-3
 profile (3840x2160@120 HEVC Main10 SDR): video, audio, DualSense/keyboard/mouse input and
 rumble, with no time limit. The WebRTC path is unchanged; levels 1-3 keep their bounded
@@ -478,7 +487,7 @@ behaviour for diagnostics.
 * **Rumble**: `0x010b` records from SID 0/6 (`nvst_haptics.rs`, same decoder as WebRTC) drive
   the DualSense motors with the vibration setting.
 
-Lines to read in `classic-probe.log`:
+Lines to read in `classic-stream.log` (formerly `classic-probe.log`; per-packet lines marked *debug* below need `OPENNOW_CLASSIC_DEBUG` now):
 
 * `CLASSIC-PROBE stream audio keys ready (tag=10 bytes)` after `DTLS connected`, then
   `CLASSIC-PROBE stream audio decoder started (opus pt=111 red=63 ...)`, the first three
@@ -505,3 +514,92 @@ Code: `src/classic_audio.cpp` / `tests/classic_audio_test.cpp`, `src/classic_inp
 `src/classic_stream.hpp`, `src/main.cpp` (`classicQuitRequested`, `classicCollectInput`,
 `classicControl`, audio sink); `tests/classic_stream_test.cpp` runs a level-4 session against
 the scripted seat (DTLS-SRTP audio, input on SIDs 0/6/10, rumble, quit, release).
+
+## 8. Production state
+
+### Streaming engine setting
+
+Settings -> Streaming -> **Streaming engine** (saved in `settings.bin`, record version 7, engine
+at offset 200; older records load as Auto):
+
+* **Auto** (default): every launch of a *hardware, SDR* profile tries classic first. If classic
+  fails before the first video frame (CloudMatch refusal or no seat, RTSP, ICE/DTLS, PLAY, no
+  video within 20 s), the seat is released (RTSP `TEARDOWN`, CloudMatch `DELETE`) and the same
+  game starts on WebRTC; the launch card reads `WebRTC fallback (classic: <reason>) | ...` until
+  WebRTC streams. HDR profiles and software decoding go straight to WebRTC (log:
+  `CLASSIC-STREAM not used: HDR stays on WebRTC for now (WebRTC)`). An account that is not
+  Ultimate is refused by CloudMatch for the native identity and falls back the same way (there
+  is no tier check in the client).
+* **Classic**: classic only. Software decoding is refused with `Classic engine: classic streaming
+  needs hardware decoding`; an HDR profile streams as SDR Main10; a failure shows the reason on
+  the failed-launch card.
+* **WebRTC**: the previous behaviour, classic never runs.
+
+After the first frame a classic failure is shown as an ended stream (`Classic stream ended:
+<reason>`, stream-ended card, back to the menu). Options + touchpad quits as on WebRTC, also
+during the queue; a user quit shows no error.
+
+### Profile
+
+The classic request follows the chosen settings: resolution and fps (CloudMatch monitor
+settings and ANNOUNCE viewport / maxFPS), bitrate (ANNOUNCE initial, peak and maximum bitrate),
+codec and bit depth (H.264 8-bit, or HEVC Main10 SDR when the profile is HEVC; bitStreamFormat
+and bitDepth). The 4K120 and 4K90 SDR presets are now HEVC Main10 SDR (they were hardware
+H.264), so the default 4K SDR profiles use HEVC on both engines.
+
+### Audio
+
+The channel request is the WebRTC one (`audio_mode` capped by the output capacity). Stereo keeps
+upstream's exact CloudMatch body; 5.1 / 7.1 send `surroundAudioInfo` 6/8 and
+`requestedAudioFormat` 2/3, and the decoder is configured as multistream Opus (5.1: 4 streams,
+2 coupled, mapping 0,4,1,2,3,5; 7.1: 5/3, 0,6,1,2,3,4,5,7), falling back to stereo. Surround is
+off app-wide since `00.002.046` (`audioCapacity` is 2), so sessions are stereo today.
+
+### Overlay
+
+The launcher overlay (Options + R3) shows a statistics line on both engines. Classic, once a
+second: `CLASSIC 3840x2160 HEVC 10-bit 120 fps · recv 120 / dec 120 / shown 120 fps · 62.4 Mb/s ·
+lost 0 · FEC 3 · RFI 0 IDR 0 · 2ch · RTT n/a`.
+
+### Network robustness
+
+* **FEC**: lost data shards are rebuilt from the Cauchy Reed-Solomon parity (port of
+  `nvst.rs reconstruct_nvst_cauchy_data`, GF(2^8) 0x11d, shard = decrypted packet padded to
+  packetSize + 16). What FEC cannot repair still goes through RFI / IDR recovery.
+* **No video**: 20 s without video after PLAY (`no video arrived within 20 s of PLAY`) or 15 s
+  without a video packet while playing (`no video packets for 15 s (connection lost)`) end the
+  session, release the seat and return to the menu.
+* **Server end**: `0x0109` ends the session with `the cloud ended the session (code 0x........)`;
+  after an idle warning (`0x0104`, logged as `CLASSIC-STREAM idle warning: N s left`, cleared by
+  input) it reads `the cloud ended the session after the idle timeout (no input)`.
+
+### Log (`classic-stream.log`)
+
+One session per file (truncated at each classic launch). Production keeps the CloudMatch and
+RTSP stage lines, the DESCRIBE size line, the 5 s `CLASSIC-STREAM stats|recovery|audio` lines,
+the 10 s input line and key events; the end lines have their own budget and always appear. The
+DESCRIBE attribute dump and per-packet / per-message traces need `OPENNOW_CLASSIC_DEBUG`.
+
+Lines to check in a live session:
+
+* `CLASSIC-STREAM session start engine=auto target=3840x2160@120 hevc-main10 bitrate=100000kbps audio=2ch`
+* `CLASSIC-PROBE start target=3840x2160@120 bitrate=100000kbps ...`, `CLASSIC-PROBE stream start ... codec=HEVC bitDepth=10 bitrate=100000kbps ...`,
+  `CLASSIC-PROBE stream ANNOUNCE 3840x2160@120 format=1 bitDepth=10 bitrate=100000 ...`
+* `CLASSIC-PROBE stream audio decoder started (opus pt=111 red=63 channels=2 ...)`
+* every 5 s `CLASSIC-STREAM stats ... fec=.. fecRepaired=.. lostFrames=..`; `CLASSIC-STREAM fec repaired frame=.. block=.. shards=..` (first five)
+* end: `CLASSIC-PROBE stream end reason="user quit"` (or one of the reasons above),
+  `CLASSIC-PROBE stream fec packets=.. repaired=.. blocks=.. failed=..`, `CLASSIC-PROBE release http=200`,
+  `CLASSIC-PROBE result ...`, then `CLASSIC-STREAM session ended by the user` /
+  `CLASSIC-STREAM session ended: <reason>` / `CLASSIC-STREAM fallback to WebRTC: <reason>`.
+
+### Known limits
+
+* HDR is not carried on classic (Auto keeps HDR profiles on WebRTC).
+* No NACK / retransmission requests; losses beyond FEC go through RFI / IDR.
+* RTT is not measured on classic (overlay shows `n/a`).
+* Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
+  client is stereo only, so the server's surround packet layout on classic is unverified.
+* No classic resume: a classic seat is always released at the end (no `session.bin` entry),
+  so a crash leaves a seat for the existing recovery to stop.
+* No client-side Ultimate check: a refused CloudMatch request costs one round trip before
+  the WebRTC fallback.
