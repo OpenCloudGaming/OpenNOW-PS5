@@ -46,11 +46,11 @@ Response cloud(void*,const char* method,const char*,const char*,const char*,cons
 }
 // Fake Mjolnir/bundle peer.
 struct Net {
-    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::map<int,std::deque<media::Bytes>> inbox;
+    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<media::Bytes>> inbox;
     bool served=false;unsigned rr=0,natt=0,bundleIce=0;media::Bytes keyframe,delta;
 };
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
-int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;n.ports[h]=port?port:50000;return h;}
+int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;if(!port){port=n.next;n.next=static_cast<std::uint16_t>(n.next+n.step);}n.ports[h]=port;return h;}
 std::uint16_t udpPort(void* p,int h){return static_cast<Net*>(p)->ports[h];}
 bool udpRoute(void*,const char* ip,char* out,std::size_t size){assert(!std::strcmp(ip,"203.0.113.9"));std::snprintf(out,size,"192.168.1.20");return true;}
 media::Bytes nvPacket(const media::SrtpKeys& keys,std::uint16_t sequence,std::uint32_t frame,std::uint8_t flags,unsigned shard,unsigned data,const media::Bytes& payload) {
@@ -93,7 +93,7 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
     auto& q=static_cast<Net*>(p)->inbox[h];if(q.empty())return 0;
     const auto d=q.front();q.pop_front();assert(d.size()<=size);std::memcpy(out,d.data(),d.size());ip=peer;port=47998;return static_cast<long>(d.size());
 }
-void udpClose(void*,int){}
+void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
 struct Decoder {bool started=false,stopped=false,hevc=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;};
 bool sinkStart(void* p,bool hevc,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.w=w;d.h=h;d.fps=fps;return true;}
 bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
@@ -141,14 +141,17 @@ int main() {
     const auto pwd=media::attribute(announce,"ice-pwd").value();
     for(const auto& l:notes)assert(l.find(serverPassword)==std::string::npos&&l.find(pingPayload)==std::string::npos&&l.find(key)==std::string::npos&&
                                    l.find(pwd)==std::string::npos&&l.find("seat-secret-id")==std::string::npos);
-    // Reservation fallback: preferred and fixed pairs taken -> dynamic adjacent pair (getsockname port + 1).
-    {
+    // PS5 sandbox: explicit ports refused, only ephemeral binds. Adjacent ephemeral pair kept
+    // when one shows up, else two independent ports (video below bundle) from a 64-socket pool.
+    for(const std::uint16_t step:{std::uint16_t{1},std::uint16_t{7}}) {
         Channel quiet;quiet.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply};
-        Net busy;busy.channel=&quiet;busy.busy={49005,49007,49105,50005,55005};Decoder idle;
+        Net busy;busy.channel=&quiet;busy.busy={49005};busy.step=step;Decoder idle;
         env.rtsp={&quiet,open,send,receive,close,ping};env.udp={&busy,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};env.sink={&idle,sinkStart,sinkFrame,sinkStats,sinkStop};
         const auto fallback=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
-        assert(logged("CLASSIC-STREAM reserve preferred video=49005 unavailable")&&logged("CLASSIC-STREAM reserve fixed video=55005 unavailable"));
-        assert(logged("CLASSIC-PROBE stream reserved selection=dynamic video=50000 bundle=50001")&&fallback.released&&fallback.rtspSetup!=200&&!idle.started);
+        assert(fallback.released&&fallback.rtspSetup!=200&&!idle.started);
+        if(step==1)assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-adjacent video=50000 bundle=50001 pool=2")&&busy.ports.size()==2);
+        else assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-independent video=50000 bundle=50007 pool=64")&&busy.ports.size()==64&&busy.closed==64);
+        assert(logged("CLASSIC-PROBE stream sockets video="));
     }
     std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback and release passed");
 }

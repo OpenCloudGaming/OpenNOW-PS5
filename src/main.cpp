@@ -313,8 +313,8 @@ void classicUdpNote(const char* what,int fd,std::uint16_t port,int error) {
 int classicUdpOpen(void*,std::uint16_t port) {
     const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
     if(fd<0){classicUdpNote("socket",fd,port,errno);return -1;}
-    // Upstream asks for 8 MiB; sceNet rejects large values, so walk down and keep the first accepted size.
-    static constexpr int sizes[]{8<<20,4<<20,2<<20,1<<20,512<<10,256<<10};
+    // Upstream asks for 8 MiB; the PS5 live run accepted 512 KiB at most (4 MiB: ENOBUFS), so start there.
+    static constexpr int sizes[]{512<<10,256<<10,128<<10};
     int accepted=0,lastError=0;
     for(const int size:sizes){if(setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size))==0){accepted=size;break;}lastError=errno;}
     const auto address=classicAddress(INADDR_ANY,port);
@@ -327,7 +327,7 @@ int classicUdpOpen(void*,std::uint16_t port) {
     const int nameError=named<0?errno:0;
     char line[192];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp bound fd=%d requested=%u local=%u getsockname=%d errno=%d len=%u family=%u rcvbuf requested=%d actual=%d lastRejectErrno=%d",
         fd,port,named==0?ntohs(local.sin_port):0u,named,nameError,static_cast<unsigned>(localLength),static_cast<unsigned>(local.sin_family),accepted,actual,lastError);
-    opennow_classic_note(line);
+    static unsigned boundLines=0;if(boundLines++<4)opennow_classic_note(line); // the ephemeral pool binds up to 64 sockets
     return fd;
 }
 std::uint16_t classicUdpPort(void*,int fd) {

@@ -265,11 +265,18 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
 3840x2160@120 **SDR** 10-bit and, after DESCRIBE, runs `src/classic_stream.cpp` for at most
 75 s before the usual TEARDOWN + DELETE:
 
-1. Reserve the UDP pair video 49005 / bundle 49006, then the fixed adjacent pairs
-   49007, 49105, 50005, 55005 (PS5 deviation), then upstream's dynamic adjacent pair (port 0,
-   `getsockname`, bind port+1; 32 attempts). Addresses carry `sin_len` as libpeer does on PS5.
-   Receive buffer: 8 MiB, 4, 2, 1 MiB, 512 KiB, 256 KiB, first accepted size kept (the first
-   live run showed sceNet refusing 8 MiB, default 42080 bytes; libpeer asks 2 MiB).
+1. Reserve the UDP pair video 49005 / bundle 49006 (official `clientPorts.useReserved=1`).
+   The PS5 sandbox refuses every explicit UDP port with EACCES (live run of ec79e92; only
+   port 0 binds), so upstream's dynamic fallback (bind port+1 next to an ephemeral port)
+   cannot work. PS5 deviation: bind up to 64 ephemeral sockets, keep an adjacent pair
+   (video N, bundle N+1) as soon as one appears, else the closest pair with video below
+   bundle, and close the rest. Adjacency is a client convention: both real ports are
+   announced (`X-GS-ClientPort`, `clientBundlePort`, the host candidate), DESCRIBE advertises
+   `clientPorts.fallbackDynamic=1`, and behind a home NAT the seat only learns the mapped ports
+   from the NATT/ICE pings. Upstream still notes that some seats keep video off when the pair
+   is reversed, hence the adjacent preference. Addresses carry `sin_len` as libpeer does.
+   Receive buffer: 512 KiB (largest the PS5 accepted; 4 MiB fails with ENOBUFS), then 256 and
+   128 KiB.
 2. `setup_video_sweep`: `SETUP streamid=video/0/0` (upstream's "official" form), then the raw
    control and the absolute forms, with an empty `Transport`, then
    `unicast;X-GS-ClientPort=N-N+1`; `Session`, `x-nv-ping: <describe pingVersion>`. The peer
@@ -296,10 +303,11 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
 Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
 
 * `stream describe control=... ping=... rtcpOnSctp=... unified=...`, `stream sockets video=..
-  bundle=..`, `stream reserved selection=preferred|fixed|dynamic video=.. bundle=..`,
+  bundle=..`, `stream reserved selection=preferred|dynamic-adjacent|dynamic-independent video=..
+  bundle=.. pool=..`,
   `CLASSIC-STREAM udp bound fd=.. requested=.. local=.. getsockname=.. errno=.. rcvbuf
   requested=.. actual=..`, and on failure `CLASSIC-STREAM udp socket|bind|getsockname|sendto
-  failed ... errno=..` plus `CLASSIC-STREAM reserve <selection> video=.. unavailable`.
+  failed ... errno=..` (only the first 4 `udp bound` lines are kept).
 * `stream SETUP candidate=i/n form=empty|client-udp status=.. transport=.. peer=.. ping=..
   pingPayload=..` — which form the seat accepts; `stream route local=.. video=..->ip:port
   bundle=..->ip:port ping=6 ...`.

@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <utility>
+#include <vector>
 namespace opennow::classic::stream {
 namespace m=opennow::classic::media;
 namespace {
@@ -45,23 +47,46 @@ struct Sockets {
     const Udp& udp;const Log& log;int video=-1,bundle=-1;
     Sockets(const Udp& u,const Log& l):udp(u),log(l){}
     ~Sockets(){if(video>=0)udp.close(udp.context,video);if(bundle>=0&&bundle!=video)udp.close(udp.context,bundle);}
-    bool pair(std::uint16_t port,const char* selection) {
-        video=udp.open(udp.context,port);
-        if(video<0){log("CLASSIC-STREAM reserve %s video=%u unavailable",selection,port);return false;}
-        const auto bound=udp.port(udp.context,video);
-        if(!bound||bound==65535){log("CLASSIC-STREAM reserve %s video=%u local=%u unusable",selection,port,bound);udp.close(udp.context,video);video=-1;return false;}
-        bundle=udp.open(udp.context,static_cast<std::uint16_t>(bound+1));
-        if(bundle>=0){log("CLASSIC-PROBE stream reserved selection=%s video=%u bundle=%u",selection,static_cast<unsigned>(bound),static_cast<unsigned>(bound+1));return true;}
-        log("CLASSIC-STREAM reserve %s video=%u bundle=%u unavailable",selection,static_cast<unsigned>(bound),static_cast<unsigned>(bound+1));
-        udp.close(udp.context,video);video=-1;return false;
-    }
-    // reserve_nvst_socket_pair: 49005/49006 first (official useReserved pair), then a few fixed
-    // adjacent pairs (PS5 deviation), then upstream's dynamic adjacent pair (32 attempts).
+    // reserve_nvst_socket_pair: the official useReserved pair 49005/49006 first, then dynamic
+    // ports. Upstream's dynamic fallback binds port+1 explicitly, which the PS5 sandbox refuses
+    // (EACCES for every explicit port; only port 0 binds). PS5 deviation: bind a pool of
+    // ephemeral sockets and keep an adjacent video N / bundle N+1 pair when one shows up
+    // (upstream notes some seats rely on that pairing); otherwise keep two independent ports
+    // with video below bundle. Both real ports are announced (SETUP X-GS-ClientPort,
+    // ANNOUNCE clientBundlePort and candidate) and the server learns the NAT mappings from the
+    // NATT/ICE pings; DESCRIBE advertises clientPorts.fallbackDynamic=1.
+    static constexpr int poolSize=64;
     bool reserve() {
-        if(pair(49005,"preferred"))return true;
-        for(const std::uint16_t port:{std::uint16_t{49007},std::uint16_t{49105},std::uint16_t{50005},std::uint16_t{55005}})if(pair(port,"fixed"))return true;
-        for(int attempt=0;attempt<32;++attempt)if(pair(0,"dynamic"))return true;
-        return false;
+        video=udp.open(udp.context,49005);
+        if(video>=0) {
+            bundle=udp.open(udp.context,49006);
+            if(bundle>=0){log("CLASSIC-PROBE stream reserved selection=preferred video=49005 bundle=49006");return true;}
+            udp.close(udp.context,video);video=-1;
+        }
+        std::vector<std::pair<std::uint16_t,int>> pool;
+        for(int i=0;i<poolSize;++i) {
+            const int fd=udp.open(udp.context,0);if(fd<0)break;
+            const auto port=udp.port(udp.context,fd);
+            if(!port){udp.close(udp.context,fd);continue;}
+            pool.emplace_back(port,fd);
+            bool adjacent=false;
+            for(const auto& other:pool)if(other.first+1==port||port+1==other.first){adjacent=true;break;}
+            if(adjacent)break;
+        }
+        std::sort(pool.begin(),pool.end());
+        const char* selection=nullptr;std::size_t vi=0,bi=0;
+        for(std::size_t i=0;i+1<pool.size();++i)if(pool[i].first+1==pool[i+1].first){vi=i;bi=i+1;selection="dynamic-adjacent";break;}
+        if(!selection&&pool.size()>=2) {
+            // Closest pair, video below bundle as in the official N / N+1 layout.
+            std::size_t best=0;for(std::size_t i=1;i+1<pool.size();++i)if(pool[i+1].first-pool[i].first<pool[best+1].first-pool[best].first)best=i;
+            vi=best;bi=best+1;selection="dynamic-independent";
+        }
+        if(selection){video=pool[vi].second;bundle=pool[bi].second;}
+        for(std::size_t i=0;i<pool.size();++i)if(!selection||(i!=vi&&i!=bi))udp.close(udp.context,pool[i].second);
+        if(!selection){log("CLASSIC-PROBE stream reserve failed: %zu ephemeral sockets bound",pool.size());video=bundle=-1;return false;}
+        log("CLASSIC-PROBE stream reserved selection=%s video=%u bundle=%u pool=%zu",selection,
+            static_cast<unsigned>(pool[vi].first),static_cast<unsigned>(pool[bi].first),pool.size());
+        return true;
     }
 };
 // RFC 3550 reception statistics for the receiver report.
