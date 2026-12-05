@@ -169,7 +169,7 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) — **done on this branch** | ~400 | host parser tests + live |
 | 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams — **implemented (level 3)** | ~600 | live: "first video packets" |
 | 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, SRTCP RR — **implemented (level 3, no PLI yet)** | ~1,200 | host vectors + live picture |
-| 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; audio, input | ~700 | live: playable |
+| 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; DTLS-SRTP Opus audio, gamepad/keyboard/mouse input, rumble, quit — **implemented (level 4, section 7)** | ~700 | live: playable |
 | 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS — **implemented**; FEC, NACK | ~900 | live: loss resilience |
 | 7 | Resume, session.bin, settings UI, error mapping | ~300 | host + live |
 
@@ -423,7 +423,12 @@ Lines to read after the next run:
   `CLASSIC-PROBE stream control sctp=1 channelsOpen=6 inputVersion=.. activation=1 in=.. codes=[..]
   keepalive=.. qos=.. acks=.. estimateKbps=..`.
 
-Not done yet: FEC repair, NACK (`0x317`), frame pacing reports (`0x203`), audio, input, cursor.
+Live result of 4788563: success. 6 SCTP channels open, input version 3 after 124 ms,
+activation sent; at 30 s `frames=2777 decoded=2775 presented=2758 decodeError=0`, `gaps=0
+rtpLost=0 rfi=0 idr=0`, queue peak 1, `ctlIn=324 qos=578 acks=2777` (about 92 fps). The user
+saw the game in 4K. Audio, input and the open-ended session are section 7.
+
+Not done yet: FEC repair, NACK (`0x317`), frame pacing reports (`0x203`), cursor.
 
 Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
 (RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`
@@ -435,3 +440,68 @@ functions), `tests/classic_stream_test.cpp` (scripted seat end to end, including
 side, control messages and a lost frame), `src/classic_sctp.cpp` / `tests/classic_sctp_test.cpp`
 and `src/classic_control.cpp` / `tests/classic_control_test.cpp` (upstream byte vectors), run by
 `tools/test-classic-media.sh`. The classic RTSP WebSocket accepts messages up to 4 MiB.
+
+## 7. Playable classic session (level 4)
+
+`OPENNOW_CLASSIC_PROBE_DEFAULT=4` (or the word `play` in the `classic-probe` marker file, e.g.
+`3840x2160@120 sdr play`) turns a game launch into a full classic session at the level-3
+profile (3840x2160@120 HEVC Main10 SDR): video, audio, DualSense/keyboard/mouse input and
+rumble, with no time limit. The WebRTC path is unchanged; levels 1-3 keep their bounded
+behaviour for diagnostics.
+
+* **Use and quit**: launch a game as usual. The cloud card shows `Classic session: asking
+  NVIDIA...`, then `queue position N` / `preparing the seat` while CloudMatch polls (every 2 s,
+  up to 30 min). The stream runs until **Options + touchpad** (the usual in-stream quit, also
+  during the queue) or the app exit; the seat ending the session (`0x0109`) or 15 s without
+  video also end it. The end is always RTSP `TEARDOWN` then CloudMatch `DELETE` (the quit's HTTP
+  cancellation is cleared first so the release still goes out). A user quit returns to the
+  catalog without an error card; any other end shows `Not started: classic session <reason>`.
+  The on-screen keyboard (Options + triangle), touchpad mouse, launcher pointer (Options + R3)
+  and USB/Bluetooth keyboards and mice work as on WebRTC.
+* **Audio** (`src/classic_audio.cpp`): upstream announces `rtcAudioOnNativeBundle:1` and
+  receives standard WebRTC audio on the bundle: Opus 48 kHz stereo, payload type 111, RED 63
+  (`nvst_rtsp.rs` audioTrack). The keys come from the DTLS-SRTP exporter
+  (`EXTRACTOR-dtls_srtp`, `classic_dtls::srtpMaterial`) in the negotiated
+  `SRTP_AES128_CM_HMAC_SHA1_80` profile (RFC 3711 AES-CM + HMAC-SHA1, checked against the RFC
+  vectors). Decrypted packets go to `Media::audio` (the WebRTC path's Opus receiver with RED,
+  FEC/PLC and the playout queue) on a stereo output. Stereo only, as upstream; the audio-mode
+  setting is not applied to this path yet.
+* **Input** (`src/classic_input.cpp`, upstream `NvstInputCodec`): the PS5 input sources produce
+  the same packets as on WebRTC (`stream/input_wire.hpp`, protocol 3), paced like
+  `Stream::input/events` (`src/classic_play.hpp`). The codec re-wraps them: keys, mouse buttons
+  and wheel as remote input `0x0206` on `control_channel_reliable` (SID 0), relative mouse motion
+  as `0x0206` on `control_channel_partially_reliable` (SID 6, unordered), gamepad state as
+  `0x020d` with a per-pad 16-bit sequence on `input_channel_partially_reliable` (SID 10), and a
+  device descriptor (`0x020d`, SID 0) whenever the set of pads changes. Input starts once the
+  activation chain went out and SID 0/6/10 are open; on quit every held key, button and the pad
+  are released (neutral report + empty descriptor) before TEARDOWN.
+* **Rumble**: `0x010b` records from SID 0/6 (`nvst_haptics.rs`, same decoder as WebRTC) drive
+  the DualSense motors with the vibration setting.
+
+Lines to read in `classic-probe.log`:
+
+* `CLASSIC-PROBE stream audio keys ready (tag=10 bytes)` after `DTLS connected`, then
+  `CLASSIC-PROBE stream audio decoder started (opus pt=111 red=63 ...)`, the first three
+  `CLASSIC-PROBE stream audio packet #n seq=.. pt=.. ts=.. ssrc=.. opus=..`, and every 5 s
+  `CLASSIC-STREAM audio t=..s packets=.. decryptFailed=.. preKeys=.. other=.. rtcp=.. started=1
+  decoderPackets=.. errors=.. samples=.. concealed=.. underruns=.. queue=.. channels=2`.
+  Failure shapes: `audio keys unavailable`, `CLASSIC-STREAM audio decrypt failed #n ...
+  authFailed=..`, `bundle RTP pt=.. (not audio)`, `packets=0` with `preKeys>0` or `other>0`.
+* `CLASSIC-PROBE stream input ready after=..ms (version N)`, the first eight
+  `CLASSIC-STREAM input #n type=descriptor|gamepad|keyDown|mouseRel|... sid=.. bytes=.. sent=1`
+  (types and sizes only, never key codes), every 10 s `CLASSIC-STREAM input t=..s ready=1
+  sent=.. [gamepad:.. keyDown:.. mouseRel:..] rejected=.. rumble=..`, and
+  `CLASSIC-STREAM control send failed sid=..` if a channel refused a message.
+* `CLASSIC-PROBE stream rumble #n sid=0 bytes=..` (first five).
+* End: `CLASSIC-PROBE stream user quit after=..ms`, `CLASSIC-PROBE stream input released
+  packets=.. outstanding=..`, `reason="user quit"` (or `server ended the session` with
+  `CLASSIC-PROBE stream server ended the session (0x0109 ...)`, or `video stopped`),
+  `CLASSIC-PROBE stream audio packets=.. ...`, `CLASSIC-PROBE stream input ready=1 sent=..
+  [..] rejected=.. rumble=.. userQuit=1 serverEnded=0`, then `CLASSIC-PROBE release http=200`
+  and `CLASSIC-PROBE session ended by the user`.
+
+Code: `src/classic_audio.cpp` / `tests/classic_audio_test.cpp`, `src/classic_input.cpp` /
+`tests/classic_input_test.cpp`, `src/classic_play.hpp`, the `Session` hooks in
+`src/classic_stream.hpp`, `src/main.cpp` (`classicQuitRequested`, `classicCollectInput`,
+`classicControl`, audio sink); `tests/classic_stream_test.cpp` runs a level-4 session against
+the scripted seat (DTLS-SRTP audio, input on SIDs 0/6/10, rumble, quit, release).
