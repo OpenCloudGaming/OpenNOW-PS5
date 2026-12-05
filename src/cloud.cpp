@@ -611,6 +611,12 @@ void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint6
     auto r=request_(context_,"POST",url,body,jwt,device);cJSON_free(body);parseSession(r);nextPoll_=now+3;
     if(!*session_.id&&(r.error||(r.status>=200&&r.status<300)||r.status==408||r.status==425||r.status==429||r.status>=500))recoveryBlocked_=true;
 }
+bool Cloud::allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept {
+    if(!out||!capacity)return false;
+    *out=0;
+    if(!allocationEndpoint(jwt,device,view_))return false;
+    return put(out,capacity,allocationBase_);
+}
 bool Cloud::controlEndpoint(const cJSON* session,char* out,std::size_t capacity) noexcept {
     char learned[512];if(!controlOrigin(session,learned,sizeof(learned)))return true;
     if(trust_&&!trust_(context_,learned)){failLaunch("Could not trust the cloud session control endpoint");return false;}

@@ -27,6 +27,7 @@
 #include "stream/native/gpu_presenter.hpp"
 #ifndef OPENNOW_HOST_PREVIEW
 #include "stream/stream.hpp"
+#include "classic_probe.hpp"
 #endif
 #include "vendor/qrcodegen.h"
 #include <algorithm>
@@ -45,6 +46,7 @@ unsigned long long sceKernelGetProcessTime();
 int sceSystemServiceLoadExec(const char*,const char**);
 int sceSystemServiceParamGetInt(int,int*);
 void opennow_media_note(const char*);
+void opennow_classic_note(const char*);
 int scePthreadJoin(void*,void**);
 int scePadClose(int);
 int scePthreadCreate(void**,const void*,void* (*)(void*),void*,const char*);
@@ -211,6 +213,26 @@ void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Gam
     view.launchError=true;view.current=game;
     std::snprintf(view.message,sizeof(view.message),"Not started: %s",reason);
 }
+#ifndef OPENNOW_HOST_PREVIEW
+// Piste 2 opt-in: a "classic-probe" file in the storage folder turns a game launch into a
+// CloudMatch probe with the native classic identity (see docs/CLASSIC_STREAMER.md). Its optional
+// text picks the target ("3840x2160@120", "... sdr", "... 8bit"); the result goes to classic-probe.log.
+bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
+    const int fd=opennow::accountFile::open(opennow_storage_file("classic-probe"),O_RDONLY|O_NOFOLLOW);
+    if(fd<0)return false;
+    char text[64]{};
+    auto n=opennow::accountFile::read(fd,text,sizeof(text)-1);
+    opennow::accountFile::close(fd);
+    text[n>0?n:0]=0;
+    if(!opennow::classic::parseTarget(text,target)) {
+        opennow_classic_note("CLASSIC-PROBE marker text not understood, using 3840x2160@120 hdr");
+        target={};
+    }
+    return true;
+}
+void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
+void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
+#endif
 void setArtwork(bool enabled) noexcept {
     pthread_mutex_lock(&viewMutex);const bool changed=artworkWanted!=enabled;artworkWanted=enabled;pthread_mutex_unlock(&viewMutex);
     if(changed&&artCache)artCache->setDiskEnabled(enabled);
@@ -466,7 +488,31 @@ void* worker(void*) {
                 } else regionSaveError=EBUSY;
             }
             if(action==21&&idle&&cloud.refreshRegions(login.cloudToken(),id))cloud.measureRegions(login.cloudToken(),id);
-            if(action==5&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
+            bool probed=false;
+#ifndef OPENNOW_HOST_PREVIEW
+            opennow::classic::ProbeTarget probeTarget;
+            if(action==5&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0&&classicProbeRequested(probeTarget)) {
+                streamFailure[0]=0;rejected[0]=0;
+                const auto& entries=request.source==1?cloud.library():cloud.view();
+                if(static_cast<unsigned>(request.index)<entries.count) {
+                    rejectedGame=entries.games[request.index];
+                    pthread_mutex_lock(&viewMutex);
+                    publishedCloud.state=CloudState::starting;
+                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic probe: asking NVIDIA for %dx%d@%d...",probeTarget.width,probeTarget.height,probeTarget.fps);
+                    pthread_mutex_unlock(&viewMutex);
+                    char origin[512];
+                    if(cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
+                        opennow::classic::Environment env;
+                        env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
+                        env.note=classicProbeNote;env.sleep=classicProbeSleep;
+                        const auto result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        std::snprintf(rejected,sizeof(rejected),"classic probe %.100s",result.message);
+                    } else std::snprintf(rejected,sizeof(rejected),"classic probe: %.100s",cloud.view().message);
+                }
+                probed=true;
+            }
+#endif
+            if(action==5&&!probed&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
                 streamFailure[0]=0;rejected[0]=0;
                     resumeAllowed=true;profileSaveFailed=false;
                     launchSettings=*chosen;

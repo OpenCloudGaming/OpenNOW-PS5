@@ -56,6 +56,8 @@ public:
     RecoveryResult recover(const char* jwt,const char* device,std::uint64_t now,const StreamSettings& settings,unsigned audioChannels=2,const Session* retained=nullptr,bool allowRetainedResume=true,const Game* requested=nullptr) noexcept;
     void tick(const char* jwt,const char* device,std::uint64_t now) noexcept;
     bool stop(const char* jwt,const char* device) noexcept;
+    // Resolves (and trusts) the region origin a launch would allocate on; false updates view() with the error.
+    bool allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept;
     void reset() noexcept;
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;

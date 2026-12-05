@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "classic_probe.hpp"
+#include "vendor/cJSON.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+using namespace opennow;
+namespace {
+Response reply(const char* body,long status=200){return {status,const_cast<char*>(body),std::strlen(body),nullptr};}
+struct Mock {
+    std::vector<std::string> calls,notes,trusted;
+    std::string createBody;
+    const char* created=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"seatSetupInfo":{"seatSetupStep":1},"sessionControlInfo":{"ip":["203.0.113.50"],"port":443}}})";
+    long createStatus=200;
+    std::vector<const char*> polls;unsigned pollIndex=0;
+    long deleteStatus=200,firstDeleteStatus=0;
+    unsigned sleeps=0;
+};
+Response request(void* p,const char* method,const char* url,const char* body,const char*,const char*) {
+    auto& m=*static_cast<Mock*>(p);
+    m.calls.emplace_back(std::string(method)+" "+url);
+    if(!std::strcmp(method,"POST")){m.createBody=body;return reply(m.created,m.createStatus);}
+    if(!std::strcmp(method,"GET")){const char* next=m.polls.empty()?"{}":m.polls[m.pollIndex<m.polls.size()?m.pollIndex:m.polls.size()-1];++m.pollIndex;return reply(next);}
+    if(!std::strcmp(method,"DELETE")){if(m.firstDeleteStatus){const long s=m.firstDeleteStatus;m.firstDeleteStatus=0;return reply("{}",s);}return reply("{}",m.deleteStatus);}
+    return reply("{}",500);
+}
+bool trust(void* p,const char* url){static_cast<Mock*>(p)->trusted.emplace_back(url);return true;}
+void note(void* p,const char* line){static_cast<Mock*>(p)->notes.emplace_back(line);}
+void sleep(void* p,unsigned){++static_cast<Mock*>(p)->sleeps;}
+classic::Environment environment(Mock& m){
+    classic::Environment env;env.request=request;env.context=&m;env.trust=trust;env.note=note;env.noteContext=&m;env.sleep=sleep;env.sleepContext=&m;env.maxPolls=5;return env;
+}
+Game fixtureGame(){Game g;std::snprintf(g.id,sizeof(g.id),"%s","100013311");std::snprintf(g.title,sizeof(g.title),"%s","Fixture Game");g.owned=true;return g;}
+const cJSON* item(const cJSON* j,const char* k){return cJSON_GetObjectItemCaseSensitive(j,k);}
+bool logged(const Mock& m,const char* text){for(const auto& line:m.notes)if(line.find(text)!=std::string::npos)return true;return false;}
+const char* readySeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,"gpuType":"RTX4080",
+ "monitorSettings":[{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"sdrHdrMode":1,"dpi":96}],
+ "negotiatedStreamProfile":{"resolution":"3840x2160","fps":120,"codec":"H265","colorQuality":"10bit_420","enableHdr":true},
+ "finalizedStreamingFeatures":{"bitDepth":1,"chromaFormat":0,"reflex":true},
+ "sessionRequestData":{"clientPlatformName":"Windows","streamerVersion":"14","secureRTSPSupported":true,"sdkVersion":"2.0","metaData":[]},
+ "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://user:pw@seat.example:48322/nvst?token=secret"},{"usage":16,"ip":"203.0.113.9","port":322},{"usage":17,"ip":"203.0.113.9","port":49017}]}})";
+}
+int main() {
+    // Marker-file targets.
+    classic::ProbeTarget t;
+    assert(classic::parseTarget("",t)&&t.width==3840&&t.height==2160&&t.fps==120&&t.hdr&&t.tenBit);
+    assert(classic::parseTarget("2560x1440@120 sdr\n",t)&&t.width==2560&&t.height==1440&&t.fps==120&&!t.hdr&&t.tenBit);
+    assert(classic::parseTarget("1920x1080@60 8bit",t)&&!t.hdr&&!t.tenBit);
+    assert(classic::parseTarget(" 3840x2160@60 hdr",t)&&t.hdr&&t.fps==60);
+    for(const char* bad:{"4k","3840x2160","3840x2160@500","100x100@60","3840x2160@120 dolby"})assert(!classic::parseTarget(bad,t));
+    assert(!classic::parseTarget(nullptr,t));
+
+    // Body: upstream native build_create_body, never the browser/WebRTC markers.
+    {
+        const auto body=classic::createBody(classic::ProbeTarget{},42,"Fixture Game",true,"device-id","sub-session");
+        auto* root=cJSON_Parse(body.c_str());assert(root);const auto* r=item(root,"sessionRequestData");
+        assert(!std::strcmp(item(r,"streamerVersion")->valuestring,"14"));
+        assert(!std::strcmp(item(r,"clientPlatformName")->valuestring,"Windows")&&!std::strcmp(item(r,"sdkVersion")->valuestring,"2.0"));
+        assert(!std::strcmp(item(r,"clientIdentification")->valuestring,"GFN-PC")&&!std::strcmp(item(r,"clientVersion")->valuestring,"30.0"));
+        assert(cJSON_IsTrue(item(r,"secureRTSPSupported"))&&cJSON_IsTrue(item(r,"useOps"))&&cJSON_IsTrue(item(r,"accountLinked")));
+        assert(item(r,"enhancedStreamMode")->valueint==0&&item(r,"remoteControllersBitmap")->valueint==0&&item(r,"requestedAudioFormat")->valueint==0);
+        assert(item(r,"sdrHdrMode")->valueint==1&&item(r,"appId")->valueint==42&&cJSON_IsNull(item(r,"transport")));
+        const auto* m=cJSON_GetArrayItem(item(r,"clientRequestMonitorSettings"),0);
+        assert(item(m,"widthInPixels")->valueint==3840&&item(m,"heightInPixels")->valueint==2160&&item(m,"framesPerSecond")->valueint==120);
+        assert(item(m,"sdrHdrMode")->valueint==1&&item(item(m,"displayData"),"desiredContentMaxLuminance")->valueint==1000);
+        const auto* f=item(r,"requestedStreamingFeatures");
+        assert(cJSON_IsTrue(item(f,"reflex"))&&item(f,"bitDepth")->valueint==1&&item(f,"chromaFormat")->valueint==0);
+        // Codec and bitrate are announced at RTSP time, never sent to CloudMatch by the native client.
+        assert(!item(f,"codec")&&!item(f,"maxBitrateKbps")&&!item(f,"audioChannelCount"));
+        const cJSON* entry;bool sub=false;
+        cJSON_ArrayForEach(entry,item(r,"metaData")){assert(std::strcmp(item(entry,"key")->valuestring,"GSStreamerType"));if(!std::strcmp(item(entry,"key")->valuestring,"SubSessionId"))sub=!std::strcmp(item(entry,"value")->valuestring,"sub-session");}
+        assert(sub&&cJSON_GetArraySize(item(r,"metaData"))==3);
+        cJSON_Delete(root);
+        classic::ProbeTarget sdr;assert(classic::parseTarget("1920x1080@60 8bit",sdr));
+        root=cJSON_Parse(classic::createBody(sdr,42,"x",false,"d","s").c_str());r=item(root,"sessionRequestData");
+        assert(item(r,"sdrHdrMode")->valueint==0&&cJSON_IsNull(item(cJSON_GetArrayItem(item(r,"clientRequestMonitorSettings"),0),"displayData")));
+        assert(item(item(r,"requestedStreamingFeatures"),"bitDepth")->valueint==0&&cJSON_IsFalse(item(item(r,"requestedStreamingFeatures"),"reflex")));
+        cJSON_Delete(root);
+    }
+
+    // Queued, then ready: logs the grant, polls and deletes on the learned control origin.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"queuePosition":3}})",readySeat};
+        const auto result=classic::run(environment(m),"https://alloc.example/","fr-FR","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.allocated&&result.ready&&result.released&&!result.conflict);
+        assert(result.width==3840&&result.height==2160&&result.fps==120&&!std::strcmp(result.codec,"H265")&&result.bitDepth==10&&result.hdr==1);
+        assert(m.calls.front()=="POST https://alloc.example/v2/session?keyboardLayout=fr-FR&languageCode=en_US");
+        assert(m.calls.back()=="DELETE https://203.0.113.50/v2/session/seat-secret-id");
+        assert(m.pollIndex==2&&m.sleeps==2&&m.trusted.size()==1);
+        assert(logged(m,"monitorSettings[0] 3840x2160@120 sdrHdrMode=1")&&logged(m,"codec=H265")&&logged(m,"gpuType=RTX4080"));
+        assert(logged(m,"echo clientPlatformName=Windows streamerVersion=14 secureRTSPSupported=1"));
+        assert(logged(m,"usage=14 appLevelProtocol=6")&&logged(m,"resourcePath=rtsps://seat.example:48322/nvst")&&logged(m,"usage=16")&&logged(m,"port=322"));
+        assert(logged(m,"CLASSIC-PROBE release http=200")&&logged(m,"CLASSIC-PROBE result granted 3840x2160@120"));
+        for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos&&line.find("secret")==std::string::npos&&line.find("pw@")==std::string::npos);
+    }
+    // Never ready within the poll budget: the seat is still released.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1}})"};
+        const auto result=classic::run(environment(m),"https://alloc.example/","","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.allocated&&!result.ready&&result.released&&m.pollIndex==5);
+        assert(m.calls.front().find("keyboardLayout=en-US_qwerty")!=std::string::npos);
+    }
+    // Control-origin DELETE fails: retry on the allocation origin.
+    {
+        Mock m;m.polls={readySeat};m.firstDeleteStatus=503;
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.released&&m.calls.back()=="DELETE https://alloc.example/v2/session/seat-secret-id");
+    }
+    // Existing session: report the conflict, never delete anything.
+    {
+        Mock m;m.created=R"({"requestStatus":{"statusCode":11,"statusDescription":"SESSION_LIMIT_EXCEEDED"},"session":{"sessionId":"other-seat","status":2}})";
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.conflict&&!result.allocated&&m.calls.size()==1);
+    }
+    // Refused identity: no session, no DELETE, the reason is logged.
+    {
+        Mock m;m.created=R"({"requestStatus":{"statusCode":3,"statusDescription":"INVALID_REQUEST","unifiedErrorCode":-1}})";m.createStatus=403;
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(!result.allocated&&m.calls.size()==1&&logged(m,"create http=403 statusCode=3 statusDescription=INVALID_REQUEST unifiedErrorCode=-1"));
+    }
+    std::puts("classic probe: native body, grant logging, seat release, conflicts and refusals passed");
+}

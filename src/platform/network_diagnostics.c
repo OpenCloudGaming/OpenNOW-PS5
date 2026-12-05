@@ -31,6 +31,16 @@ void opennow_media_note(const char* message) {
     sceKernelWrite(fd,message,strnlen(message,384));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);
 }
 
+// Opt-in classic probe: granted profile, status codes and server connection descriptors only.
+// Never session IDs, tokens, request bodies or query strings (classic_probe.cpp filters them).
+void opennow_classic_note(const char* message) {
+    static unsigned count;
+    if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=400) return;
+    int fd=sceKernelOpen(opennow_storage_file("classic-probe.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
+    if(fd<0)return;
+    sceKernelWrite(fd,message,strnlen(message,512));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);
+}
+
 // SPS contains codec configuration, dimensions and color metadata only.
 // Store the first bounded HEVC SPS, never VCL/game pictures or audio.
 void opennow_hevc_sps_note(const uint8_t* nal,size_t size) {

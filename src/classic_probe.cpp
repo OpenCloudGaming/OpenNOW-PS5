@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Request body and identity mirror upstream OpenNOW f9f59c83 native/opennow-core/src/cloudmatch.rs
+// (build_create_body, cloudmatch_headers). See docs/CLASSIC_STREAMER.md.
+#include "classic_probe.hpp"
+#include "cloud_endpoint.hpp"
+#include "random.hpp"
+#include "vendor/cJSON.h"
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+namespace opennow::classic {
+namespace {
+const cJSON* obj(const cJSON* j,const char* k) {return cJSON_GetObjectItemCaseSensitive(j,k);}
+const char* str(const cJSON* j,const char* k) {auto* v=obj(j,k);return cJSON_IsString(v)?v->valuestring:"";}
+// Numbers or numeric strings (CloudMatch mixes both); fallback when absent or malformed.
+int integer(const cJSON* v,int fallback=-1) {
+    if(cJSON_IsNumber(v)&&std::isfinite(v->valuedouble)&&std::fabs(v->valuedouble)<2e9)return static_cast<int>(v->valuedouble);
+    if(cJSON_IsString(v)&&*v->valuestring){char* end=nullptr;const long value=std::strtol(v->valuestring,&end,10);if(end&&!*end&&value>-2000000000L&&value<2000000000L)return static_cast<int>(value);}
+    if(cJSON_IsBool(v))return cJSON_IsTrue(v)?1:0;
+    return fallback;
+}
+int field(const cJSON* j,const char* k,int fallback=-1) {return integer(obj(j,k),fallback);}
+bool safeId(const char* s) {if(!*s||std::strlen(s)>=128)return false;for(;*s;++s)if(!((*s>='a'&&*s<='z')||(*s>='A'&&*s<='Z')||(*s>='0'&&*s<='9')||*s=='-'||*s=='_'))return false;return true;}
+struct Json {
+    cJSON* p;
+    explicit Json(const Response& r):p(r.body&&!r.error?cJSON_ParseWithLengthOpts(r.body,r.length+1,nullptr,true):nullptr){}
+    ~Json(){cJSON_Delete(p);}
+    Json(const Json&)=delete;Json& operator=(const Json&)=delete;
+};
+void note(const Environment& env,const char* format,...) __attribute__((format(printf,2,3)));
+void note(const Environment& env,const char* format,...) {
+    if(!env.note)return;
+    char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);
+    env.note(env.noteContext,line);
+}
+bool newUuid(char (&out)[37]) {
+    unsigned char b[16];if(!randomBytes(b,sizeof(b)))return false;
+    b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
+    std::snprintf(out,sizeof(out),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]);
+    return true;
+}
+// Same rule as Cloud: sessionControlInfo on port 443 with a public host moves polling and DELETE there.
+bool controlBase(const cJSON* session,char* out,std::size_t capacity) {
+    const auto* control=obj(session,"sessionControlInfo");
+    if(obj(control,"port")&&field(control,"port")!=443)return false;
+    const auto* ip=obj(control,"ip");if(cJSON_IsArray(ip))ip=cJSON_GetArrayItem(ip,0);
+    if(!cJSON_IsString(ip)||!*ip->valuestring)return false;
+    const char* host=ip->valuestring;char raw[512];
+    const int n=std::snprintf(raw,sizeof(raw),std::strstr(host,"://")?"%s":std::strchr(host,':')&&*host!='['?"https://[%s]/":"https://%s/",host);
+    if(n<0||static_cast<std::size_t>(n)>=sizeof(raw)||!publicCloudControlUrl(raw)||!cloudControlOrigin(raw,out,capacity))return false;
+    const auto size=std::strlen(out);if(!size||size+2>capacity)return false;
+    if(out[size-1]!='/'){out[size]='/';out[size+1]=0;}
+    return true;
+}
+// "rtsps://host:322/path?query" -> "rtsps://host:322/path": drop user info and query.
+void sanitizedResource(const char* in,char* out,std::size_t capacity) {
+    std::snprintf(out,capacity,"%s",in);
+    if(char* q=std::strpbrk(out,"?#"))*q=0;
+    if(char* scheme=std::strstr(out,"://"))if(char* at=std::strchr(scheme+3,'@')){
+        std::memmove(scheme+3,at+1,std::strlen(at+1)+1);
+    }
+}
+void describeTo(const cJSON* session,const Note sink,void* context) {
+    if(!sink)return;
+    char line[512];
+    auto emit=[&]{sink(context,line);};
+    std::snprintf(line,sizeof(line),"CLASSIC-PROBE session status=%d gpuType=%.40s seatSetupStep=%d queuePosition=%d errorCode=%d",
+        field(session,"status"),str(session,"gpuType"),field(obj(session,"seatSetupInfo"),"seatSetupStep"),
+        field(session,"queuePosition",field(obj(session,"seatSetupInfo"),"queuePosition")),field(session,"errorCode"));emit();
+    const cJSON* item;int index=0;
+    cJSON_ArrayForEach(item,obj(session,"monitorSettings")) {
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE monitorSettings[%d] %dx%d@%d sdrHdrMode=%d dpi=%d",index++,
+            field(item,"widthInPixels"),field(item,"heightInPixels"),field(item,"framesPerSecond"),field(item,"sdrHdrMode"),field(item,"dpi"));emit();
+    }
+    if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE negotiatedStreamProfile resolution=%.24s width=%d height=%d fps=%d codec=%.16s bitDepth=%d chromaFormat=%d colorQuality=%.16s enableHdr=%d",
+            str(p,"resolution"),field(p,"width"),field(p,"height"),field(p,"fps"),str(p,"codec"),field(p,"bitDepth"),field(p,"chromaFormat"),str(p,"colorQuality"),field(p,"enableHdr"));emit();
+    } else {std::snprintf(line,sizeof(line),"CLASSIC-PROBE negotiatedStreamProfile absent");emit();}
+    if(const auto* f=obj(session,"finalizedStreamingFeatures");cJSON_IsObject(f)) {
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE finalizedStreamingFeatures codec=%d bitDepth=%d chromaFormat=%d enableHdr=%d trueHdr=%d reflex=%d cloudGsync=%d enabledL4S=%d profile=%d",
+            field(f,"codec"),field(f,"bitDepth"),field(f,"chromaFormat"),field(f,"enableHdr"),field(f,"trueHdr"),field(f,"reflex"),field(f,"cloudGsync"),field(f,"enabledL4S"),field(f,"profile"));emit();
+    }
+    if(const auto* r=obj(session,"sessionRequestData");cJSON_IsObject(r)) {
+        bool webrtc=false;const cJSON* m;
+        cJSON_ArrayForEach(m,obj(r,"metaData"))if(!std::strcmp(str(m,"key"),"GSStreamerType")&&!std::strcmp(str(m,"value"),"WebRTC"))webrtc=true;
+        const auto* mon=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE echo clientPlatformName=%.24s streamerVersion=%d secureRTSPSupported=%d sdkVersion=%.8s sdrHdrMode=%d gsStreamerTypeWebRTC=%d requested=%dx%d@%d",
+            str(r,"clientPlatformName"),field(r,"streamerVersion"),field(r,"secureRTSPSupported"),str(r,"sdkVersion"),field(r,"sdrHdrMode"),webrtc?1:0,
+            field(mon,"widthInPixels"),field(mon,"heightInPixels"),field(mon,"framesPerSecond"));emit();
+    }
+    if(*str(session,"signalingUrl")) {
+        char resource[256];sanitizedResource(str(session,"signalingUrl"),resource,sizeof(resource));
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE signalingUrl=%s",resource);emit();
+    }
+    index=0;
+    cJSON_ArrayForEach(item,obj(session,"connectionInfo")) {
+        const auto* ip=obj(item,"ip");if(cJSON_IsArray(ip))ip=cJSON_GetArrayItem(ip,0);
+        char resource[256];sanitizedResource(str(item,"resourcePath"),resource,sizeof(resource));
+        std::snprintf(line,sizeof(line),"CLASSIC-PROBE connectionInfo[%d] usage=%d appLevelProtocol=%d protocol=%d ip=%.64s port=%d resourcePath=%s",index++,
+            field(item,"usage"),field(item,"appLevelProtocol"),field(item,"protocol"),cJSON_IsString(ip)?ip->valuestring:"",field(item,"port"),resource);emit();
+    }
+    // Field names only, never values: shows what the classic seat returns beyond the fields above.
+    std::size_t used=static_cast<std::size_t>(std::snprintf(line,sizeof(line),"CLASSIC-PROBE keys"));
+    cJSON_ArrayForEach(item,session)if(item->string&&used+std::strlen(item->string)+2<sizeof(line))
+        used+=static_cast<std::size_t>(std::snprintf(line+used,sizeof(line)-used," %s",item->string));
+    emit();
+}
+void capture(const cJSON* session,Result& result) {
+    result.status=field(session,"status");
+    if(const auto* m=cJSON_GetArrayItem(obj(session,"monitorSettings"),0)){result.width=field(m,"widthInPixels",0);result.height=field(m,"heightInPixels",0);result.fps=field(m,"framesPerSecond",0);result.hdr=field(m,"sdrHdrMode");}
+    if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
+        if(const char* resolution=str(p,"resolution");*resolution){int w=0,h=0;if(std::sscanf(resolution,"%dx%d",&w,&h)==2){result.width=w;result.height=h;}}
+        if(field(p,"width")>0)result.width=field(p,"width");
+        if(field(p,"height")>0)result.height=field(p,"height");
+        if(field(p,"fps")>0)result.fps=field(p,"fps");
+        if(*str(p,"codec"))std::snprintf(result.codec,sizeof(result.codec),"%s",str(p,"codec"));
+        if(field(p,"bitDepth")>=0)result.bitDepth=field(p,"bitDepth");
+        else if(!std::strcmp(str(p,"colorQuality"),"10bit_420"))result.bitDepth=10;
+        else if(!std::strcmp(str(p,"colorQuality"),"8bit_420"))result.bitDepth=8;
+        if(field(p,"enableHdr")>=0)result.hdr=field(p,"enableHdr");
+    }
+    if(result.bitDepth<0)if(const auto* f=obj(session,"finalizedStreamingFeatures")){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
+}
+bool conflict(const cJSON* root) {
+    const auto* status=obj(root,"requestStatus");
+    return field(status,"statusCode")==11||std::strstr(str(status,"statusDescription"),"SESSION_LIMIT")!=nullptr;
+}
+}
+bool parseTarget(const char* text,ProbeTarget& target) noexcept {
+    ProbeTarget parsed;
+    if(!text)return false;
+    while(*text==' '||*text=='\t'||*text=='\n'||*text=='\r')++text;
+    if(!*text){target=parsed;return true;}
+    int w=0,h=0,fps=0,used=0;
+    if(std::sscanf(text,"%dx%d@%d%n",&w,&h,&fps,&used)!=3)return false;
+    if(w<640||w>7680||h<360||h>4320||fps<30||fps>240)return false;
+    parsed.width=w;parsed.height=h;parsed.fps=fps;
+    char mode[16]{};
+    if(std::sscanf(text+used,"%15s",mode)==1) {
+        if(!std::strcmp(mode,"sdr"))parsed.hdr=false;
+        else if(!std::strcmp(mode,"8bit")){parsed.hdr=false;parsed.tenBit=false;}
+        else if(std::strcmp(mode,"hdr"))return false;
+    }
+    target=parsed;return true;
+}
+std::string createBody(const ProbeTarget& target,int appId,const char* title,bool accountLinked,const char* device,const char* subSession) {
+    auto* root=cJSON_CreateObject();auto* r=cJSON_AddObjectToObject(root,"sessionRequestData");
+    cJSON_AddNumberToObject(r,"appId",appId);
+    cJSON_AddStringToObject(r,"internalTitle",title?title:"");
+    cJSON_AddItemToArray(cJSON_AddArrayToObject(r,"availableSupportedControllers"),cJSON_CreateNumber(2));
+    cJSON_AddNumberToObject(r,"preferredController",2);
+    cJSON_AddNullToObject(r,"networkTestSessionId");
+    cJSON_AddNullToObject(r,"parentSessionId");
+    cJSON_AddStringToObject(r,"clientIdentification","GFN-PC");
+    cJSON_AddStringToObject(r,"deviceHashId",device?device:"");
+    cJSON_AddStringToObject(r,"clientVersion","30.0");
+    cJSON_AddStringToObject(r,"sdkVersion","2.0");
+    cJSON_AddStringToObject(r,"streamerVersion","14");
+    cJSON_AddStringToObject(r,"clientPlatformName","Windows");
+    auto* monitor=cJSON_CreateObject();cJSON_AddItemToArray(cJSON_AddArrayToObject(r,"clientRequestMonitorSettings"),monitor);
+    for(const char* key:{"monitorId","positionX","positionY"})cJSON_AddNumberToObject(monitor,key,0);
+    cJSON_AddNumberToObject(monitor,"widthInPixels",target.width);cJSON_AddNumberToObject(monitor,"heightInPixels",target.height);
+    cJSON_AddNumberToObject(monitor,"framesPerSecond",target.fps);cJSON_AddNumberToObject(monitor,"sdrHdrMode",target.hdr?1:0);
+    if(target.hdr){
+        // monitor_display_data defaults when no display metadata is known.
+        auto* display=cJSON_AddObjectToObject(monitor,"displayData");
+        cJSON_AddNumberToObject(display,"desiredContentMaxLuminance",1000);cJSON_AddNumberToObject(display,"desiredContentMinLuminance",0);
+        cJSON_AddNumberToObject(display,"desiredContentMaxFrameAverageLuminance",400);
+    } else cJSON_AddNullToObject(monitor,"displayData");
+    cJSON_AddNullToObject(monitor,"hdr10PlusGamingData");cJSON_AddNumberToObject(monitor,"dpi",96);
+    cJSON_AddBoolToObject(r,"useOps",true);
+    cJSON_AddNumberToObject(r,"audioMode",2);
+    auto* meta=cJSON_AddArrayToObject(r,"metaData");
+    const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo"};const char* values[]={"1",subSession?subSession:"","2"};
+    for(int i=0;i<3;++i){auto* m=cJSON_CreateObject();cJSON_AddStringToObject(m,"key",keys[i]);cJSON_AddStringToObject(m,"value",values[i]);cJSON_AddItemToArray(meta,m);}
+    cJSON_AddNumberToObject(r,"sdrHdrMode",target.hdr?1:0);
+    cJSON_AddNullToObject(r,"clientDisplayHdrCapabilities");
+    cJSON_AddNumberToObject(r,"surroundAudioInfo",0);
+    cJSON_AddNumberToObject(r,"remoteControllersBitmap",0);
+    cJSON_AddNumberToObject(r,"clientTimezoneOffset",0);
+    cJSON_AddNumberToObject(r,"enhancedStreamMode",0);
+    cJSON_AddNumberToObject(r,"appLaunchMode",2);
+    cJSON_AddBoolToObject(r,"secureRTSPSupported",true);
+    cJSON_AddNullToObject(r,"partnerCustomData");
+    cJSON_AddBoolToObject(r,"accountLinked",accountLinked);
+    cJSON_AddBoolToObject(r,"enablePersistingInGameSettings",true);
+    cJSON_AddNumberToObject(r,"requestedAudioFormat",0);
+    cJSON_AddNumberToObject(r,"userAge",25);
+    auto* f=cJSON_AddObjectToObject(r,"requestedStreamingFeatures");
+    cJSON_AddBoolToObject(f,"reflex",target.fps>=120);
+    // HEVC: bit depth 1 when HDR or 10-bit SDR is asked, 4:2:0 chroma.
+    cJSON_AddNumberToObject(f,"bitDepth",target.hdr||target.tenBit?1:0);
+    cJSON_AddBoolToObject(f,"cloudGsync",false);cJSON_AddBoolToObject(f,"enabledL4S",false);
+    cJSON_AddNumberToObject(f,"supportedHidDevices",0);cJSON_AddNumberToObject(f,"profile",0);
+    cJSON_AddBoolToObject(f,"fallbackToLogicalResolution",false);cJSON_AddNumberToObject(f,"chromaFormat",0);
+    for(const char* key:{"prefilterMode","prefilterSharpness","prefilterNoiseReduction","hudStreamingMode"})cJSON_AddNumberToObject(f,key,0);
+    auto* dlss=cJSON_AddObjectToObject(f,"dlssOverrides");
+    for(const char* key:{"srMode","srModel","rrModel","fgMode","fgModel"})cJSON_AddNumberToObject(dlss,key,0);
+    cJSON_AddNumberToObject(dlss,"srScale",100);
+    cJSON_AddNumberToObject(f,"mouseMovementFlags",0);cJSON_AddBoolToObject(f,"trueHdr",false);cJSON_AddNullToObject(f,"hidDevices");
+    cJSON_AddNullToObject(r,"transport");
+    char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+    std::string body=text?text:"";cJSON_free(text);return body;
+}
+void describe(const cJSON* session,const Note sink,void* context) {describeTo(session,sink,context);}
+Result run(const Environment& env,const char* allocationBase,const char* keyboardLayout,const char* jwt,const char* device,const Game& game,const ProbeTarget& target) {
+    Result result;
+    auto done=[&]{note(env,"CLASSIC-PROBE result %s",result.message);return result;};
+#define FINISH(...) do{std::snprintf(result.message,sizeof(result.message),__VA_ARGS__);return done();}while(0)
+    const int appId=std::atoi(game.id);
+    if(!env.request||!allocationBase||!*allocationBase||appId<=0)FINISH("not started: missing endpoint or game");
+    char subSession[37];if(!newUuid(subSession))FINISH("not started: no entropy");
+    note(env,"CLASSIC-PROBE start target=%dx%d@%d hdr=%d tenBit=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
+         target.width,target.height,target.fps,target.hdr,target.tenBit,appId);
+    const std::string body=createBody(target,appId,game.title,game.owned,device,subSession);
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
+    char sessionId[128]{},control[512];std::snprintf(control,sizeof(control),"%s",allocationBase);
+    {
+        const auto r=env.request(env.context,"POST",url,body.c_str(),jwt,device);
+        Json root(r);const auto* status=obj(root.p,"requestStatus");const auto* session=obj(root.p,"session");
+        note(env,"CLASSIC-PROBE create http=%ld statusCode=%d statusDescription=%.64s unifiedErrorCode=%.24s%s",
+             r.status,field(status,"statusCode"),str(status,"statusDescription"),
+             cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
+             r.error?" transport-error":"");
+        if(root.p&&conflict(root.p)){result.conflict=true;FINISH("another cloud session is active; stop it first (nothing allocated)");}
+        if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
+        if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
+        char learned[512];
+        if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
+        if(!*sessionId) FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
+    }
+    result.allocated=true;
+    int lastStatus=result.status;
+    for(unsigned poll=0;poll<env.maxPolls&&result.status!=2&&result.status!=3&&result.status!=7;++poll) {
+        if(env.sleep)env.sleep(env.sleepContext,env.pollIntervalMs);
+        char pollUrl[768];std::snprintf(pollUrl,sizeof(pollUrl),"%sv2/session/%s",control,sessionId);
+        const auto r=env.request(env.context,"GET",pollUrl,nullptr,jwt,device);
+        Json root(r);const auto* session=obj(root.p,"session");
+        if(r.error||r.status<200||r.status>=300||!cJSON_IsObject(session)) {
+            note(env,"CLASSIC-PROBE poll http=%ld statusCode=%d%s",r.status,field(obj(root.p,"requestStatus"),"statusCode"),r.error?" transport-error":"");
+            if(r.status==404)break;
+            continue;
+        }
+        capture(session,result);
+        if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
+    }
+    result.ready=result.status==2||result.status==3;
+    // Always release the seat, on the learned control origin first, then the allocation origin.
+    for(const char* base:{static_cast<const char*>(control),allocationBase}) {
+        char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
+        const auto r=env.request(env.context,"DELETE",deleteUrl,nullptr,jwt,device);
+        note(env,"CLASSIC-PROBE release http=%ld%s",r.status,r.error?" transport-error":"");
+        if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410)){result.released=true;break;}
+        if(base==allocationBase||!std::strcmp(control,allocationBase))break;
+    }
+    FINISH("%s %dx%d@%d codec=%s bitDepth=%d hdr=%d status=%d released=%d",result.ready?"granted":"not ready",
+                  result.width,result.height,result.fps,*result.codec?result.codec:"?",result.bitDepth,result.hdr,result.status,result.released?1:0);
+#undef FINISH
+}
+}
