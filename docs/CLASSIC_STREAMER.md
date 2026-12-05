@@ -169,8 +169,8 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) — **done on this branch** | ~400 | host parser tests + live |
 | 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams — **implemented (level 3)** | ~600 | live: "first video packets" |
 | 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, SRTCP RR — **implemented (level 3, no PLI yet)** | ~1,200 | host vectors + live picture |
-| 5 | Bundle via libpeer (ICE/DTLS/SCTP), audio, data channels, input, control keepalive | ~700 | live: playable |
-| 6 | FEC, NACK, RFI, receiver reports, frame ACKs, QoS | ~900 | live: loss resilience |
+| 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; audio, input | ~700 | live: playable |
+| 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS — **implemented**; FEC, NACK | ~900 | live: loss resilience |
 | 7 | Resume, session.bin, settings UI, error mapping | ~300 | host + live |
 
 Total ≈ 4.5k lines of C++; roughly 3–5 weeks of focused work with live access. Steps 3–4 are
@@ -353,8 +353,77 @@ Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
   `stream frames=.. keyframes=.. fps=.. decoded=.. presented=.. decoded=WxH`, then the usual
   `CLASSIC-PROBE result ... setup=.. announce=.. play=.. frames=.. fps=.. released=1`.
 
-Not done yet: FEC repair, NACK, PLI/RFI (a lost frame waits for the next IDR), frame ACKs/QoS,
-the SCTP association and data channels on the bundle, audio and input.
+Live run of a4de361 — **first video**: NAT keeps both ports, bundle peer 5004 answered STUN
+after 319 ms, DTLS connected after 80 ms (`peerFingerprintMatch=1`), PLAY 200, decoder
+`hevc-main10-sdr 3840x2160@120`. Over 74 s: 28,246 video datagrams, all decrypted, 8,135
+frames assembled (109.4 fps), one keyframe (frame 1, 8,110 bytes, `0000000140` = VPS first),
+P-frames `0000000102` (TRAIL_R). But `decoded=3 presented=2 decodeError=-1` from the first
+second on: the user saw one frozen, pixelated picture.
+
+Root cause (log lines `frame #3 index=3` then `frame #4 index=6`): sender frames 4 and 5 never
+reached the assembler, which only counted frames that had pending packets, so `lostFrames=0`.
+Frame 6 (a P-frame) referenced a missing picture, `sceVideodec2` failed (`decodeError=-1` is
+`HardwareDecoder::fail(invalid)`), `Media` cleared its references and `video::Recovery` then
+refused every AU until an IDR (`sinkRejected=8131` = 8,135 - 4 accepted). Nothing asked the
+server for one. The seven 44-byte DTLS application records starting with `0x13` were the seat's
+SCTP INIT (source port 5000 = `0x1388`), retransmitted with T1 backoff: the control channel
+that carries IDR requests and receiver feedback was never set up. With no frame ACKs or QoS
+reports the seat also stayed at a minimal bitrate (about 1.6 KB per frame on average).
+
+What changed:
+
+* `src/classic_sctp.cpp`: a minimal SCTP association over the bundle DTLS. It answers the
+  seat's INIT (or sends ours after 500 ms without one), does the cookie exchange, DATA with
+  fragmentation and reassembly, SACK with gap blocks, FORWARD-TSN, HEARTBEAT and a
+  retransmission timer, and opens upstream's six client channels with DCEP
+  (`control_channel_reliable` 0, `custom_message_on_sctp_private_reliable` 2,
+  `..._partially_reliable` 4 (2 retransmits), `control_channel_partially_reliable` 6 (unordered,
+  300 ms), `control_channel_unreliable` 8, `input_channel_partially_reliable` 10).
+* `src/classic_control.cpp` (upstream `nvst_control.rs`, `nvst_input.rs`, `nvst_bandwidth.rs`,
+  `nvst_invalidation.rs`, checked against their byte vectors): after PLAY, keepalive `0x0200`
+  every 3 s on SID 0; once the seat's input version `0x020e` arrives, upstream's activation
+  chain (input enable, device descriptor, cursor capture/tracking, **window state 19**, system
+  state 0, haptics); frame ACK `0x204` per assembled frame and QoS `0x207` every 50 ms with the
+  receive bandwidth estimate (`estimate_kbps`, after 100 measured frames), batched up to 1,071
+  bytes on SID 6.
+* Loss recovery (upstream `FrameInvalidation`): a frame-index gap, an assembler loss or a jump of
+  the 24-bit stream packet index withholds the following frames until an I, intra-refresh or
+  RefPicI frame, sends RFI `0x301` (lost range) every 100 ms and, after 250 ms, the IDR
+  request `0x302` (every 100 ms until a keyframe is assembled). A decoder that refuses an AU
+  (waiting for an IDR after an error or a queue overflow) also arms the IDR request. As upstream
+  does for this video path, no RTCP PLI.
+* Diagnostics: decoder notes (`NATIVE decode rc=.. error=..`, `HEVC SPS ...`, `VIDEO ...`) are
+  mirrored into `classic-probe.log` as `MEDIA ...` during the attempt (80 lines); the first 5
+  access units handed to the decoder are logged with their NAL types and sizes.
+
+Lines to read after the next run:
+
+* `CLASSIC-STREAM sctp INIT in os=.. mis=.. params=[..]`, `CLASSIC-PROBE stream sctp established
+  after=..ms`, six `CLASSIC-PROBE stream sctp server opened channel ...` / `channel open sid=N
+  label=..` lines. Failure shapes: `CLASSIC-STREAM sctp wrong verification tag`, `bad checksum`,
+  `handshake gave up`, `ABORT in causes=..`.
+* `CLASSIC-PROBE stream control input version=N` and `CLASSIC-PROBE stream control activation
+  sent=1`; `CLASSIC-STREAM control in #n sid=.. label=.. bytes=.. 0xCODE/len ...` (first 40
+  messages from the seat), `CLASSIC-STREAM control stats ... codes=[..]` every 10 s.
+* `CLASSIC-PROBE stream AU #1..5 index=.. type=.. key=.. bytes=.. nals=[32:.. 33:.. 34:.. 19:..]`
+  and the mirrored `MEDIA NATIVE decode rc=.. accepted=.. valid=.. error=..`, `MEDIA HEVC SPS
+  valid=1 3840x2160 ... depth=10`.
+* `CLASSIC-PROBE stream frame gap #n before index=.. lossBefore=.. packetIndexJumps=.. rtpLost=..`
+  (`packetIndexJumps>0`/`rtpLost>0` = lost on the way in; both 0 = frames skipped by the seat),
+  `CLASSIC-STREAM packet index jump a -> b`.
+* `CLASSIC-PROBE stream recovery RFI frames=a..b sent=1`, `recovery IDR request #n sent=1
+  waiting=..ms`, `CLASSIC-PROBE stream keyframe #n index=..` (the recovery worked), and
+  `CLASSIC-PROBE stream decoder refused AU ... error=.. queue=../.. queueDrops=.. resets=..:
+  requesting IDR`.
+* Every 5 s: `CLASSIC-STREAM recovery t=..s sinkRejected=.. withheld=.. gaps=.. keyframeNeeded=..
+  rfi=.. idr=.. queue=.. peak=.. queueDrops=.. sctp=1 ch0=1 ch6=1 ctlIn=.. qos=.. acks=..` next
+  to the existing `stats` line (`decoded`/`presented` should now keep growing), and
+  `CLASSIC-STREAM qos #n ... estimateKbps=..` (frame sizes should grow once the seat ramps up).
+* End: `CLASSIC-PROBE stream recovery gaps=.. withheld=.. rfi=.. idr=.. ... keyframes=..` and
+  `CLASSIC-PROBE stream control sctp=1 channelsOpen=6 inputVersion=.. activation=1 in=.. codes=[..]
+  keepalive=.. qos=.. acks=.. estimateKbps=..`.
+
+Not done yet: FEC repair, NACK (`0x317`), frame pacing reports (`0x203`), audio, input, cursor.
 
 Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
 (RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`
@@ -362,5 +431,7 @@ Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.
 `tests/classic_rtsp_test.cpp`, `tests/http_test.cpp` (native headers); stream attempt
 `src/classic_stream.cpp`, `src/classic_media.cpp` (SRTP/STUN/ANNOUNCE/assembly), tests
 `tests/classic_media_test.cpp` (vectors from an independent Python model of upstream's
-functions) and `tests/classic_stream_test.cpp` (scripted seat end to end), run by
+functions), `tests/classic_stream_test.cpp` (scripted seat end to end, including its SCTP
+side, control messages and a lost frame), `src/classic_sctp.cpp` / `tests/classic_sctp_test.cpp`
+and `src/classic_control.cpp` / `tests/classic_control_test.cpp` (upstream byte vectors), run by
 `tools/test-classic-media.sh`. The classic RTSP WebSocket accepts messages up to 4 MiB.
