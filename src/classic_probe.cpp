@@ -6,6 +6,7 @@
 #include "cloud_endpoint.hpp"
 #include "random.hpp"
 #include "vendor/cJSON.h"
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -111,6 +112,20 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
 }
 void capture(const cJSON* session,Result& result) {
     result.status=field(session,"status");
+    // bundle_endpoint / media_connection_info inputs (nvst_rtsp.rs, cloudmatch.rs).
+    const cJSON* item;bool media=false;
+    cJSON_ArrayForEach(item,obj(session,"connectionInfo")) {
+        const int usage=field(item,"usage"),port=field(item,"port");
+        const auto* ip=obj(item,"ip");if(cJSON_IsArray(ip))ip=cJSON_GetArrayItem(ip,0);
+        const char* host=cJSON_IsString(ip)?ip->valuestring:"";
+        unsigned a,b,c,d;char tail;
+        if(usage==17&&port>0&&port<65536&&std::sscanf(host,"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)==4&&!result.bundlePort) {
+            std::snprintf(result.bundleIp,sizeof(result.bundleIp),"%s",host);result.bundlePort=port;
+        }
+        if((usage==2||usage==17)&&!media&&*host&&port>0&&port<65536) {
+            std::snprintf(result.mediaIp,sizeof(result.mediaIp),"%s",host);result.mediaPort=port;media=true;
+        }
+    }
     if(std::string endpoint;rtsp::endpoint(session,endpoint))std::snprintf(result.rtsps,sizeof(result.rtsps),"%s",endpoint.c_str());
     if(const auto* m=cJSON_GetArrayItem(obj(session,"monitorSettings"),0)){result.width=field(m,"widthInPixels",0);result.height=field(m,"heightInPixels",0);result.fps=field(m,"framesPerSecond",0);result.hdr=field(m,"sdrHdrMode");}
     if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
@@ -127,8 +142,43 @@ void capture(const cJSON* session,Result& result) {
     if(result.bitDepth<0)if(const auto* f=obj(session,"finalizedStreamingFeatures")){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
 }
 void noteSink(void* context,const char* line) {const auto& env=*static_cast<const Environment*>(context);if(env.note)env.note(env.noteContext,line);}
+std::uint64_t steadyMicros(void*) {return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
+// Milestones 3-4 between DESCRIBE and TEARDOWN; classic_stream.cpp bounds it to env.streamMs.
+template<class Exchange>
+void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string& target,const rtsp::Headers& common,const std::string& session,
+                   const std::string& describe,const ProbeTarget& probe,Result& result,std::string& buffer) {
+    stream::Context context;
+    context.exchange=[&](const char* method,const std::string& uri,const rtsp::Headers& headers,const std::string& body,rtsp::Response& response,unsigned timeoutMs) {
+        return exchangeTo(method,uri,headers,body,response,timeoutMs);
+    };
+    context.keepalive=[&env,&buffer]{
+        // WebSocket ping, then drain whatever the server pushed (logged, never parsed as a reply).
+        if(env.rtsp.ping)env.rtsp.ping(env.rtsp.context);
+        const auto before=buffer.size();env.rtsp.receive(env.rtsp.context,buffer,0);
+        if(buffer.size()>before)note(env,"CLASSIC-RTSP server pushed %zu bytes while streaming: \"%s\"",buffer.size()-before,rtsp::preview(buffer.substr(before),200).c_str());
+        buffer.clear();
+    };
+    context.target=target;context.common=common;context.session=session;
+    context.udp=env.udp;context.sink=env.sink;
+    context.clock=env.clock?env.clock:steadyMicros;context.clockContext=env.clockContext;
+    context.note=env.note;context.noteContext=env.noteContext;
+    stream::Config config;
+    config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
+    config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
+    config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
+    config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;
+    config.bundleIp=result.bundleIp;config.bundlePort=static_cast<std::uint16_t>(result.bundlePort);
+    config.mediaIp=result.mediaIp;config.mediaPort=static_cast<std::uint16_t>(result.mediaPort);
+    note(env,"CLASSIC-PROBE stream start %ux%u@%u codec=%s bitDepth=%u limit=%ums bundle=%s:%d media=%s:%d",config.width,config.height,config.fps,
+         config.hevc?"HEVC":"H264",config.bitDepth,config.streamMs,result.bundleIp,result.bundlePort,result.mediaIp,result.mediaPort);
+    const auto outcome=stream::run(context,describe,config);
+    result.rtspSetup=outcome.setup;result.rtspAnnounce=outcome.announce;result.rtspPlay=outcome.play;
+    result.frames=outcome.frames;result.keyframes=outcome.keyframes;result.streamFps=outcome.fps;
+    result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;
+    note(env,"CLASSIC-PROBE stream result %s",outcome.message);
+}
 // Milestone 2: OPTIONS + DESCRIBE over the NVST RTSP WebSocket, then TEARDOWN. No SETUP, so no media.
-void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
+void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& probe,Result& result) {
     const auto& channel=env.rtsp;
     std::string websocket,target;
     if(!*result.rtsps||!rtsp::urls(result.rtsps,websocket,target)){note(env,"CLASSIC-RTSP skipped: no RTSPS endpoint in connectionInfo");return;}
@@ -137,9 +187,9 @@ void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
     if(!channel.open(channel.context,websocket.c_str(),sessionId,error,sizeof(error))){note(env,"CLASSIC-RTSP connect failed: %s",error);return;}
     const rtsp::Headers common{{"X-GS-Version","14.2"},{"Host",target.substr(8)},{"x-nv-sessionid",sessionId}};
     unsigned cseq=0;std::string buffer;
-    auto exchange=[&](const char* method,const rtsp::Headers& headers,rtsp::Response& response,unsigned timeoutMs)->bool {
+    auto exchangeTo=[&](const char* method,const std::string& uri,const rtsp::Headers& headers,const std::string& body,rtsp::Response& response,unsigned timeoutMs)->bool {
         ++cseq;
-        if(!channel.send(channel.context,rtsp::request(method,target,cseq,headers))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
+        if(!channel.send(channel.context,rtsp::request(method,uri,cseq,headers,body))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
         unsigned waited=0;bool previewed=false;
         while(waited<timeoutMs) {
             if(!previewed&&!buffer.empty()) {
@@ -168,6 +218,9 @@ void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
         }
         note(env,"CLASSIC-RTSP %s timed out",method);return false;
     };
+    auto exchange=[&](const char* method,const rtsp::Headers& headers,rtsp::Response& response,unsigned timeoutMs) {
+        return exchangeTo(method,target,headers,{},response,timeoutMs);
+    };
     rtsp::Response options;
     if(exchange("OPTIONS",common,options,env.rtspTimeoutMs)) {
         result.rtspOptions=options.status;
@@ -179,6 +232,7 @@ void probeRtsp(const Environment& env,const char* sessionId,Result& result) {
             if(const auto semi=session.find(';');semi!=std::string::npos)session.resize(semi);
             note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
             rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env));
+            if(env.level>=3&&!session.empty()&&describe.status==200)streamAttempt(env,exchangeTo,target,common,session,describe.body,probe,result,buffer);
             if(!session.empty()) {
                 auto teardown=common;teardown.emplace_back("Session",session);
                 rtsp::Response closed;exchange("TEARDOWN",teardown,closed,1000);
@@ -207,6 +261,8 @@ bool parseTarget(const char* text,ProbeTarget& target) noexcept {
         if(!std::strcmp(mode,"sdr"))parsed.hdr=false;
         else if(!std::strcmp(mode,"8bit")){parsed.hdr=false;parsed.tenBit=false;}
         else if(!std::strcmp(mode,"hevc"))parsed.hevcHint=true;
+        else if(!std::strcmp(mode,"h264"))parsed.h264=true;
+        else if(!std::strcmp(mode,"rtcpsctp"))parsed.rtcpOnSctp=true;
         else if(std::strcmp(mode,"hdr"))return false;
     }
     target=parsed;return true;
@@ -324,7 +380,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
     }
     result.ready=result.status==2||result.status==3;
-    if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,result);
+    if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
     for(const char* base:{static_cast<const char*>(control),allocationBase}) {
         char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
@@ -333,6 +389,10 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410)){result.released=true;break;}
         if(base==allocationBase||!std::strcmp(control,allocationBase))break;
     }
+    if(env.level>=3&&result.rtspDescribe==200)
+        FINISH("%s %dx%d@%d bitDepth=%d rtsp=%d/%d setup=%d announce=%d play=%d frames=%llu key=%llu fps=%.1f decoded=%u presented=%u released=%d",
+               result.ready?"granted":"not ready",result.width,result.height,result.fps,result.bitDepth,result.rtspOptions,result.rtspDescribe,
+               result.rtspSetup,result.rtspAnnounce,result.rtspPlay,result.frames,result.keyframes,result.streamFps,result.decoded,result.presented,result.released?1:0);
     FINISH("%s %dx%d@%d codec=%s bitDepth=%d hdr=%d status=%d rtsp=%d/%d released=%d",result.ready?"granted":"not ready",
                   result.width,result.height,result.fps,*result.codec?result.codec:"?",result.bitDepth,result.hdr,result.status,
                   result.rtspOptions,result.rtspDescribe,result.released?1:0);

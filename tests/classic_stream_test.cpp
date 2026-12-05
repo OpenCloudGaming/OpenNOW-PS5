@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Level-3 probe end to end against a scripted seat: CloudMatch ready, RTSP OPTIONS/DESCRIBE/
+// SETUP/ANNOUNCE/PLAY/TEARDOWN, then a fake Mjolnir peer that answers the NATT ping and sends
+// two SRTP-GCM video frames (FEC-sharded keyframe + delta) encrypted with the ANNOUNCEd key.
+#include "classic_media.hpp"
+#include "classic_probe.hpp"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+using namespace opennow;
+namespace media=opennow::classic::media;
+namespace {
+std::vector<std::string> notes;
+void note(void*,const char* line){notes.emplace_back(line);}
+bool logged(const char* text){for(const auto& l:notes)if(l.find(text)!=std::string::npos)return true;return false;}
+const char* serverPassword="server-ice-password-0123";
+const char* pingPayload="9f3a7c11";
+const std::string describeSdp=std::string("v=0\r\ns=NVIDIA\r\n")+
+ "a=x-nv-general.nativeRtcOnBundlePort:1\r\na=x-nv-general.enableUnifiedSocket:0\r\na=x-nv-general.rtcpOnSctp:1\r\n"
+ "a=x-nv-general.pingVersion:6\r\na=x-nv-general.serverBundlePort:47999\r\na=x-nv-general.iceUserNameFragmentV2:srvu\r\n"
+ "a=x-nv-general.icePasswordV2:"+serverPassword+"\r\na=x-nv-general.dtlsFingerprintV2:AA:BB:CC\r\n"
+ "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:streamid=video/0\r\nm=audio 0 RTP/AVP 111\r\na=control:streamid=audio/0\r\n";
+struct Channel {
+    std::vector<std::string> sent;std::deque<std::string> replies;std::size_t answered=0;unsigned pings=0;bool closed=false;
+};
+bool open(void*,const char*,const char*,char*,std::size_t){return true;}
+bool send(void* p,const std::string& text){static_cast<Channel*>(p)->sent.push_back(text);return true;}
+// Answers only what was asked, so keepalive drains never consume a later reply.
+bool receive(void* p,std::string& buffer,unsigned){auto& s=*static_cast<Channel*>(p);if(s.answered<s.sent.size()&&!s.replies.empty()){buffer+=s.replies.front();s.replies.pop_front();++s.answered;}return true;}
+void close(void* p){static_cast<Channel*>(p)->closed=true;}
+bool ping(void* p){++static_cast<Channel*>(p)->pings;return true;}
+const char* seat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
+ "monitorSettings":[{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"sdrHdrMode":0}],
+ "negotiatedStreamProfile":{"resolution":"3840x2160","fps":120,"bitDepth":10},
+ "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example.nvidiagrid.net:322"},
+                   {"usage":17,"ip":"203.0.113.9","port":47999},{"usage":2,"ip":"203-0-113-9.seat.example","port":47998}]}})";
+std::vector<std::string> methods;
+Response cloud(void*,const char* method,const char*,const char*,const char*,const char*){
+    methods.emplace_back(method);const char* body=!std::strcmp(method,"DELETE")?"{}":seat;return {200,const_cast<char*>(body),std::strlen(body),nullptr};
+}
+// Fake Mjolnir/bundle peer.
+struct Net {
+    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::map<int,std::deque<media::Bytes>> inbox;
+    bool served=false;unsigned rr=0,natt=0,bundleIce=0;media::Bytes keyframe,delta;
+};
+constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
+int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);const int h=static_cast<int>(n.ports.size())+3;n.ports[h]=port?port:50000;return h;}
+std::uint16_t udpPort(void* p,int h){return static_cast<Net*>(p)->ports[h];}
+bool udpRoute(void*,const char* ip,char* out,std::size_t size){assert(!std::strcmp(ip,"203.0.113.9"));std::snprintf(out,size,"192.168.1.20");return true;}
+media::Bytes nvPacket(const media::SrtpKeys& keys,std::uint16_t sequence,std::uint32_t frame,std::uint8_t flags,unsigned shard,unsigned data,const media::Bytes& payload) {
+    media::Bytes header={0x90,96,static_cast<std::uint8_t>(sequence>>8),static_cast<std::uint8_t>(sequence),0,0,0,1,0x11,0x22,0x33,0x44,0x47,0x53,0,4};
+    std::uint8_t e[16]{};auto le=[&](int at,std::uint32_t v){for(int i=0;i<4;++i)e[at+i]=static_cast<std::uint8_t>(v>>(8*i));};
+    le(0,static_cast<std::uint32_t>(sequence)<<8);le(4,frame);le(8,flags);le(12,20u<<4|shard<<12|data<<22);
+    header.insert(header.end(),e,e+16);
+    return media::srtpProtect(keys,header,payload,0);
+}
+bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32_t ip,std::uint16_t port) {
+    auto& n=*static_cast<Net*>(p);
+    assert(ip==peer);
+    if(size>=2&&data[0]==0x81&&data[1]==201){assert(port==47998&&n.ports[h]==49005);++n.rr;return true;}
+    if(port==47999){++n.bundleIce;return true;}
+    assert(port==47998&&n.ports[h]==49005);++n.natt;
+    if(n.served)return true;
+    // Verify the NATT request the way the seat would: USERNAME payload:clientUfrag, server password.
+    const auto& announce=n.channel->sent.at(3);
+    const auto ufrag=media::attribute(announce,"ice-ufrag").value();
+    media::Bytes response;
+    const media::StunCredentials seatSide{pingPayload,serverPassword,ufrag,"unused"};
+    assert(media::handleStun(data,size,seatSide,0xc0a80114u,49005,response)==media::Stun::request);
+    n.inbox[h].push_back(response);
+    std::uint8_t master[32];assert(media::hexBytes(media::attribute(announce,"runtime.encryptionKey").value(),master,32));
+    media::SrtpKeys keys;assert(media::deriveKeys(master,static_cast<std::uint32_t>(std::stoul(media::attribute(announce,"runtime.encryptionKeyId").value())),8,keys));
+    // Keyframe: GFN v1 header + VPS/IDR, three data shards (one arrives last) and a parity shard.
+    media::Bytes frame={0x01,8,0,1,0,0,0,0};frame.insert(frame.end(),n.keyframe.begin(),n.keyframe.end());
+    const auto third=frame.size()/3;
+    const media::Bytes a(frame.begin(),frame.begin()+third),b(frame.begin()+third,frame.begin()+2*third),c(frame.begin()+2*third,frame.end());
+    n.inbox[h].push_back(nvPacket(keys,100,1,0x05,0,3,a));
+    n.inbox[h].push_back(nvPacket(keys,102,1,0x03,2,3,c));
+    n.inbox[h].push_back(nvPacket(keys,103,1,0x01,3,3,media::Bytes(a.size(),0xee)));
+    n.inbox[h].push_back(nvPacket(keys,101,1,0x01,1,3,b));
+    media::Bytes second={0x01,8,0,2,0,0,0,0};second.insert(second.end(),n.delta.begin(),n.delta.end());
+    n.inbox[h].push_back(nvPacket(keys,104,2,0x07,0,1,second));
+    auto forged=nvPacket(keys,105,3,0x07,0,1,second);forged[30]^=1;n.inbox[h].push_back(forged);
+    n.served=true;return true;
+}
+long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned) {
+    auto& q=static_cast<Net*>(p)->inbox[h];if(q.empty())return 0;
+    const auto d=q.front();q.pop_front();assert(d.size()<=size);std::memcpy(out,d.data(),d.size());ip=peer;port=47998;return static_cast<long>(d.size());
+}
+void udpClose(void*,int){}
+struct Decoder {bool started=false,stopped=false,hevc=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;};
+bool sinkStart(void* p,bool hevc,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.w=w;d.h=h;d.fps=fps;return true;}
+bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
+void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
+void sinkStop(void* p){static_cast<Decoder*>(p)->stopped=true;}
+std::uint64_t fakeClock(void* p){auto& t=*static_cast<std::uint64_t*>(p);t+=250;return t;}
+}
+int main() {
+    Channel channel;Net net;net.channel=&channel;Decoder decoder;std::uint64_t clock=0;
+    net.keyframe={0,0,0,1,0x40,0x01,0x0c,0x01,0,0,0,1,0x26,0x01,0xaf,0x09,0x77,0x31,0x55};
+    net.delta={0,0,0,1,0x02,0x01,0xd0,0x11};
+    const std::string describeReply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(describeSdp.size())+"\r\n\r\n"+describeSdp;
+    channel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply,
+        std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
+        "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
+    classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;
+    env.rtsp={&channel,open,send,receive,close,ping};
+    env.level=3;env.streamMs=3000;
+    env.udp={&net,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};
+    env.sink={&decoder,sinkStart,sinkFrame,sinkStats,sinkStop};
+    env.clock=fakeClock;env.clockContext=&clock;
+    Game game;std::snprintf(game.id,sizeof(game.id),"%s","42");
+    const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+    if(std::getenv("CLASSIC_TEST_VERBOSE"))for(const auto& l:notes)std::puts(l.c_str());
+    assert(result.rtspSetup==200&&result.rtspAnnounce==200&&result.rtspPlay==200&&result.released&&methods.back()=="DELETE");
+    // SETUP: official "/0" form first, empty Transport, describe's ping version.
+    assert(channel.sent.size()==6&&channel.sent[2].rfind("SETUP streamid=video/0/0 RTSP/1.0\r\n",0)==0);
+    assert(channel.sent[2].find("x-nv-ping: 6\r\n")!=std::string::npos&&channel.sent[2].find("Transport: \r\n")!=std::string::npos&&channel.sent[2].find("Session: 77AB\r\n")!=std::string::npos);
+    const auto& announce=channel.sent[3];
+    assert(announce.rfind("ANNOUNCE rtsps://seat.example.nvidiagrid.net:322 RTSP/1.0\r\n",0)==0&&announce.find("Content-Type: application/sdp\r\n")!=std::string::npos);
+    assert(announce.find("a=x-nv-general.clientBundlePort:49006\r\n")!=std::string::npos&&announce.find("m=video 47998\r\n")!=std::string::npos);
+    assert(announce.find("a=x-nv-general.rtcpOnSctp:0\r\n")!=std::string::npos&&announce.find("a=x-nv-vqos[0].bitStreamFormat:1\r\n")!=std::string::npos);
+    assert(announce.find("a=x-nv-video[0].bitDepth:10\r\n")!=std::string::npos&&announce.find("clientPorts.localAddress:192.168.1.20\r\n")!=std::string::npos);
+    assert(channel.sent[4].rfind("PLAY ",0)==0&&channel.sent[5].rfind("TEARDOWN ",0)==0&&channel.closed&&channel.pings>0);
+    // Media: NATT answered, two frames assembled in order, the forged packet rejected, RR sent.
+    assert(net.served&&net.natt>1&&net.bundleIce>0&&net.rr>=1);
+    assert(decoder.started&&decoder.stopped&&decoder.hevc&&decoder.w==3840&&decoder.h==2160&&decoder.fps==120);
+    assert(decoder.units.size()==2&&decoder.units[0]==net.keyframe&&decoder.keys[0]&&decoder.units[1]==net.delta&&!decoder.keys[1]);
+    assert(result.frames==2&&result.keyframes==1&&result.decoded==2);
+    assert(logged("CLASSIC-PROBE stream ANNOUNCE status=200")&&logged("decrypt failed #1")&&logged("video peer answered STUN (success)"));
+    assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=2 key=1"));
+    // Never logged: ICE password, ping payload, runtime key, session ID.
+    const auto key=media::attribute(announce,"runtime.encryptionKey").value();
+    const auto pwd=media::attribute(announce,"ice-pwd").value();
+    for(const auto& l:notes)assert(l.find(serverPassword)==std::string::npos&&l.find(pingPayload)==std::string::npos&&l.find(key)==std::string::npos&&
+                                   l.find(pwd)==std::string::npos&&l.find("seat-secret-id")==std::string::npos);
+    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR and release passed");
+}

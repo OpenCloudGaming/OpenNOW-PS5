@@ -4,8 +4,10 @@
 // (nv-client-streamer NVIDIA-CLASSIC, streamerVersion "14", secureRTSPSupported true,
 // no GSStreamerType=WebRTC), logs what the server grants (monitorSettings,
 // negotiatedStreamProfile, finalizedStreamingFeatures, connectionInfo), then deletes the
-// session so no seat is retained. It never streams.
+// session so no seat is retained. Level 3 (classic_stream.hpp) also streams video for a bounded
+// time between DESCRIBE and the TEARDOWN/DELETE.
 #pragma once
+#include "classic_stream.hpp"
 #include "cloud.hpp"
 #include "gfn.hpp"
 #include <cstddef>
@@ -16,9 +18,12 @@ struct ProbeTarget {
     int width=3840,height=2160,fps=120;
     bool hdr=true,tenBit=true;
     bool hevcHint=false; // requestedStreamingFeatures.codec=2 (not in upstream's native body)
+    bool h264=false;     // stream attempt: announce H.264 (bitStreamFormat 0, 8-bit) instead of HEVC
+    bool rtcpOnSctp=false; // stream attempt: keep the server's rtcpOnSctp (RR then needs the SCTP bundle)
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
-// any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint).
+// any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
+// "h264" (stream attempt codec) and "rtcpsctp" (keep the server's rtcpOnSctp).
 // Empty text keeps the defaults.
 bool parseTarget(const char* text,ProbeTarget& target) noexcept;
 // Upstream build_create_body (native/opennow-core/src/cloudmatch.rs) field for field.
@@ -30,6 +35,10 @@ struct Result {
     bool allocated=false,ready=false,released=false,conflict=false;
     int status=-1,width=0,height=0,fps=0,bitDepth=-1,hdr=-1;
     int rtspOptions=-1,rtspDescribe=-1; // RTSP status codes, -1 when not reached.
+    int rtspSetup=-1,rtspAnnounce=-1,rtspPlay=-1;
+    unsigned long long frames=0,keyframes=0;double streamFps=0;unsigned decoded=0,presented=0;
+    char bundleIp[64]{};int bundlePort=0; // CloudMatch usage 17 with an IP literal
+    char mediaIp[160]{};int mediaPort=0;  // first usage 2/17 connection
     char codec[16]{};
     char rtsps[256]{};
     char message[192]{};
@@ -43,6 +52,8 @@ struct RtspChannel {
     // Appends what arrives within timeoutMs; false when the channel failed or closed.
     bool (*receive)(void*,std::string& buffer,unsigned timeoutMs)=nullptr;
     void (*close)(void*)=nullptr;
+    // Optional WebSocket ping (upstream keeps the RTSPS channel alive with one every 2 s).
+    bool (*ping)(void*)=nullptr;
 };
 struct Environment {
     Request request=nullptr;void* context=nullptr;
@@ -53,6 +64,9 @@ struct Environment {
     // When set and the seat becomes ready: OPTIONS, DESCRIBE (logged without secrets), TEARDOWN.
     RtspChannel rtsp{};
     unsigned rtspTimeoutMs=10000;
+    // 3: after DESCRIBE, SETUP/ANNOUNCE/PLAY and receive video for streamMs (milestones 3-4).
+    unsigned level=2;unsigned streamMs=75000;
+    stream::Udp udp{};stream::Sink sink{};stream::Clock clock=nullptr;void* clockContext=nullptr;
 };
 // Logs the granted profile and connection descriptors of one CloudMatch session object.
 // Never logs the session ID, tokens or query strings.

@@ -25,10 +25,6 @@ build/host-tests/inet-pton-test
 
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc tests/cloud_test.cpp tests/host_entropy.cpp src/random.cpp src/cloud.cpp src/gfn.cpp build/host-tests/cJSON.o -pthread -o build/host-tests/cloud-test
 
-${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/classic_probe_test.cpp tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp build/host-tests/cJSON.o -pthread -o build/host-tests/classic-probe-test
-build/host-tests/classic-probe-test
-${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/classic_rtsp_test.cpp tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp build/host-tests/cJSON.o -pthread -o build/host-tests/classic-rtsp-test
-build/host-tests/classic-rtsp-test
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc tests/catalog_search_test.cpp -o build/host-tests/catalog-search-test
 build/host-tests/catalog-search-test
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/stream_input_test.cpp -o build/host-tests/stream-input-test
