@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Vectors for the SRTP/SRTCP pieces were produced by an independent Python (pyca/cryptography)
+// implementation of upstream nvst.rs derive_aes_cm_key / srtp_gcm_iv /
+// protect_srtcp_receiver_report_gcm, with master key 00..1f and key id 0x12345678.
+#include "classic_media.hpp"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+using namespace opennow::classic::media;
+namespace {
+Bytes hex(const char* text){Bytes out(std::strlen(text)/2);assert(hexBytes(text,out.data(),out.size()));return out;}
+std::string tohex(const std::uint8_t* p,std::size_t n){std::string s;char b[3];for(std::size_t i=0;i<n;++i){std::snprintf(b,sizeof(b),"%02x",p[i]);s+=b;}return s;}
+bool has(const std::string& text,const char* needle){return text.find(needle)!=std::string::npos;}
+// NV extension words (little endian) as upstream NvVideoPacket::parse reads them.
+std::array<std::uint8_t,16> nv(std::uint32_t packet,std::uint32_t frame,std::uint8_t flags,std::uint8_t block,std::uint8_t last,unsigned shard,unsigned data,unsigned repair) {
+    std::array<std::uint8_t,16> e{};
+    auto le=[&](int at,std::uint32_t v){for(int i=0;i<4;++i)e[at+i]=static_cast<std::uint8_t>(v>>(8*i));};
+    le(0,packet<<8);le(4,frame);le(8,flags);e[11]=static_cast<std::uint8_t>(block<<4|last<<6);
+    le(12,repair<<4|shard<<12|data<<22);return e;
+}
+}
+int main() {
+    // KDF and SRTP-GCM-8 (AEAD_AES_256_GCM_8).
+    std::uint8_t master[32];for(int i=0;i<32;++i)master[i]=static_cast<std::uint8_t>(i);
+    SrtpKeys keys;assert(deriveKeys(master,0x12345678,8,keys));
+    assert(tohex(keys.rtpKey.data(),32)=="8c262bea052de4e6851ad2cb0ce893fbd32be8ab1d4c5566ff3cb9df6382fd8a");
+    assert(tohex(keys.rtpSalt.data(),12)=="00064e172de5f08c842c9c53");
+    assert(tohex(keys.rtcpKey.data(),32)=="6864697bcf2a2a946850e21dcddcf94e9f9d43b577137aaeb45d6d7378ed4a00");
+    assert(tohex(keys.rtcpSalt.data(),12)=="c920db00e49dff4618b36a52");
+    const auto packet=hex("9060123401020304deadbeef47530004101112131415161718191a1b1c1d1e1fee4b100d8601729a3071b91fd4fa63f1dba7bd3065d53fd9fccceb173361600c8d40a5512d9a");
+    const std::string plain=std::string("\x00\x00\x00\x01\x40\x01",6)+"hello nvst video payload";
+    {
+        SrtpReceiver receiver(keys);Rtp header;Bytes payload;std::uint64_t index=0;
+        assert(receiver.unprotect(packet.data(),packet.size(),header,payload,index));
+        assert(index==0x1234&&header.ssrc==0xdeadbeef&&header.payloadType==96&&header.hasNv&&header.nv[0]==0x10&&header.nv[15]==0x1f);
+        assert(std::string(payload.begin(),payload.end())==plain);
+        auto tampered=packet;tampered[40]^=1;assert(!receiver.unprotect(tampered.data(),tampered.size(),header,payload,index));
+        Bytes rtpHeader(packet.begin(),packet.begin()+32);
+        assert(srtpProtect(keys,rtpHeader,Bytes(plain.begin(),plain.end()),0)==packet);
+        // Roll-over: the index follows the 16-bit sequence through the wrap.
+        rtpHeader[2]=0xff;rtpHeader[3]=0xf0;auto late=srtpProtect(keys,rtpHeader,Bytes(plain.begin(),plain.end()),0);
+        SrtpReceiver wrap(keys);assert(wrap.unprotect(late.data(),late.size(),header,payload,index)&&index==0xfff0);
+        rtpHeader[2]=0x00;rtpHeader[3]=0x05;auto next=srtpProtect(keys,rtpHeader,Bytes(plain.begin(),plain.end()),1);
+        assert(wrap.unprotect(next.data(),next.size(),header,payload,index)&&index==0x10005);
+    }
+    const auto report=srtcpReceiverReport(keys,5,0xdeadbeef,0,0,0x1234,7);
+    assert(tohex(report.data(),report.size())=="81c900074f4e4f5795352ca627b65d3dd179c8f21ea38061043151e738f5bee7fa0ca4b023ca1a6380000005");
+
+    // STUN: RFC 3720-style CRC, NATT request, answered binding request, verified success.
+    assert(crc32(reinterpret_cast<const std::uint8_t*>("123456789"),9)==0xcbf43926u);
+    const std::uint8_t tid[12]={1,2,3,4,5,6,7,8,9,10,11,12};
+    StunCredentials client{"cl1e","client-password-0123456789","srv47999","server-password-0123456789"};
+    StunCredentials server{"srv47999","server-password-0123456789","cl1e","client-password-0123456789"};
+    const auto natt=stunRequest("PINGPAYLOAD:cl1e",client.remotePassword,tid);
+    assert(natt.size()%4==0&&natt[0]==0&&natt[1]==1&&has(std::string(natt.begin(),natt.end()),"PINGPAYLOAD:cl1e"));
+    const auto ice=stunRequest(server.localUfrag+":"+server.remoteUfrag,server.localPassword,tid);
+    Bytes response;
+    assert(handleStun(ice.data(),ice.size(),server,0xcb007109u,49005,response)==Stun::request&&!response.empty());
+    assert(handleStun(response.data(),response.size(),client,0,0,response)==Stun::success);
+    auto bad=ice;bad[25]^=1;assert(handleStun(bad.data(),bad.size(),server,0,0,response)==Stun::invalid);
+    assert(handleStun(packet.data(),packet.size(),server,0,0,response)==Stun::notStun);
+    assert(handleStun(ice.data(),ice.size(),client,0,0,response)==Stun::invalid); // wrong username order
+
+    // SDP helpers (nvst_rtsp.rs).
+    const std::string describe=
+        "v=0\r\na=x-nv-general.pingVersion:2\r\na=x-nv-general.serverBundlePort:47999\r\na=x-nv-general.iceUserNameFragmentV2:srv\r\n"
+        "a=x-nv-vqos[0].fec.repairPercent:50\r\na=x-nv-vqos[0].fec.repairMaxPercent:40\r\na=x-nv-packetPacing.numGroups:7\r\n"
+        "a=x-nv-video[0].initialBitrateKbps:250000\r\na=x-nv-general.rtcpOnSctp:1\r\na=x-nv-general.rtcVideoOnNativeBundle:0\r\n"
+        "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=fmtp:96 nv-video-qos-feedback-version=7;nv-video-qos-timings-version=5\r\n"
+        "a=nv-video-qos-blob-stats-version:9\r\na=control:streamid=video\r\nm=audio 0 RTP/AVP 111\r\na=control:streamid=audio\r\n"
+        ";;a=x-nv-general.pingVersion:6\r\na=x-nv-video[0].videoSplitEncodeStripsPerFrame:4 \r\n||a=x-nv-general.pingVersion:9\r\n";
+    assert(attribute(describe,"general.pingVersion")=="6"&&!attribute(describe,"general.disablePlay"));
+    assert(attribute(describe,"GENERAL.SERVERBUNDLEPORT")=="47999");
+    assert(mediaControl(describe,"video")=="streamid=video"&&mediaControl(describe,"audio")=="streamid=audio");
+    // official_video_setup_control appends "/0" to a one-slash "streamid=video/N" control.
+    const auto candidates=setupCandidates("streamid=video/0","rtsps://seat.example:322/");
+    assert(candidates.size()==4&&candidates[0]=="streamid=video/0/0"&&candidates[1]=="streamid=video/0"&&candidates[2]=="rtsps://seat.example:322/streamid=video/0/0");
+    assert(setupCandidates("streamid=video","rtsps://h:322")==std::vector<std::string>({"streamid=video","rtsps://h:322/streamid=video"}));
+    std::string ip;std::uint16_t port=0,end=0;
+    assert(parseVideoPeer("unicast;source=203.0.113.9;X-GS-ServerPort=47998-48001",ip,port,end)&&ip=="203.0.113.9"&&port==47998&&end==48001);
+    assert(parseVideoPeer("source=203.0.113.9;X-GS-ServerPort=47998-49000",ip,port,end)&&end==47998);
+    assert(!parseVideoPeer("unicast;X-GS-ServerPort=47998",ip,port,end)&&!parseVideoPeer("source=1.2.3.4;X-GS-ServerPort=0",ip,port,end));
+    assert(incrementHex("0f")=="10"&&incrementHex("FF")=="100"&&incrementHex("a9")=="aa"&&incrementHex("PING").empty());
+    assert(bundleNattUsername(describe)=="srv47999");
+    assert(resolveRemoteUfrag(std::string("ab12"),"srv","srv47999",6)=="srv47999");
+    assert(resolveRemoteUfrag(std::string("ab12"),"srv","",2)=="ab13"&&resolveRemoteUfrag(std::nullopt,"srv","",2)=="srv");
+    const auto qos=qosOffers(describe);assert(qos.feedback==7&&qos.timings==5&&qos.blobStats==9&&qos.v5());
+    std::string ipv4;assert(ipv4Literal("80-84-170-12.cloudmatchbeta.nvidiagrid.net",ipv4)&&ipv4=="80.84.170.12"&&ipv4Literal("10.0.0.1",ipv4)&&!ipv4Literal("seat.example",ipv4));
+    std::string keyHex;std::uint32_t keyId=0;assert(!runtimeKey(describe,keyHex,keyId));
+    assert(runtimeKey("a=x-nv-runtime.encryptionKey:"+std::string(64,'a')+"\r\na=x-nv-runtime.encryptionKeyId:-1\r\n",keyHex,keyId)&&keyHex==std::string(64,'A')&&keyId==0xffffffffu);
+    assert(srtpProfile({{"Transport","unicast;srtp=AEAD_AES_256_GCM"}},describe)=="AEAD_AES_256_GCM"&&srtpProfile({},describe)=="AEAD_AES_256_GCM_8");
+
+    // ANNOUNCE: upstream builder, negotiation against DESCRIBE, server-value omission.
+    AnnounceParams params;params.keyHex=std::string(64,'B');params.keyId=42;params.bundlePort=49006;params.videoPort=47998;
+    params.localAddress="192.168.1.20";params.ufrag="ufrg";params.password="p";params.fingerprint="AA:BB";params.qosTimingsV5=true;
+    const auto built=buildAnnounce(params);
+    assert(built.rfind("v=0\r\no=unknown 0 14 IN IPv4 127.0.0.1\r\ns=NVIDIA Streaming Client\r\n",0)==0);
+    assert(has(built,"a=x-nv-video[0].clientViewportWd:3840\r\n")&&has(built,"a=x-nv-video[0].maxFPS:120\r\n")&&has(built,"a=x-nv-vqos[0].bitStreamFormat:1\r\n"));
+    assert(has(built,"a=x-nv-video[0].framePacing.mode:2\r\n")&&has(built,"a=x-nv-packetPacing.maxDelayUs:4000\r\n")&&has(built,"a=x-nv-general.rtcpOnSctp:0\r\n"));
+    assert(has(built,"a=x-nv-video[0].bitDepth:10\r\na=x-nv-video[0].chromaFormat:0\r\nt=0 0\r\nm=video 47998\r\nc=IN IP4 0.0.0.0\r\ni=DeviceString, DeviceName\r\n"));
+    assert(has(built,"a=candidate:1 1 udp 2122260223 192.168.1.20 49006 typ host\r\n")&&!has(built,"dynamicRangeMode"));
+    const auto negotiated=negotiatedAnnounce(built,describe);
+    assert(has(negotiated,"a=x-nv-vqos[0].fec.repairMaxPercent:40\r\n")&&has(negotiated,"a=x-nv-vqos[0].fec.repairPercent:40\r\n"));
+    assert(has(negotiated,"a=x-nv-packetPacing.numGroups:7\r\n")&&has(negotiated,"a=x-nv-video[0].initialBitrateKbps:100000\r\n"));
+    assert(has(negotiated,"a=x-nv-video[0].videoSplitEncodeStripsPerFrame:4\r\nt=0 0\r\n"));
+    const auto omitted=omitServerAnnounce(negotiated,describe);
+    assert(!has(omitted,"rtcVideoOnNativeBundle")&&has(omitted,"a=x-nv-general.rtcpOnSctp:0\r\n")&&!has(omitted,"packetPacing.numGroups"));
+    assert(has(omitted,"a=x-nv-runtime.encryptionKey:")&&has(omitted,"m=video 47998\r\n"));
+
+    // Frames: GFN header v1 (8 bytes), two FEC blocks with out-of-order shards, FEC shards skipped.
+    {
+        FrameAssembler assembler(true);Frame frame;
+        const Bytes au={0,0,0,1,0x40,0x01,0xaa,0,0,1,0x26,0x01,0xbb,0xcc};
+        Bytes whole={0x01,8,0,1,0x10,0x20,0x30,0x40};whole.insert(whole.end(),au.begin(),au.end());
+        const Bytes s0(whole.begin(),whole.begin()+8),s1(whole.begin()+8,whole.begin()+16),s2(whole.begin()+16,whole.end());
+        assert(!assembler.push(parseNv(nv(10,7,0x05,0,1,0,2,20)),100,s0.data(),s0.size(),frame));
+        const Bytes parity(8,0xee);
+        assert(!assembler.push(parseNv(nv(12,7,0x01,0,1,2,2,20)),102,parity.data(),parity.size(),frame)&&assembler.fecPackets==1);
+        assert(!assembler.push(parseNv(nv(14,7,0x03,1,1,0,1,20)),104,s2.data(),s2.size(),frame));
+        assert(assembler.push(parseNv(nv(11,7,0x01,0,1,1,2,20)),101,s1.data(),s1.size(),frame));
+        assert(frame.index==7&&frame.bytes==au&&frame.keyframe&&frame.frameType==1&&frame.packets==3);
+        assert(!assembler.push(parseNv(nv(15,7,0x01,1,1,0,1,20)),105,s2.data(),s2.size(),frame)&&assembler.stale==1);
+        // Without FEC: contiguous RTP sequence, extended header v0x81 with a 0x202 encoded length.
+        Bytes ext={0x81,8,0,2,0,0,0,0, 8,0,0,0, 0x02,0x02,4,0, 6,0,0,0};
+        const Bytes delta={0,0,1,0x02,0x01,0x99,0xff,0xff};ext.insert(ext.end(),delta.begin(),delta.end());
+        assert(!assembler.push(parseNv(nv(20,8,0x05,0,0,0,0,0)),200,ext.data(),12,frame));
+        assert(!assembler.push(parseNv(nv(23,9,0x05,0,0,0,0,0)),300,ext.data(),12,frame));
+        assert(assembler.push(parseNv(nv(21,8,0x03,0,0,0,0,0)),201,ext.data()+12,ext.size()-12,frame));
+        assert(frame.index==8&&frame.bytes==Bytes(delta.begin(),delta.begin()+6)&&!frame.keyframe&&frame.frameType==2);
+    }
+    Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
+    assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
+    std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation and frame assembly passed");
+}

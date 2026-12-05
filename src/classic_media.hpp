@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Classic NVST media pieces for the piste 2 stream attempt (docs/CLASSIC_STREAMER.md),
+// following upstream OpenNOW f9f59c83 native/opennow-streamer-transport nvst.rs and
+// native/opennow-streamer/src/nvst_rtsp*.rs: SETUP/ANNOUNCE helpers, the Mjolnir video
+// socket's STUN/NATT pings, SRTP AES-256-GCM (8-byte tag) with GFN's KDF labels, SRTCP
+// receiver reports, the 0x4753 NV video header and access-unit assembly (no FEC repair).
+// Pure and host-testable: no sockets, clocks or decoders here.
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+namespace opennow::classic::media {
+using Bytes=std::vector<std::uint8_t>;
+
+// ---- SDP / RTSP (nvst_rtsp.rs) ----
+// Last value of a=x-nv-<name>: or a=<name>: in the first "||" section, across ";;" parts.
+std::optional<std::string> attribute(const std::string& sdp,const std::string& name);
+// a=control of the first m=<kind> block of the first section.
+std::string mediaControl(const std::string& sdp,const char* kind);
+// video_setup_candidates: "streamid=video/0" official form, the raw control, then absolute forms.
+std::vector<std::string> setupCandidates(const std::string& control,const std::string& target);
+// Transport "source=IP;X-GS-ServerPort=a-b" (range bounded to 16 ports).
+bool parseVideoPeer(const std::string& transport,std::string& ip,std::uint16_t& port,std::uint16_t& end);
+std::string incrementHex(const std::string& value);
+// general.iceUsernameFragment (or V2) followed by the decimal general.serverBundlePort.
+std::string bundleNattUsername(const std::string& sdp);
+std::string resolveRemoteUfrag(const std::optional<std::string>& pingPayload,const std::string& described,
+                               const std::string& bundleUsername,int pingVersion);
+// runtime.encryptionKey (64 hex) + runtime.encryptionKeyId from DESCRIBE, when the server picks it.
+bool runtimeKey(const std::string& sdp,std::string& keyHex,std::uint32_t& keyId);
+// nv-video-qos-{feedback,timings,blob-stats}-version of the first video block. -1 missing, -2 malformed.
+struct QosOffers {int feedback=-1,timings=-1,blobStats=-1;bool v5() const {return timings>=5&&blobStats>=9;}};
+QosOffers qosOffers(const std::string& sdp);
+// "x.y.z" or "1.2.3.4": IPv4 literal check; GFN dashed hostnames ("1-2-3-4.x") map to the IP.
+bool ipv4Literal(const std::string& host,std::string& ip);
+
+struct AnnounceParams {
+    unsigned width=3840,height=2160,fps=120,bitrateKbps=100000;
+    int bitStreamFormat=1; // 0 H264, 1 HEVC, 2 AV1
+    unsigned bitDepth=10;bool chroma444=false,hdr=false;
+    std::string keyHex;std::uint32_t keyId=0;
+    std::uint16_t bundlePort=0,videoPort=0;std::string localAddress;
+    std::string ufrag,password,fingerprint;
+    unsigned packetSize=1280;
+    bool rtcpOnSctp=false,microphone=false,qosTimingsV5=false,unifiedSocket=false;
+};
+std::string buildAnnounce(const AnnounceParams&);
+// negotiated_announce + forward_server_features (FEC/pacing/bitrate limits from DESCRIBE).
+std::string negotiatedAnnounce(const std::string& announce,const std::string& describe);
+// omit_server_announce_attributes: drop server-negotiated keys whose value equals DESCRIBE.
+std::string omitServerAnnounce(const std::string& announce,const std::string& describe);
+// advertised_srtp_profile over SETUP header values then the DESCRIBE lines.
+std::string srtpProfile(const std::vector<std::pair<std::string,std::string>>& setupHeaders,const std::string& describe);
+
+// ---- SRTP / SRTCP (AEAD_AES_256_GCM[_8]) ----
+struct SrtpKeys {
+    std::array<std::uint8_t,32> rtpKey{},rtcpKey{};
+    std::array<std::uint8_t,12> rtpSalt{},rtcpSalt{};
+    unsigned tagLength=8;
+};
+// Master key 32 bytes, master salt = the 12 bytes of "{keyId:024X}", RFC 3711 AES-CM KDF with
+// labels 0x00/0x02 (RTP) and 0x03/0x05 (RTCP).
+bool deriveKeys(const std::uint8_t (&master)[32],std::uint32_t keyId,unsigned tagLength,SrtpKeys& out);
+bool hexBytes(const std::string& hex,std::uint8_t* out,std::size_t size);
+struct Rtp {
+    std::uint8_t payloadType=0;bool marker=false,padding=false;
+    std::uint16_t sequence=0;std::uint32_t timestamp=0,ssrc=0;
+    std::size_t payloadOffset=0;
+    bool hasNv=false;std::array<std::uint8_t,16> nv{};
+};
+bool parseRtp(const std::uint8_t* data,std::size_t size,Rtp& out);
+class SrtpReceiver {
+public:
+    explicit SrtpReceiver(const SrtpKeys& keys):keys_(keys){}
+    // Authenticates and decrypts one SRTP packet; payload is the RTP payload without padding.
+    bool unprotect(const std::uint8_t* data,std::size_t size,Rtp& header,Bytes& payload,std::uint64_t& index);
+private:
+    SrtpKeys keys_;std::optional<std::uint64_t> highest_;
+};
+// AES-GCM tag protected receiver report, upstream protect_srtcp_receiver_report_gcm byte for byte.
+Bytes srtcpReceiverReport(const SrtpKeys& keys,std::uint32_t srtcpIndex,std::uint32_t mediaSsrc,std::uint8_t fractionLost,
+                          std::int32_t cumulativeLost,std::uint32_t highestSequence,std::uint32_t jitter);
+// Test helper and documentation of the wire format: RTP header + payload -> SRTP.
+Bytes srtpProtect(const SrtpKeys& keys,const Bytes& rtpHeader,const Bytes& payload,std::uint32_t roc);
+
+// ---- STUN (ICE binding and NATT hole punch, pingVersion 6) ----
+inline constexpr std::uint32_t stunMagic=0x2112a442;
+std::uint32_t crc32(const std::uint8_t* data,std::size_t size);
+// Binding request with USERNAME, MESSAGE-INTEGRITY (HMAC-SHA1 with key) and FINGERPRINT.
+Bytes stunRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12]);
+struct StunCredentials {std::string localUfrag,localPassword,remoteUfrag,remotePassword;};
+enum class Stun {notStun,invalid,request,success};
+// handle_stun_datagram: answers valid requests ("local:remote" + local password) with an
+// XOR-MAPPED-ADDRESS success; accepts success responses signed with the remote password.
+Stun handleStun(const std::uint8_t* data,std::size_t size,const StunCredentials&,std::uint32_t sourceIpv4,
+                std::uint16_t sourcePort,Bytes& response);
+
+// ---- NV video packets and frames ----
+struct NvHeader {
+    std::uint32_t packetIndex=0,frameIndex=0;
+    std::uint8_t flags=0,block=0,lastBlock=0;
+    unsigned shard=0,dataShards=0,repairPercent=0;
+    bool fec=false;
+    bool startOfFrame() const {return (flags&0x04)&&block==0;}
+    bool endOfFrame() const {return (flags&0x02)&&block==lastBlock;}
+};
+NvHeader parseNv(const std::array<std::uint8_t,16>& extension);
+// assembled_video_payload: strips the GFN frame header (version 1/0x81, sender extensions,
+// 0x202 encoded length) or seeks the Annex-B start code. False when no picture is left.
+bool stripFrameHeader(Bytes& frame,int& frameType);
+bool keyframe(const Bytes& accessUnit,bool hevc);
+struct Frame {std::uint32_t index=0;Bytes bytes;bool keyframe=false;int frameType=-1;unsigned packets=0;};
+// Collects data shards per frame and block (FEC shards are counted, not used), emits complete
+// frames in arrival order of completion, and gives up on frames that fall too far behind.
+class FrameAssembler {
+public:
+    explicit FrameAssembler(bool hevc,std::size_t maxBytes=8*1024*1024):hevc_(hevc),max_(maxBytes){}
+    // Returns true and fills out when this packet completed a frame.
+    bool push(const NvHeader&,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out);
+    unsigned fecPackets=0,dropped=0,malformed=0,stale=0,completed=0;
+private:
+    struct Block {std::vector<Bytes> shards;std::vector<bool> have;unsigned count=0;};
+    struct Pending {
+        std::map<unsigned,Block> blocks;std::map<std::uint64_t,Bytes> bySequence;
+        bool start=false,end=false,sharded=false;std::uint8_t lastBlock=0;std::uint64_t first=0,last=0;
+        std::size_t bytes=0;unsigned packets=0;
+    };
+    bool complete(const Pending&) const;
+    bool hevc_;std::size_t max_;
+    std::map<std::uint32_t,Pending> pending_;
+    std::optional<std::uint32_t> newest_,lastEmitted_;
+};
+}
