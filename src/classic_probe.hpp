@@ -20,10 +20,11 @@ struct ProbeTarget {
     bool hevcHint=false; // requestedStreamingFeatures.codec=2 (not in upstream's native body)
     bool h264=false;     // stream attempt: announce H.264 (bitStreamFormat 0, 8-bit) instead of HEVC
     bool rtcpOnSctp=false; // stream attempt: keep the server's rtcpOnSctp (RR then needs the SCTP bundle)
+    bool stream=false;   // run the level-3 stream attempt (marker word "stream")
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
-// "h264" (stream attempt codec) and "rtcpsctp" (keep the server's rtcpOnSctp).
+// "stream" (level-3 stream attempt), "h264" (its codec) and "rtcpsctp" (keep the server's rtcpOnSctp).
 // Empty text keeps the defaults.
 bool parseTarget(const char* text,ProbeTarget& target) noexcept;
 // Upstream build_create_body (native/opennow-core/src/cloudmatch.rs) field for field.

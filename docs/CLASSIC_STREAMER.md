@@ -167,8 +167,8 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | --- | --- | --- | --- |
 | 1 | **CloudMatch probe** (this branch): does NVIDIA grant 3840x2160@120 HEVC 10-bit HDR to the native identity? | ~450 lines incl. tests | host + one live launch |
 | 2 | RTSP-over-WSS OPTIONS/DESCRIBE/TEARDOWN inside the probe; log DESCRIBE shape (no secrets) — **done on this branch** | ~400 | host parser tests + live |
-| 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams | ~600 | live: "first video packets" |
-| 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, request IDR via RTCP PLI | ~1,200 | host vectors + live picture |
+| 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams — **implemented (level 3)** | ~600 | live: "first video packets" |
+| 4 | SRTP-GCM decrypt, NV packet + assembler (no FEC), feed `Media`, SRTCP RR — **implemented (level 3, no PLI yet)** | ~1,200 | host vectors + live picture |
 | 5 | Bundle via libpeer (ICE/DTLS/SCTP), audio, data channels, input, control keepalive | ~700 | live: playable |
 | 6 | FEC, NACK, RFI, receiver reports, frame ACKs, QoS | ~900 | live: loss resilience |
 | 7 | Resume, session.bin, settings UI, error mapping | ~300 | host + live |
@@ -222,8 +222,12 @@ first="..."`, escaped, credentials redacted), each WebSocket frame (`CLASSIC-RTS
 opcode=1|2 size=N fin=1`), the close reason, accepts upstream's lenient status line, skips
 server-initiated requests and resynchronises on the next `RTSP/1.0` status line.
 
-Log: `classic-probe.log` in the same folder (append, ≤400 lines per run, no session IDs, tokens
-or query strings). Lines to read:
+Log: `classic-probe.log` in the same folder (append; detail lines capped at 600 and
+`CLASSIC-PROBE` stage/result/release lines at a separate 200 per run, so the end of a run is
+always logged; no session IDs, tokens, keys, ICE credentials or query strings). The DESCRIBE
+dump keeps only the transport/video keys (`general.*` transport flags, `video[0].*`,
+`vqos[0].fec|bllFec|bw.*`, `packetPacing.*`, `runtime.*`, `control/rtpmap/fmtp`, `m=`/`c=`)
+and ends with `CLASSIC-RTSP sdp summary lines=N omittedAttributes=M`. Lines to read:
 
 * `CLASSIC-PROBE start target=...` — what was asked.
 * `CLASSIC-PROBE create http=... statusCode=...` — `statusCode=1` means the identity was
@@ -249,9 +253,68 @@ or query strings). Lines to read:
 * `CLASSIC-PROBE release http=200` and `CLASSIC-PROBE result ... rtsp=OPTIONS/DESCRIBE
   released=1` — the seat was freed.
 
+Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text frame
+(4,283 attributes, `Session: XNV…`), `nativeRtcOnBundlePort=1`, `serverBundlePort=47999`,
+`rtcpOnSctp=1`, `rtcVideoOnNativeBundle=0`, `enableUnifiedSocket=0`, `disablePlay=0`,
+`pingVersion` 2 and 6 (the last one, 6, is what upstream's `sdp_attribute` picks), still
+3840x2160@120 10-bit on a 5080h seat, HDR echoed 0 (left aside for now).
+
+## 6. Stream attempt (milestones 3–4, level 3)
+
+`OPENNOW_CLASSIC_PROBE_DEFAULT=3` (or the word `stream` in the marker file) asks
+3840x2160@120 **SDR** 10-bit and, after DESCRIBE, runs `src/classic_stream.cpp` for at most
+75 s before the usual TEARDOWN + DELETE:
+
+1. Reserve the UDP pair video 49005 / bundle 49006 (dynamic adjacent pair as fallback), 8 MiB
+   receive buffers.
+2. `setup_video_sweep`: `SETUP streamid=video/0/0` (upstream's "official" form), then the raw
+   control and the absolute forms, with an empty `Transport`, then
+   `unicast;X-GS-ClientPort=N-N+1`; `Session`, `x-nv-ping: <describe pingVersion>`. The peer
+   comes from `Transport: source=IP;X-GS-ServerPort=a-b`; a peerless 200 falls back to the
+   CloudMatch bundle peer (usage 17).
+3. Runtime key: DESCRIBE's `runtime.encryptionKey` when present, else 32 random bytes + a random
+   32-bit id; SRTP salt `{keyId:024X}`; GFN KDF labels 0x00/0x02 (RTP) and 0x03/0x05 (RTCP);
+   `AEAD_AES_256_GCM_8` unless SETUP/DESCRIBE advertise another GCM profile.
+4. `build_announce` line for line (HEVC `bitStreamFormat:1`, `bitDepth:10`, `chromaFormat:0`,
+   100 Mbps, `packetSize:1280`, random ICE ufrag/pwd and a random DTLS fingerprint since no
+   DTLS runs yet), then `negotiated_announce` and `omit_server_announce_attributes`.
+   **Deviation:** `rtcpOnSctp:0` is announced (marker word `rtcpsctp` keeps the server's 1)
+   so receiver reports can go over SRTCP on the video socket without the SCTP bundle.
+5. `PLAY` unless `disablePlay=1`, then the decoder: `Media` with
+   `hevcMain10SdrHardware` 3840x2160@120 (H.264 with the word `h264`), drawn by the render
+   loop while the attempt runs.
+6. Receive loop (`run_nvst_video_receiver`): NATT v6 STUN to the video peer every 20 ms
+   (100 ms once it answers), ICE binding + NATT to the bundle peer, STUN answers on both
+   sockets, SRTP-GCM decrypt, NV header (0x4753) parse, shard-based frame assembly (FEC shards
+   counted, not used), GFN frame header strip, access units to `Media`, SRTCP RR every 1 s,
+   WebSocket ping every 2 s. Stops on the time limit, no video 20 s after PLAY, or 5 s
+   without packets.
+
+Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
+
+* `stream describe control=... ping=... rtcpOnSctp=... unified=...`, `stream sockets video=..
+  bundle=..`, `CLASSIC-STREAM udp bound port=.. rcvbuf=..`.
+* `stream SETUP candidate=i/n form=empty|client-udp status=.. transport=.. peer=.. ping=..
+  pingPayload=..` — which form the seat accepts; `stream route local=.. video=..->ip:port
+  bundle=..->ip:port ping=6 ...`.
+* `stream ANNOUNCE 3840x2160@120 format=1 ...` then `stream ANNOUNCE status=..` — a non-200
+  here is the hard blocker ("server refused ANNOUNCE").
+* `stream PLAY status=..`, `stream decoder qualified=.. started=..`.
+* `CLASSIC-STREAM video peer answered STUN ...`, `video datagram #n from=.. bytes=..`,
+  `packet #n ... frame=.. flags=.. shard=a/b fec=..%`, `decrypt failed #n` (key/KDF mismatch),
+  `frame #n bytes=.. keyframe=..`, `stats t=..s ... frames=.. decoded=.. presented=..` every 5 s.
+* `stream end reason="..." datagrams=.. decrypted=.. decryptFailed=.. rr=..` and
+  `stream frames=.. keyframes=.. fps=.. decoded=.. presented=.. decoded=WxH`, then the usual
+  `CLASSIC-PROBE result ... setup=.. announce=.. play=.. frames=.. fps=.. released=1`.
+
+Not done yet: FEC repair, NACK, PLI/RFI (a lost frame waits for the next IDR), frame ACKs/QoS,
+the DTLS/SCTP bundle, audio and input.
+
 Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
 (RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`
 (`classicProbeRequested`, WebSocketClient channel), tests `tests/classic_probe_test.cpp`,
-`tests/classic_rtsp_test.cpp`, `tests/http_test.cpp` (native headers). The WebSocket client
-caps one message at 64 KiB (`src/stream/WebSocketClient.cpp:24`); a larger DESCRIBE would show
-as `channel closed`.
+`tests/classic_rtsp_test.cpp`, `tests/http_test.cpp` (native headers); stream attempt
+`src/classic_stream.cpp`, `src/classic_media.cpp` (SRTP/STUN/ANNOUNCE/assembly), tests
+`tests/classic_media_test.cpp` (vectors from an independent Python model of upstream's
+functions) and `tests/classic_stream_test.cpp` (scripted seat end to end), run by
+`tools/test-classic-media.sh`. The classic RTSP WebSocket accepts messages up to 4 MiB.

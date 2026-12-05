@@ -263,6 +263,7 @@ bool parseTarget(const char* text,ProbeTarget& target) noexcept {
         else if(!std::strcmp(mode,"hevc"))parsed.hevcHint=true;
         else if(!std::strcmp(mode,"h264"))parsed.h264=true;
         else if(!std::strcmp(mode,"rtcpsctp"))parsed.rtcpOnSctp=true;
+        else if(!std::strcmp(mode,"stream"))parsed.stream=true;
         else if(std::strcmp(mode,"hdr"))return false;
     }
     target=parsed;return true;

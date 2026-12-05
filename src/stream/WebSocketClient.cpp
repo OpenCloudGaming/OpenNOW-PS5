@@ -324,6 +324,10 @@ void WebSocketClient::send_message(const std::string& msg) {
     send_frame(0x81, (const uint8_t*)msg.data(), msg.length());
 }
 
+bool WebSocketClient::send_ping(const uint8_t* payload, size_t length) {
+    return connected_ && length <= 125 && send_frame(0x89, payload, length);
+}
+
 void WebSocketClient::poll() {
     if ((!connected_ && !closing_) || !curl_) return;
     if (closing_) {

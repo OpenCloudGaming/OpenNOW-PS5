@@ -30,6 +30,11 @@
 #include "classic_probe.hpp"
 #include "stream/WebSocketClient.hpp"
 #include <memory>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #endif
 #include "vendor/qrcodegen.h"
 #include <algorithm>
@@ -49,6 +54,10 @@ int sceSystemServiceLoadExec(const char*,const char**);
 int sceSystemServiceParamGetInt(int,int*);
 void opennow_media_note(const char*);
 void opennow_classic_note(const char*);
+#ifndef OPENNOW_HOST_PREVIEW
+int ps5_socket_close(int);
+int ps5_socket_poll(struct pollfd*,nfds_t,int);
+#endif
 int scePthreadJoin(void*,void**);
 int scePadClose(int);
 int scePthreadCreate(void**,const void*,void* (*)(void*),void*,const char*);
@@ -221,7 +230,10 @@ void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Gam
 // text picks the target ("3840x2160@120", "... sdr", "... 8bit", "... hevc"); the result goes to
 // classic-probe.log. Test builds without FTP access to the sandbox set the compile-time default:
 // OPENNOW_CLASSIC_PROBE_DEFAULT=1 probes 3840x2160@120 HDR with upstream's exact body,
-// =2 adds the HEVC codec hint. 0 (default) keeps launches normal unless the file exists.
+// =2 adds the HEVC codec hint, =3 asks 3840x2160@120 SDR 10-bit and runs the bounded stream
+// attempt (SETUP/ANNOUNCE/PLAY, HEVC video into the native decoder, 75 s, then TEARDOWN +
+// DELETE). A marker file can ask the same with the word "stream". 0 (default) keeps launches
+// normal unless the file exists.
 #ifndef OPENNOW_CLASSIC_PROBE_DEFAULT
 #define OPENNOW_CLASSIC_PROBE_DEFAULT 0
 #endif
@@ -229,6 +241,7 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
     const int fd=opennow::accountFile::open(opennow_storage_file("classic-probe"),O_RDONLY|O_NOFOLLOW);
     if(fd<0) {
         target={};target.hevcHint=OPENNOW_CLASSIC_PROBE_DEFAULT==2;
+        if(OPENNOW_CLASSIC_PROBE_DEFAULT>=3){target.stream=true;target.hdr=false;}
         return OPENNOW_CLASSIC_PROBE_DEFAULT!=0;
     }
     char text[64]{};
@@ -280,6 +293,71 @@ bool classicRtspReceive(void* p,std::string& buffer,unsigned timeoutMs) {
     }
 }
 void classicRtspClose(void* p) {auto& s=*static_cast<ClassicRtspSocket*>(p);if(s.ws){s.ws->disconnect();s.ws.reset();}s.inbox.clear();}
+bool classicRtspPing(void* p) {
+    auto& s=*static_cast<ClassicRtspSocket*>(p);if(!s.ws)return false;
+    static std::uint64_t sequence=0;std::uint8_t payload[8];const auto value=++sequence;
+    for(int i=0;i<8;++i)payload[i]=static_cast<std::uint8_t>(value>>(56-8*i));
+    return s.ws->send_ping(payload,sizeof(payload));
+}
+// Milestones 3-4 media path: plain UDP sockets (PS5 socket adapter) and the native Media pipeline.
+int classicUdpOpen(void*,std::uint16_t port) {
+    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0)return -1;
+    int size=8*1024*1024;setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);address.sin_addr.s_addr=htonl(INADDR_ANY);
+    if(bind(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0){ps5_socket_close(fd);return -1;}
+    int actual=0;socklen_t length=sizeof(actual);getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&actual,&length);
+    char line[96];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp bound port=%u rcvbuf=%d",port,actual);opennow_classic_note(line);
+    return fd;
+}
+std::uint16_t classicUdpPort(void*,int fd) {
+    sockaddr_in address{};socklen_t length=sizeof(address);
+    return getsockname(fd,reinterpret_cast<sockaddr*>(&address),&length)==0?ntohs(address.sin_port):0;
+}
+bool classicUdpRoute(void*,const char* peer,char* out,std::size_t size) {
+    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0)return false;
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(9);
+    bool ok=inet_pton(AF_INET,peer,&address.sin_addr)==1&&connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0;
+    sockaddr_in local{};socklen_t length=sizeof(local);
+    ok=ok&&getsockname(fd,reinterpret_cast<sockaddr*>(&local),&length)==0&&local.sin_addr.s_addr!=0;
+    if(ok){const auto ip=ntohl(local.sin_addr.s_addr);std::snprintf(out,size,"%u.%u.%u.%u",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255);}
+    ps5_socket_close(fd);return ok;
+}
+bool classicUdpSend(void*,int fd,const std::uint8_t* data,std::size_t size,std::uint32_t ip,std::uint16_t port) {
+    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);address.sin_addr.s_addr=htonl(ip);
+    return sendto(fd,data,size,0,reinterpret_cast<sockaddr*>(&address),sizeof(address))==static_cast<ssize_t>(size);
+}
+long classicUdpReceive(void*,int fd,std::uint8_t* data,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned timeoutMs) {
+    pollfd waiting{fd,POLLIN,0};
+    if(ps5_socket_poll(&waiting,1,static_cast<int>(timeoutMs))<=0||!(waiting.revents&POLLIN))return 0;
+    sockaddr_in from{};socklen_t length=sizeof(from);
+    const auto n=recvfrom(fd,data,size,MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&from),&length);
+    if(n<0)return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR||errno==ECONNREFUSED?0:-1;
+    ip=ntohl(from.sin_addr.s_addr);port=ntohs(from.sin_port);return static_cast<long>(n);
+}
+void classicUdpClose(void*,int fd) {ps5_socket_close(fd);}
+std::uint64_t classicClock(void*) {return sceKernelGetProcessTime();}
+bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fps) {
+    using opennow::VideoMode;
+    const opennow::StreamSettings settings{static_cast<int>(width),static_cast<int>(height),static_cast<int>(fps),100000,
+        hevc?VideoMode::hevcMain10SdrHardware:VideoMode::h264Hardware,opennow::QualityMode::original,opennow::NetworkPolicy::fixed};
+    const bool qualified=acceptSettings(settings);
+    const bool started=qualified&&media.start(settings,2);
+    char line[160];std::snprintf(line,sizeof(line),"CLASSIC-PROBE stream decoder qualified=%d started=%d mode=%s %ux%u@%u",
+        qualified,started,hevc?"hevc-main10-sdr":"h264",width,height,fps);opennow_classic_note(line);
+    if(!started)return false;
+    // The render loop draws Media while publishedStream is set; nothing else streams meanwhile.
+    pthread_mutex_lock(&viewMutex);publishedStream=true;publishedInputReady=false;pthread_mutex_unlock(&viewMutex);
+    return true;
+}
+bool classicSinkFrame(void*,const std::uint8_t* data,std::size_t size,bool) {return media.video(data,size);}
+void classicSinkStats(void*,opennow::classic::stream::SinkStats& stats) {
+    stats.decoded=media.frames.load();stats.presented=media.presented.load();stats.dropped=media.dropped.load();stats.idr=media.idrFrames.load();
+    stats.error=media.decodeError.load();stats.width=media.decodedWidth.load();stats.height=media.decodedHeight.load();
+}
+void classicSinkStop(void*) {
+    pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
+    sceKernelUsleep(100000);media.stop();
+}
 #endif
 void setArtwork(bool enabled) noexcept {
     pthread_mutex_lock(&viewMutex);const bool changed=artworkWanted!=enabled;artworkWanted=enabled;pthread_mutex_unlock(&viewMutex);
@@ -554,7 +632,16 @@ void* worker(void*) {
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;
                         ClassicRtspSocket rtspSocket;
-                        env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose};
+                        env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose,classicRtspPing};
+                        if(probeTarget.stream) {
+                            env.level=3;env.streamMs=75000;
+                            env.udp={nullptr,classicUdpOpen,classicUdpPort,classicUdpRoute,classicUdpSend,classicUdpReceive,classicUdpClose};
+                            env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop};
+                            env.clock=classicClock;
+                            pthread_mutex_lock(&viewMutex);
+                            std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic probe: %dx%d@%d stream test (up to 75 s)...",probeTarget.width,probeTarget.height,probeTarget.fps);
+                            pthread_mutex_unlock(&viewMutex);
+                        }
                         const auto result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         std::snprintf(rejected,sizeof(rejected),"classic probe %.100s",result.message);
                     } else std::snprintf(rejected,sizeof(rejected),"classic probe: %.100s",cloud.view().message);

@@ -54,6 +54,8 @@ int main() {
         auto* root=cJSON_Parse(classic::createBody(t,42,"x",false,"d","s").c_str());
         assert(item(item(item(root,"sessionRequestData"),"requestedStreamingFeatures"),"codec")->valueint==2);cJSON_Delete(root);
     }
+    assert(classic::parseTarget("3840x2160@120 sdr stream h264 rtcpsctp",t)&&t.stream&&t.h264&&t.rtcpOnSctp&&!t.hdr&&t.tenBit);
+    assert(classic::parseTarget("3840x2160@120",t)&&!t.stream&&!t.h264&&!t.rtcpOnSctp);
     for(const char* bad:{"4k","3840x2160","3840x2160@500","100x100@60","3840x2160@120 dolby"})assert(!classic::parseTarget(bad,t));
     assert(!classic::parseTarget(nullptr,t));
 
