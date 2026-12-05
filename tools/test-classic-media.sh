@@ -22,8 +22,12 @@ ar rcs "$out/libmbedtls-host.a" "$out"/*.o
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc -I"$source/include" tests/classic_media_test.cpp src/classic_media.cpp \
     "$out/libmbedtls-host.a" -o build/host-tests/classic-media-test
 build/host-tests/classic-media-test
+for name in classic_sctp classic_control; do
+    ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc "tests/${name}_test.cpp" "src/${name}.cpp" -o "build/host-tests/${name}-test"
+    "build/host-tests/${name}-test"
+done
 ${CC:-cc} -std=c11 "${flags[@]}" -c src/vendor/cJSON.c -o build/host-tests/classic-cJSON.o
-classic=(tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp src/classic_stream.cpp src/classic_media.cpp src/classic_dtls.cpp tests/classic_mbedtls_poll.cpp
+classic=(tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp src/classic_stream.cpp src/classic_media.cpp src/classic_dtls.cpp src/classic_sctp.cpp src/classic_control.cpp tests/classic_mbedtls_poll.cpp
          build/host-tests/classic-cJSON.o "$out/libmbedtls-host.a")
 for name in classic_probe classic_rtsp classic_stream; do
     ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc -I"$source/include" "tests/${name}_test.cpp" "${classic[@]}" -pthread -o "build/host-tests/$name-test"
