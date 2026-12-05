@@ -33,9 +33,13 @@ void opennow_media_note(const char* message) {
 
 // Opt-in classic probe: granted profile, status codes and server connection descriptors only.
 // Never session IDs, tokens, request bodies or query strings (classic_probe.cpp filters them).
+// Detail lines share a 600-line budget; "CLASSIC-PROBE" stage/result/release lines have their
+// own 200-line budget so a verbose SDP or packet dump can never hide how the run ended.
 void opennow_classic_note(const char* message) {
-    static unsigned count;
-    if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=400) return;
+    static unsigned count,priority;
+    if(!message)return;
+    if(!strncmp(message,"CLASSIC-PROBE",13)){if(__atomic_fetch_add(&priority,1,__ATOMIC_RELAXED)>=200)return;}
+    else if(__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=600) return;
     int fd=sceKernelOpen(opennow_storage_file("classic-probe.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
     if(fd<0)return;
     sceKernelWrite(fd,message,strnlen(message,512));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);

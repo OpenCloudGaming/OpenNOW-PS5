@@ -20,7 +20,7 @@ const char* describeSdp=
  "a=x-nv-general.nativeRtcOnBundlePort:1\r\na=x-nv-general.enableUnifiedSocket:0\r\na=x-nv-general.rtcpOnSctp:1\r\n"
  "a=x-nv-general.pingVersion:6\r\na=x-nv-general.iceUserNameFragmentV2:abcd\r\na=x-nv-general.icePasswordV2:super-secret-password-22\r\n"
  "a=x-nv-general.dtlsFingerprintV2:AA:BB:CC\r\na=x-nv-runtime.encryptionKey:00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF\r\n"
- "a=x-nv-ri.hidDeviceMask:0xffffffff;;a=x-nv-video[0].maxFPS:120\r\n"
+ "a=x-nv-ri.hidDeviceMask:0xffffffff;;a=x-nv-video[0].maxFPS:120\r\na=x-nv-aqos.someUnrelatedKnob:7\r\n"
  "m=video 0 RTP/AVP 96\r\nc=IN IP4 203.0.113.9\r\na=control:streamid=video/0\r\na=candidate:1 1 udp 1 203.0.113.9 49005 typ host\r\n";
 // Scripted RTSP server for the probe's channel.
 struct Server {
@@ -79,6 +79,8 @@ int main() {
     assert(logged("general.nativeRtcOnBundlePort=1")&&logged("general.rtcpOnSctp=1")&&logged("general.pingVersion=6")&&logged("video[0].maxFPS=120"));
     assert(logged("ri.hidDeviceMask=0xffffffff")&&logged("control=streamid=video/0")&&logged("sdp-line m=video 0 RTP/AVP 96"));
     assert(logged("general.icePasswordV2=<24 bytes>")&&logged("runtime.encryptionKey=<64 bytes>"));
+    // Only the transport/video keys are dumped; the rest is counted so the log cap is never hit.
+    assert(!logged("someUnrelatedKnob")&&logged("CLASSIC-RTSP sdp summary lines=")&&logged("omittedAttributes=2"));
     for(const auto& l:notes)assert(l.find("super-secret")==std::string::npos&&l.find("AA:BB:CC")==std::string::npos&&l.find("00112233")==std::string::npos&&l.find("abcd")==std::string::npos&&l.find("49005")==std::string::npos);
 
     // Probe end to end: ready seat -> OPTIONS, DESCRIBE, TEARDOWN, then DELETE.

@@ -142,6 +142,20 @@ bool sensitive(const std::string& name) {
         if(key.find(marker)!=std::string::npos)return true;
     return false;
 }
+// Only what SETUP/ANNOUNCE/the video path depend on; the other ~4000 DESCRIBE attributes are counted.
+static bool important(const std::string& name) {
+    const auto key=lower(name);
+    static const char* const exact[]={"general.nativertconbundleport","general.serverbundleport","general.rtcponsctp","general.rtcvideoonnativebundle",
+        "general.rtcaudioonnativebundle","general.rtcdatachannelonnativebundle","general.rtcmiconnativebundle","general.enableunifiedsocket",
+        "general.disableplay","general.pingversion","general.maxqosmessagessize","general.enablerecoverymode","general.rtspwebsocketperconnection",
+        "general.iceusernamefragmentv2","general.iceusernamefragment","general.icepasswordv2","general.iceusernamepwd","general.dtlsfingerprintv2",
+        "general.dtlsfingerprint","general.clientsupportsintrarefresh","ri.hiddevicemask","control","rtpmap","fmtp","vqos[0].bitstreamformat",
+        "vqos[0].dynamicstreamingmode","vqos[0].drc.enable","vqos[0].dfc.adjustresandfps"};
+    for(const char* e:exact)if(key==e)return true;
+    for(const char* prefix:{"video[0].","vqos[0].fec.","vqos[0].bllfec.","vqos[0].bw.","packetpacing.","runtime.","nv-video-qos"})
+        if(key.rfind(prefix,0)==0)return true;
+    return false;
+}
 void summarize(const std::string& sdp,Note note,void* context) {
     if(!note)return;
     std::vector<std::string> lines;
@@ -162,8 +176,9 @@ void summarize(const std::string& sdp,Note note,void* context) {
     char line[512];unsigned attributes=0;
     for(const auto& l:lines)if(l.rfind("a=",0)==0)++attributes;
     std::snprintf(line,sizeof(line),"CLASSIC-RTSP describe bytes=%zu lines=%zu attributes=%u",sdp.size(),lines.size(),attributes);note(context,line);
-    std::string packed;
-    auto flush=[&]{if(!packed.empty()){std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp%s",packed.c_str());note(context,line);packed.clear();}};
+    std::string packed;unsigned emitted=0,omitted=0;
+    constexpr unsigned maxLines=48;
+    auto flush=[&]{if(!packed.empty()){if(emitted++<maxLines){std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp%s",packed.c_str());note(context,line);}packed.clear();}};
     for(const auto& l:lines) {
         std::string entry;
         if(l.rfind("a=",0)==0) {
@@ -171,17 +186,19 @@ void summarize(const std::string& sdp,Note note,void* context) {
             std::string name=l.substr(2,colon==std::string::npos?std::string::npos:colon-2);
             std::string value=colon==std::string::npos?std::string():l.substr(colon+1);
             if(name.rfind("x-nv-",0)==0)name.erase(0,5);
+            if(!important(name)){++omitted;continue;}
             if(sensitive(name)||lower(name)=="candidate")value="<"+std::to_string(value.size())+" bytes>";
             if(value.size()>160)value=value.substr(0,160)+"...";
             entry=name+(colon==std::string::npos?"":"="+value);
-        } else if(l.rfind("m=",0)==0||l.rfind("c=",0)==0||l.rfind("s=",0)==0||l.rfind("v=",0)==0||l.rfind("t=",0)==0) {
+        } else if(l.rfind("m=",0)==0||l.rfind("c=",0)==0) {
             flush();
-            std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp-line %.400s",l.c_str());note(context,line);
+            if(emitted++<maxLines){std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp-line %.400s",l.c_str());note(context,line);}
             continue;
         } else continue;
         if(packed.size()+entry.size()+1>440)flush();
         packed+=" "+entry;
     }
     flush();
+    std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp summary lines=%u (cap %u) omittedAttributes=%u",emitted,maxLines,omitted);note(context,line);
 }
 }
