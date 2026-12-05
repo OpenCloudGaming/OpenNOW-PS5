@@ -35,8 +35,17 @@ struct Endpoint::Impl {
     std::deque<Bytes> inbox;std::vector<Bytes>* outbox=nullptr;
     std::uint64_t now=0,timerStart=0;std::uint32_t intermediate=0,final=0;
     State current=State::idle;int error=0;unsigned sent=0;bool ready=false;
+    std::uint8_t material[60]{};bool haveMaterial=false;
+    // TLS 1.2 master secret -> RFC 5705 exporter with the DTLS-SRTP label (as libpeer does).
+    static void exportKeys(void* p,mbedtls_ssl_key_export_type type,const unsigned char* secret,std::size_t secretSize,
+                           const unsigned char clientRandom[32],const unsigned char serverRandom[32],mbedtls_tls_prf_types prf) {
+        auto& self=*static_cast<Impl*>(p);
+        if(type!=MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET)return;
+        unsigned char randoms[64];std::memcpy(randoms,clientRandom,32);std::memcpy(randoms+32,serverRandom,32);
+        self.haveMaterial=mbedtls_ssl_tls_prf(prf,secret,secretSize,"EXTRACTOR-dtls_srtp",randoms,sizeof(randoms),self.material,sizeof(self.material))==0;
+    }
     Impl(){mbedtls_ssl_init(&ssl);mbedtls_ssl_config_init(&conf);mbedtls_x509_crt_init(&cert);mbedtls_pk_init(&key);mbedtls_ctr_drbg_init(&drbg);}
-    ~Impl(){mbedtls_ssl_free(&ssl);mbedtls_ssl_config_free(&conf);mbedtls_x509_crt_free(&cert);mbedtls_pk_free(&key);mbedtls_ctr_drbg_free(&drbg);}
+    ~Impl(){std::memset(material,0,sizeof(material));mbedtls_ssl_free(&ssl);mbedtls_ssl_config_free(&conf);mbedtls_x509_crt_free(&cert);mbedtls_pk_free(&key);mbedtls_ctr_drbg_free(&drbg);}
     static int send(void* p,const unsigned char* data,std::size_t size) {
         auto& self=*static_cast<Impl*>(p);
         if(!self.outbox)return MBEDTLS_ERR_SSL_WANT_WRITE;
@@ -113,6 +122,7 @@ bool Endpoint::init(bool client,std::string& fingerprint,std::string& error) {
 #endif
     if(int r=mbedtls_ssl_setup(&s.ssl,&s.conf))return fail("setup",r);
     mbedtls_ssl_set_bio(&s.ssl,&s,Impl::send,Impl::receive,nullptr);
+    mbedtls_ssl_set_export_keys_cb(&s.ssl,Impl::exportKeys,&s);
     mbedtls_ssl_set_timer_cb(&s.ssl,&s,Impl::setTimer,Impl::getTimer);
     mbedtls_ssl_set_mtu(&s.ssl,1200);
     s.current=State::handshake;return true;
@@ -140,6 +150,23 @@ std::string Endpoint::peerFingerprint() const {
 std::string Endpoint::cipher() const {
     if(impl->current!=State::connected)return {};
     const char* name=mbedtls_ssl_get_ciphersuite(&impl->ssl);return name?name:"";
+}
+bool Endpoint::srtpMaterial(std::uint8_t (&out)[60]) const {
+    if(impl->current!=State::connected||!impl->haveMaterial)return false;
+    std::memcpy(out,impl->material,60);return true;
+}
+unsigned Endpoint::srtpTagLength() const {
+#if defined(MBEDTLS_SSL_DTLS_SRTP)
+    if(impl->current!=State::connected)return 0;
+    mbedtls_dtls_srtp_info info;mbedtls_ssl_get_dtls_srtp_negotiation_result(&impl->ssl,&info);
+    switch(info.MBEDTLS_PRIVATE(chosen_dtls_srtp_profile)) {
+    case MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80:return 10;
+    case MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32:return 4;
+    default:return 0;
+    }
+#else
+    return 0;
+#endif
 }
 std::string Endpoint::srtpProfile() const {
 #if defined(MBEDTLS_SSL_DTLS_SRTP)

@@ -26,6 +26,10 @@ Bytes frameAck(std::uint32_t frame,std::optional<double> firstPacketMs,std::uint
 // enable_input(1,false), device descriptor, cursor capture, cursor tracking, window state 19,
 // system state 0, enable_input(1,true), haptics on: what upstream sends once input is ready.
 std::vector<Bytes> activationChain(std::uint64_t timestampUs);
+// Gamepad device descriptor (0x020d, the bitmap of connected pads) and the big-endian-length
+// remote input packet (length, LE type, body) that 0x0206 wraps.
+Bytes deviceDescriptor(std::uint64_t timestampUs,std::uint16_t bitmap);
+Bytes remoteInputPacket(std::uint32_t type,const Bytes& body);
 // input_protocol_version: the server's 0x020e version (records or a bare code).
 std::optional<std::uint16_t> inputProtocolVersion(const std::uint8_t*,std::size_t);
 // "0x020e/2 0x0110/52" (record codes and payload sizes) for the log; "raw first=.." when not records.

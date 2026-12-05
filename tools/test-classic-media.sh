@@ -26,8 +26,13 @@ for name in classic_sctp classic_control; do
     ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc "tests/${name}_test.cpp" "src/${name}.cpp" -o "build/host-tests/${name}-test"
     "build/host-tests/${name}-test"
 done
+${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc tests/classic_input_test.cpp src/classic_input.cpp src/classic_control.cpp -o build/host-tests/classic-input-test
+build/host-tests/classic-input-test
+${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc -I"$source/include" tests/classic_audio_test.cpp src/classic_audio.cpp src/classic_media.cpp src/classic_dtls.cpp \
+    src/random.cpp tests/host_entropy.cpp tests/classic_mbedtls_poll.cpp "$out/libmbedtls-host.a" -pthread -o build/host-tests/classic-audio-test
+build/host-tests/classic-audio-test
 ${CC:-cc} -std=c11 "${flags[@]}" -c src/vendor/cJSON.c -o build/host-tests/classic-cJSON.o
-classic=(tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp src/classic_stream.cpp src/classic_media.cpp src/classic_dtls.cpp src/classic_sctp.cpp src/classic_control.cpp tests/classic_mbedtls_poll.cpp
+classic=(tests/host_entropy.cpp src/random.cpp src/classic_probe.cpp src/classic_rtsp.cpp src/classic_stream.cpp src/classic_media.cpp src/classic_dtls.cpp src/classic_sctp.cpp src/classic_control.cpp src/classic_input.cpp src/classic_audio.cpp tests/classic_mbedtls_poll.cpp
          build/host-tests/classic-cJSON.o "$out/libmbedtls-host.a")
 for name in classic_probe classic_rtsp classic_stream; do
     ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror "${flags[@]}" -Isrc -I"$source/include" "tests/${name}_test.cpp" "${classic[@]}" -pthread -o "build/host-tests/$name-test"

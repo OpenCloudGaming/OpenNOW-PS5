@@ -13,6 +13,13 @@ std::uint32_t floatBits(float f){std::uint32_t u;std::memcpy(&u,&f,4);return u;}
 std::uint64_t doubleBits(double d){std::uint64_t u;std::memcpy(&u,&d,8);return u;}
 Bytes stateChange(std::uint16_t code,std::uint32_t state,std::uint32_t frame){Bytes p;append(p,0,4);append(p,state,4);append(p,frame,4);return command(code,p);}
 Bytes enableInput(std::uint32_t counter,bool enabled){Bytes p;append(p,0,4);append(p,counter,4);append(p,enabled?1:0,4);return command(0x020b,p);}
+Bytes hapticsState(bool enabled,std::uint64_t timestampUs) {
+    Bytes body=remoteInputPacket(13,Bytes{static_cast<std::uint8_t>(enabled?1:0),0});
+    body.resize((body.size()+8)/8*8+8,0); // one timestamp: input type 13 is not a key or absolute move
+    append(body,timestampUs,8);
+    return command(0x0206,remoteInputPacket(0x0e,body));
+}
+}
 Bytes deviceDescriptor(std::uint64_t timestampUs,std::uint16_t bitmap) {
     Bytes p{0x23};for(int i=7;i>=0;--i)p.push_back(static_cast<std::uint8_t>(timestampUs>>(8*i)));
     std::uint8_t body[]={0x22,0x0c,0x00,0x00,0x00,0x1a,0x00,0x00,0x00,0x02,0x00,0x14,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -25,13 +32,6 @@ Bytes remoteInputPacket(std::uint32_t type,const Bytes& body) {
     Bytes p;const std::uint32_t size=4+static_cast<std::uint32_t>(body.size());
     for(int i=3;i>=0;--i)p.push_back(static_cast<std::uint8_t>(size>>(8*i)));
     append(p,type,4);p.insert(p.end(),body.begin(),body.end());return p;
-}
-Bytes hapticsState(bool enabled,std::uint64_t timestampUs) {
-    Bytes body=remoteInputPacket(13,Bytes{static_cast<std::uint8_t>(enabled?1:0),0});
-    body.resize((body.size()+8)/8*8+8,0); // one timestamp: input type 13 is not a key or absolute move
-    append(body,timestampUs,8);
-    return command(0x0206,remoteInputPacket(0x0e,body));
-}
 }
 Bytes command(std::uint16_t code,const Bytes& payload) {
     Bytes b;append(b,code,2);append(b,payload.size(),2);b.insert(b.end(),payload.begin(),payload.end());return b;

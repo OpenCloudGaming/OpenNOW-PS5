@@ -33,6 +33,10 @@ public:
     std::string cipher() const;          // negotiated suite name once connected
     std::string srtpProfile() const;     // use_srtp profile name once connected (may be empty)
     unsigned records() const;            // records sent so far
+    // RFC 5764 4.2 keying material ("EXTRACTOR-dtls_srtp", 60 bytes: client key, server key,
+    // client salt, server salt for the AES-128 profiles) once connected; false otherwise.
+    bool srtpMaterial(std::uint8_t (&out)[60]) const;
+    unsigned srtpTagLength() const;      // 10 (HMAC_SHA1_80), 4 (_32), 0 when no profile was negotiated
     // Application data once connected (the SCTP association rides on this).
     bool write(const std::uint8_t*,std::size_t,std::vector<Bytes>& out);
     long read(std::uint8_t*,std::size_t,std::vector<Bytes>& out); // >0 bytes, 0 none, <0 closed/error
