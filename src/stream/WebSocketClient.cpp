@@ -372,9 +372,9 @@ void WebSocketClient::poll() {
             payload_len = static_cast<size_t>(big_len);
         }
 
-        if (payload_len > kMaximumSignalingPayloadBytes ||
+        if (payload_len > max_incoming_ ||
             payload_len > std::numeric_limits<size_t>::max() - header_size ||
-            (!control && payload_len > kMaximumSignalingPayloadBytes - fragmented_message_.size())) {
+            (!control && payload_len > max_incoming_ - fragmented_message_.size())) {
             last_error_ = "Incoming WebSocket frame is too large";
             close_transport();
             return;
@@ -446,7 +446,7 @@ void WebSocketClient::poll() {
         size_t rcvd = 0;
         CURLcode res = curl_easy_recv(curl_, temp, sizeof(temp), &rcvd);
         if (res == CURLE_OK && rcvd > 0) {
-            if (rx_buffer_.size() > kMaximumSignalingPayloadBytes + 14 - rcvd) {
+            if (rx_buffer_.size() > max_incoming_ + 14 - rcvd) {
                 last_error_ = "Incoming WebSocket buffer is too large";
                 close_transport();
                 return;

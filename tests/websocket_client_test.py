@@ -8,7 +8,11 @@ import time
 
 
 def frame(opcode, body):
-    return bytes((opcode, len(body))) + body
+    if len(body) < 126:
+        return bytes((opcode, len(body))) + body
+    if len(body) < 65536:
+        return bytes((opcode, 126)) + len(body).to_bytes(2, "big") + body
+    return bytes((opcode, 127)) + len(body).to_bytes(8, "big") + body
 
 
 def receive_exact(connection, length):
@@ -56,6 +60,20 @@ def serve(listener, failure):
                         f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode()
         connection.sendall(response[:17])
         time.sleep(0.01)
+        if failure == "large":
+            # 64-bit length frame, then a message fragmented over three 16-bit length frames.
+            connection.sendall(response[17:] + frame(0x81, b"d" * 200000) + frame(0x01, b"a" * 50000) +
+                               frame(0x00, b"b" * 50000) + frame(0x89, b"ping") + frame(0x80, b"c" * 50000))
+            while receive_frame(connection)[0] != 8:
+                pass
+            return
+        if failure == "too-large":
+            try:
+                connection.sendall(response[17:] + frame(0x81, b"x" * 70000))
+                time.sleep(0.5)
+            except OSError:
+                pass  # The client may drop the connection mid-frame.
+            return
         if failure:
             connection.sendall(response[17:])
             return
@@ -74,6 +92,8 @@ def serve(listener, failure):
 
 for failure, expected in (("http", "WebSocket upgrade rejected (HTTP 403)"),
                           ("challenge", "Invalid WebSocket accept challenge"),
+                          ("large", "large"),
+                          ("too-large", "too-large"),
                           (None, "success")):
     with socket.socket() as listener, concurrent.futures.ThreadPoolExecutor() as executor:
         listener.bind(("127.0.0.1", 0))

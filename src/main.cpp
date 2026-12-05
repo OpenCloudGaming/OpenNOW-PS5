@@ -244,12 +244,17 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
 void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
 // Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
-struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0;};
+struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0,messages=0;};
 bool classicRtspOpen(void* p,const char* url,const char* session,char* error,std::size_t size) {
-    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();s.frames=0;
+    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();s.frames=0;s.messages=0;
     s.ws=std::make_unique<WebSocketClient>(url);
     s.ws->set_custom_headers({std::string("x-nv-sessionid: ")+session,"content-length: 0"});
-    s.ws->set_on_message([&s](const std::string& message){if(s.inbox.size()<4*1024*1024)s.inbox+=message;});
+    // DESCRIBE exceeds the 64 KiB WebRTC signaling default; upstream nvst_rtsp.rs allows 4 MiB.
+    s.ws->set_max_incoming_message(4*1024*1024);
+    s.ws->set_on_message([&s](const std::string& message){
+        if(s.messages++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP message size=%zu",message.size());opennow_classic_note(line);}
+        if(s.inbox.size()<8*1024*1024)s.inbox+=message;
+    });
     s.ws->set_on_frame([&s](std::uint8_t opcode,std::size_t size,bool final){
         // Frame shape only (first 12): tells text/binary/ping framing apart if parsing fails.
         if(s.frames++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP frame opcode=%u size=%zu fin=%d",static_cast<unsigned>(opcode),size,final?1:0);opennow_classic_note(line);}
