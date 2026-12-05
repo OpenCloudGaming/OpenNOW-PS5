@@ -166,11 +166,12 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
     config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
     config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
+    config.bitrateKbps=probe.bitrateKbps>0?static_cast<unsigned>(probe.bitrateKbps):100000;
     config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;config.stallMs=env.stallMs;
     config.bundleIp=result.bundleIp;config.bundlePort=static_cast<std::uint16_t>(result.bundlePort);
     config.mediaIp=result.mediaIp;config.mediaPort=static_cast<std::uint16_t>(result.mediaPort);
-    note(env,"CLASSIC-PROBE stream start %ux%u@%u codec=%s bitDepth=%u limit=%ums bundle=%s:%d media=%s:%d",config.width,config.height,config.fps,
-         config.hevc?"HEVC":"H264",config.bitDepth,config.streamMs,result.bundleIp,result.bundlePort,result.mediaIp,result.mediaPort);
+    note(env,"CLASSIC-PROBE stream start %ux%u@%u codec=%s bitDepth=%u bitrate=%ukbps limit=%ums bundle=%s:%d media=%s:%d",config.width,config.height,config.fps,
+         config.hevc?"HEVC":"H264",config.bitDepth,config.bitrateKbps,config.streamMs,result.bundleIp,result.bundlePort,result.mediaIp,result.mediaPort);
     const auto outcome=stream::run(context,describe,config);
     result.rtspSetup=outcome.setup;result.rtspAnnounce=outcome.announce;result.rtspPlay=outcome.play;
     result.frames=outcome.frames;result.keyframes=outcome.keyframes;result.streamFps=outcome.fps;
@@ -268,7 +269,7 @@ bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& r
     if(!settings.hardware()){reason="classic streaming needs hardware decoding";return false;}
     // HDR is not carried on classic yet: Auto keeps the HDR profile on WebRTC, Classic streams it as SDR Main10.
     if(settings.hdr()&&settings.engine==StreamEngine::automatic){reason="HDR stays on WebRTC for now";return false;}
-    target.width=settings.width;target.height=settings.height;target.fps=settings.fps;
+    target.width=settings.width;target.height=settings.height;target.fps=settings.fps;target.bitrateKbps=settings.bitrate_kbps;
     target.hdr=false;target.tenBit=settings.tenBit();target.h264=!settings.tenBit();
     target.stream=target.play=true;
     return true;
@@ -366,8 +367,8 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     const int appId=std::atoi(game.id);
     if(!env.request||!allocationBase||!*allocationBase||appId<=0)FINISH("not started: missing endpoint or game");
     char subSession[37];if(!newUuid(subSession))FINISH("not started: no entropy");
-    note(env,"CLASSIC-PROBE start target=%dx%d@%d hdr=%d tenBit=%d hevcHint=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
-         target.width,target.height,target.fps,target.hdr,target.tenBit,target.hevcHint,appId);
+    note(env,"CLASSIC-PROBE start target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d hevcHint=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
+         target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit,target.hevcHint,appId);
     const std::string body=createBody(target,appId,game.title,game.owned,device,subSession);
     {
         // What actually went on the wire for HDR (the server echo may differ: see "echo" below).

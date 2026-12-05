@@ -16,7 +16,7 @@
 struct cJSON;
 namespace opennow::classic {
 struct ProbeTarget {
-    int width=3840,height=2160,fps=120;
+    int width=3840,height=2160,fps=120,bitrateKbps=100000;
     bool hdr=true,tenBit=true;
     bool hevcHint=false; // requestedStreamingFeatures.codec=2 (not in upstream's native body)
     bool h264=false;     // stream attempt: announce H.264 (bitStreamFormat 0, 8-bit) instead of HEVC

@@ -56,8 +56,8 @@ inline StreamSettings settingsFor(StreamProfile profile) {
  case StreamProfile::native_hdr120: return {3840,2160,120,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_hdr90: return {3840,2160,90,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_hdr60: return {3840,2160,60,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
- case StreamProfile::native_4k120: return {3840,2160,120,100000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
- case StreamProfile::native_4k90: return {3840,2160,90,100000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
+ case StreamProfile::native_4k120: return {3840,2160,120,100000,VideoMode::hevcMain10SdrHardware,QualityMode::original,NetworkPolicy::fixed};
+ case StreamProfile::native_4k90: return {3840,2160,90,100000,VideoMode::hevcMain10SdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_1080: return {1920,1080,60,75000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::smooth: return {1280,720,60,20000};
  case StreamProfile::experimental: return {1920,1080,60,75000};
@@ -84,8 +84,8 @@ inline const char* profileLabel(StreamProfile profile) {
  case StreamProfile::native_hdr120: return "4K120 HDR / HEVC / 100 MBPS";
  case StreamProfile::native_hdr90: return "4K90 HDR / HEVC / 100 MBPS";
  case StreamProfile::native_hdr60: return "4K60 HDR / HEVC / 100 MBPS";
- case StreamProfile::native_4k120: return "4K120 SDR / HARDWARE / 100 MBPS";
- case StreamProfile::native_4k90: return "4K90 SDR / HARDWARE / 100 MBPS";
+ case StreamProfile::native_4k120: return "4K120 SDR / HEVC / 100 MBPS";
+ case StreamProfile::native_4k90: return "4K90 SDR / HEVC / 100 MBPS";
  case StreamProfile::native_1080: return "1080P60 SDR / HARDWARE / 75 MBPS";
  case StreamProfile::smooth: return "SMOOTH 720P60 SDR / 20 MBPS";
  case StreamProfile::experimental: return "EXPERIMENTAL 1080P60 SDR / 75 MBPS";

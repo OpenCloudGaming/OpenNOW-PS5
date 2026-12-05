@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "classic_probe.hpp"
+#include "classic_media.hpp"
+#include <tuple>
 #include "vendor/cJSON.h"
 #include <cassert>
 #include <cstdio>
@@ -61,10 +63,26 @@ int main() {
     {
         // Production targets follow the stream settings and the engine choice.
         const char* why=nullptr;
-        auto sdr=opennow::settingsFor(opennow::StreamProfile::native_hdr120);sdr.mode=opennow::VideoMode::hevcMain10SdrHardware;
-        assert(classic::targetFor(sdr,t,why)&&!why&&t.width==3840&&t.height==2160&&t.fps==120&&!t.hdr&&t.tenBit&&!t.h264&&t.stream&&t.play);
+        auto sdr=opennow::settingsFor(opennow::StreamProfile::native_4k120);
+        assert(sdr.mode==opennow::VideoMode::hevcMain10SdrHardware&&opennow::settingsFor(opennow::StreamProfile::native_4k90).tenBit());
+        assert(classic::targetFor(sdr,t,why)&&!why&&t.width==3840&&t.height==2160&&t.fps==120&&t.bitrateKbps==100000&&!t.hdr&&t.tenBit&&!t.h264&&t.stream&&t.play);
         auto p1080=opennow::settingsFor(opennow::StreamProfile::native_1080);
-        assert(classic::targetFor(p1080,t,why)&&t.width==1920&&t.height==1080&&t.fps==60&&t.h264&&!t.tenBit);
+        assert(classic::targetFor(p1080,t,why)&&t.width==1920&&t.height==1080&&t.fps==60&&t.bitrateKbps==75000&&t.h264&&!t.tenBit);
+        // The chosen profile reaches the ANNOUNCE (resolution, fps, codec, bit depth, bitrate ceiling).
+        for(const auto& [settings,format,depth]:{std::tuple{p1080,0,8u},std::tuple{opennow::StreamSettings{2560,1440,120,25000,opennow::VideoMode::hevcMain10SdrHardware,
+                opennow::QualityMode::original,opennow::NetworkPolicy::fixed},1,10u}}) {
+            assert(classic::targetFor(settings,t,why));
+            classic::media::AnnounceParams params;
+            params.width=static_cast<unsigned>(t.width);params.height=static_cast<unsigned>(t.height);params.fps=static_cast<unsigned>(t.fps);
+            params.bitrateKbps=static_cast<unsigned>(t.bitrateKbps);params.bitStreamFormat=t.h264?0:1;params.bitDepth=t.h264?8:10;
+            const auto announce=classic::media::buildAnnounce(params);
+            auto has=[&](const std::string& line){return announce.find(line+"\r\n")!=std::string::npos;};
+            assert(params.bitStreamFormat==format&&params.bitDepth==depth);
+            assert(has("a=x-nv-video[0].clientViewportWd:"+std::to_string(t.width))&&has("a=x-nv-video[0].clientViewportHt:"+std::to_string(t.height)));
+            assert(has("a=x-nv-video[0].maxFPS:"+std::to_string(t.fps))&&has("a=x-nv-vqos[0].bitStreamFormat:"+std::to_string(format)));
+            assert(has("a=x-nv-vqos[0].bw.maximumBitrateKbps:"+std::to_string(t.bitrateKbps))&&has("a=x-nv-video[0].initialBitrateKbps:"+std::to_string(t.bitrateKbps)));
+            assert(has("a=x-nv-video[0].bitDepth:"+std::to_string(depth)));
+        }
         auto hdr=opennow::settingsFor(opennow::StreamProfile::native_hdr120);
         assert(!classic::targetFor(hdr,t,why)&&why);
         hdr.engine=opennow::StreamEngine::classic;

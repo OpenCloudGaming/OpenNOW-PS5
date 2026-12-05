@@ -517,7 +517,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mode==opennow::VideoMode::h264Software&&adjusted==2);
         draft=opennow::settingsFor(StreamProfile::native_4k120);
         press(PS5_PAD_BUTTON_RIGHT);
-        assert(draft.mode==opennow::VideoMode::h264Software&&draft.width==1920&&draft.height==1080&&draft.fps==60&&adjusted==2);
+        assert(draft.mode==opennow::VideoMode::h264Software&&draft.width==1920&&draft.height==1080&&draft.fps==60&&adjusted==3);
         assert(publishedDefaults==smooth&&command.load()==0);
         draft=opennow::settingsFor(StreamProfile::native_hdr120);
         press(PS5_PAD_BUTTON_OPTIONS);assert(command.load()==0);
