@@ -8,7 +8,8 @@
 // frame ACKs and QoS reports (classic_control), and input (classic_input). Audio arrives on
 // the bundle as DTLS-SRTP Opus (classic_audio) and goes to the sink. Without Session hooks the
 // attempt is the bounded probe; with them it is a playable session that ends when the user
-// quits, the server ends it or the video stops. No FEC repair or NACK yet.
+// quits, the server ends it or the video stops. Lost video data shards are repaired from the
+// Cauchy Reed-Solomon parity (FrameAssembler); no NACK.
 // Receiver reports go over SRTCP on the video socket, so the ANNOUNCE asks rtcpOnSctp:0
 // unless told to keep the server's value.
 #pragma once

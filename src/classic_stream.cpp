@@ -280,6 +280,10 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     // to 20 s for DTLS (wait_authenticated_transport) and only then sends PLAY; the receivers
     // keep running while PLAY is in flight. Everything below shares one pump.
     m::SrtpReceiver srtp(keys);m::FrameAssembler assembler(config.hevc);Reception reception;
+    // FEC shards span the announced packetSize plus the RTP header allowance (nvst.rs).
+    assembler.setShardLength(params.packetSize+16);m::Bytes rawPacket;
+    // Server session control: idle warning (0x0104/0x0105 seconds left) and termination (0x0109).
+    std::uint64_t idleWarnedAt=0;std::uint32_t idleSeconds=0;std::uint32_t terminationCode=0;char endReason[96]{};
     const bool sendReports=!params.rtcpOnSctp;
     const auto armed=now();const auto deadline=config.streamMs?armed+std::uint64_t(config.streamMs)*1000:std::numeric_limits<std::uint64_t>::max();
     std::uint64_t started=armed,lastVideoPing=0,lastBundlePing=0,lastReport=0,lastKeepalive=armed,lastStats=armed,firstFrameAt=0,lastFrameAt=0,lastPacketAt=0;
@@ -399,7 +403,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             for(const auto& e:encoded) {
                 const auto sid=in::sid(e.route);
                 const bool ok=sendControl(sid,e.bytes,t);
-                if(ok){++inputSent[e.type];++out.inputPackets;}
+                if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
                 if(++inputLogs<=8)log("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
             }
         }
@@ -439,8 +443,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 for(std::size_t at=0;data.size()-at>=4;) {
                     const unsigned code=data[at]|data[at+1]<<8;const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
                     if(code==0x010b){++out.rumble;if(++rumbleLogs<=5)log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu",out.rumble,message.sid,len);}
+                    if((code==0x0104||code==0x0105)&&len>=4) {
+                        idleSeconds=static_cast<std::uint32_t>(data[at+4]|data[at+5]<<8|data[at+6]<<16|static_cast<std::uint32_t>(data[at+7])<<24);
+                        idleWarnedAt=now();
+                        log("CLASSIC-STREAM %s warning: %u s left",code==0x0104?"idle":"session time",idleSeconds);
+                    }
                     if(code==0x0109&&!out.serverEnded) {
                         out.serverEnded=true;
+                        if(len>=4)terminationCode=static_cast<std::uint32_t>(data[at+4])<<24|data[at+5]<<16|data[at+6]<<8|data[at+7];
                         log("CLASSIC-PROBE stream server ended the session (0x0109 bytes=%zu wire=%02x%02x%02x%02x)",len,len>0?data[at+4]:0,len>1?data[at+5]:0,len>2?data[at+6]:0,len>3?data[at+7]:0);
                     }
                     at+=4+len;
@@ -591,7 +601,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 firstPacketAt.emplace(nv.frameIndex,arrived);
             }
             m::Frame frame;
-            if(!assembler.push(nv,index,payload.data(),payload.size(),frame))continue;
+            // FEC repair needs the whole decrypted packet: clear header + extension, then payload.
+            const bool sharded=nv.dataShards&&nv.repairPercent;
+            if(sharded){rawPacket.assign(d,d+header.payloadOffset);rawPacket.insert(rawPacket.end(),payload.begin(),payload.end());}
+            const auto repairedBefore=assembler.fecRepaired;
+            const bool completed=assembler.push(nv,index,payload.data(),payload.size(),frame,sharded?rawPacket.data():nullptr,sharded?rawPacket.size():0,header.payloadOffset);
+            if(assembler.fecRepaired!=repairedBefore&&assembler.fecBlocksRepaired<=5)
+                log("CLASSIC-STREAM fec repaired frame=%u block=%u shards=%u (total %u, failed %u)",nv.frameIndex,nv.block,assembler.fecRepaired-repairedBefore,assembler.fecRepaired,assembler.fecFailed);
+            if(!completed)continue;
             ++out.frames;if(frame.keyframe)++out.keyframes;
             if(!firstFrameAt)firstFrameAt=now();
             lastFrameAt=now();
@@ -694,14 +711,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             live.decodedFps=double(sink.decoded-liveDecoded)/seconds;live.presentedFps=double(sink.presented-livePresented)/seconds;
             live.kbps=static_cast<unsigned>(double(out.bytes-liveBytes)*8/1000/seconds);
             live.frames=out.frames;live.lostFrames=assembler.dropped+assembler.malformed+recovery.gaps;
-            live.rfi=recovery.rfiSent;live.idr=recovery.idrSent;live.audioChannels=sink.audioChannels;
+            live.fecRepaired=assembler.fecRepaired;live.rfi=recovery.rfiSent;live.idr=recovery.idrSent;live.audioChannels=sink.audioChannels;
             c.play.stats(c.play.context,live);
             liveFrames=out.frames;liveDecoded=sink.decoded;livePresented=sink.presented;liveBytes=out.bytes;lastLive=t2;
         }
         if(t2-lastStats>=5000000) {
             SinkStats sink;if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,sink);
-            log("CLASSIC-STREAM stats t=%llus playing=%d datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu dtls=%d in=%llu out=%llu decoded=%u presented=%u decodeError=%d",
-                (unsigned long long)((t2-armed)/1000000),playing,out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,
+            log("CLASSIC-STREAM stats t=%llus playing=%d datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u fecRepaired=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu dtls=%d in=%llu out=%llu decoded=%u presented=%u decodeError=%d",
+                (unsigned long long)((t2-armed)/1000000),playing,out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,assembler.fecRepaired,
                 assembler.dropped,assembler.malformed,reports,natt,out.stunOk,bundleIn,bundleStun,static_cast<int>(useDtls?endpoint.state():dtls::State::idle),bundleDtls,dtlsSent,
                 sink.decoded,sink.presented,sink.error);
             log("CLASSIC-STREAM recovery t=%llus sinkRejected=%llu withheld=%llu gaps=%llu pktJumps=%llu rtpLost=%lld keyframeNeeded=%d rfi=%llu idr=%llu recovered=I%llu/IR%llu/RPI%llu queue=%u peak=%u queueDrops=%u resets=%u decodeCalls=%u sctp=%d ch0=%d ch6=%d ctlIn=%llu qos=%llu acks=%llu",
@@ -758,9 +775,20 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         const auto t=now();
         if(t>=deadline)break;
         if(quit){stopReason="user quit";out.userQuit=true;break;}
-        if(out.serverEnded){stopReason="server ended the session";break;}
-        if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){stopReason="no video within the startup window";break;}
-        if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){stopReason="video stopped";break;}
+        if(out.serverEnded) {
+            // An idle warning shortly before means the seat timed out for inactivity.
+            if(idleWarnedAt&&t-idleWarnedAt<=(std::uint64_t(idleSeconds)+120)*1000000)
+                std::snprintf(endReason,sizeof(endReason),"the cloud ended the session after the idle timeout (no input)");
+            else if(terminationCode)std::snprintf(endReason,sizeof(endReason),"the cloud ended the session (code 0x%08x)",terminationCode);
+            else std::snprintf(endReason,sizeof(endReason),"the cloud ended the session");
+            stopReason=endReason;break;
+        }
+        if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){
+            std::snprintf(endReason,sizeof(endReason),"no video arrived within %u s of PLAY",config.startupMs/1000);stopReason=endReason;break;
+        }
+        if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){
+            std::snprintf(endReason,sizeof(endReason),"no video packets for %u s (connection lost)",config.stallMs/1000);stopReason=endReason;break;
+        }
         if(!pump()){stopReason="socket error";break;}
     }
     if(inputReadyNotified) {
@@ -780,6 +808,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     out.width=static_cast<unsigned>(out.sink.width);out.height=static_cast<unsigned>(out.sink.height);
     log("CLASSIC-PROBE stream end reason=\"%s\" after=%llums datagrams=%llu decrypted=%llu decryptFailed=%llu wrongSource=%llu stunOk=%llu stunInvalid=%llu rtcpIn=%llu noNv=%llu natt=%llu ice=%llu rr=%llu bundleIn=%llu bundleStun=%llu bundleDtls=%llu dtlsOut=%llu dtlsApp=%llu prePlay=%llu other=%llu",
         stopReason,(unsigned long long)(elapsed/1000),out.datagrams,out.decrypted,out.decryptFailed,wrongSource,out.stunOk,stunInvalid,rtcpIn,noNv,natt,ice,reports,bundleIn,bundleStun,bundleDtls,dtlsSent,bundleApp,prePlay,other);
+    log("CLASSIC-PROBE stream fec packets=%u repaired=%u blocks=%u failed=%u",assembler.fecPackets,assembler.fecRepaired,assembler.fecBlocksRepaired,assembler.fecFailed);
     log("CLASSIC-PROBE stream frames=%llu keyframes=%llu fps=%.1f bytes=%llu fecPackets=%u lostFrames=%u malformed=%u stale=%u sinkRejected=%llu decoded=%u presented=%u decoderDropped=%u idr=%u decodeError=%d decoded=%dx%d",
         out.frames,out.keyframes,out.fps,out.bytes,assembler.fecPackets,assembler.dropped,assembler.malformed,assembler.stale,sinkRejected,
         out.sink.decoded,out.sink.presented,out.sink.dropped,out.sink.idr,out.sink.error,out.sink.width,out.sink.height);

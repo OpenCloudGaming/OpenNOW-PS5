@@ -3,7 +3,7 @@
 // following upstream OpenNOW f9f59c83 native/opennow-streamer-transport nvst.rs and
 // native/opennow-streamer/src/nvst_rtsp*.rs: SETUP/ANNOUNCE helpers, the Mjolnir video
 // socket's STUN/NATT pings, SRTP AES-256-GCM (8-byte tag) with GFN's KDF labels, SRTCP
-// receiver reports, the 0x4753 NV video header and access-unit assembly (no FEC repair).
+// receiver reports, the 0x4753 NV video header and access-unit assembly with Cauchy Reed-Solomon FEC repair.
 // Pure and host-testable: no sockets, clocks or decoders here.
 #pragma once
 #include <array>
@@ -124,23 +124,48 @@ NvHeader parseNv(const std::array<std::uint8_t,16>& extension);
 bool stripFrameHeader(Bytes& frame,int& frameType);
 bool keyframe(const Bytes& accessUnit,bool hevc);
 struct Frame {std::uint32_t index=0;Bytes bytes;bool keyframe=false;int frameType=-1;unsigned packets=0;};
-// Collects data shards per frame and block (FEC shards are counted, not used), emits complete
-// frames in arrival order of completion, and gives up on frames that fall too far behind.
+
+// ---- Video FEC (nvst.rs reconstruct_nvst_cauchy_data) ----
+// GameStream's systematic Cauchy Reed-Solomon over GF(2^8) (polynomial 0x11d): parity row p
+// covers data shard d with 1/((parityShards+d) xor p). A shard is the whole decrypted RTP
+// packet (header, NV extension, payload) zero-padded to packetSize + 16.
+namespace fec {
+std::uint8_t multiply(std::uint8_t a,std::uint8_t b) noexcept;
+std::uint8_t coefficient(std::size_t dataIndex,std::size_t parityIndex,std::size_t parityShards) noexcept; // 0: invalid
+// Fills the missing data shards from present parity shards; false when not solvable.
+bool reconstruct(std::vector<std::optional<Bytes>>& shards,std::size_t dataShards,std::size_t parityShards,std::size_t shardLength);
+// Encoder side, for tests: parity shards of equal-length (padded) data shards.
+std::vector<Bytes> parity(const std::vector<Bytes>& data,std::size_t parityShards);
+}
+
+// Collects data shards per frame and block, repairs missing data shards from FEC parity when
+// the raw packets are given (setShardLength), emits complete frames in arrival order of
+// completion, and gives up on frames that fall too far behind.
 class FrameAssembler {
 public:
     explicit FrameAssembler(bool hevc,std::size_t maxBytes=8*1024*1024):hevc_(hevc),max_(maxBytes){}
-    // Returns true and fills out when this packet completed a frame.
-    bool push(const NvHeader&,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out);
+    // FEC shard length (announced packetSize + 16); 0 disables repair.
+    void setShardLength(std::size_t length) {shardLength_=length;}
+    // Returns true and fills out when this packet completed a frame. raw/rawSize: the whole
+    // decrypted RTP packet with the payload at payloadOffset (needed for FEC, else nullptr).
+    bool push(const NvHeader&,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
+              const std::uint8_t* raw=nullptr,std::size_t rawSize=0,std::size_t payloadOffset=0);
     unsigned fecPackets=0,dropped=0,malformed=0,stale=0,completed=0;
+    unsigned fecRepaired=0,fecBlocksRepaired=0,fecFailed=0;
 private:
-    struct Block {std::vector<Bytes> shards;std::vector<bool> have;unsigned count=0;};
+    struct Block {
+        std::vector<Bytes> shards;std::vector<bool> have;unsigned count=0;
+        std::vector<std::optional<Bytes>> raw;unsigned rawCount=0,parity=0,triedAt=0;std::size_t payloadOffset=0;
+    };
     struct Pending {
         std::map<unsigned,Block> blocks;std::map<std::uint64_t,Bytes> bySequence;
         bool start=false,end=false,sharded=false;std::uint8_t lastBlock=0;std::uint64_t first=0,last=0;
         std::size_t bytes=0;unsigned packets=0;
     };
     bool complete(const Pending&) const;
-    bool hevc_;std::size_t max_;
+    void repair(Pending& f,Block& block,unsigned blockIndex);
+    bool emit(std::uint32_t frameIndex,Frame& out);
+    bool hevc_;std::size_t max_,shardLength_=0;
     std::map<std::uint32_t,Pending> pending_;
     std::optional<std::uint32_t> newest_,lastEmitted_;
 };

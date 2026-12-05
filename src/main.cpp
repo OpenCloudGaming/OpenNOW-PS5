@@ -484,9 +484,9 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
 }
 void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
     char line[sizeof(publishedStats)];
-    std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch \xC2\xB7 RTT n/a",
+    std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 FEC %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch \xC2\xB7 RTT n/a",
         s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
-        s.lostFrames,s.rfi,s.idr,s.audioChannels);
+        s.lostFrames,s.fecRepaired,s.rfi,s.idr,s.audioChannels);
     pthread_mutex_lock(&viewMutex);std::memcpy(publishedStats,line,sizeof(line));pthread_mutex_unlock(&viewMutex);
 }
 void classicProgress(void*,const char* line) {

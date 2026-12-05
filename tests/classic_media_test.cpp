@@ -135,6 +135,48 @@ int main() {
         assert(assembler.push(parseNv(nv(21,8,0x03,0,0,0,0,0)),201,ext.data()+12,ext.size()-12,frame));
         assert(frame.index==8&&frame.bytes==Bytes(delta.begin(),delta.begin()+6)&&!frame.keyframe&&frame.frameType==2);
     }
+    // FEC (nvst.rs Cauchy Reed-Solomon): a lost data shard comes back from parity.
+    {
+        // Two of four data shards missing, two parity shards present.
+        std::vector<Bytes> data={Bytes(24,1),Bytes(24,2),Bytes(24,3),Bytes(24,4)};
+        for(std::size_t i=0;i<data.size();++i)for(std::size_t j=0;j<24;++j)data[i][j]=static_cast<std::uint8_t>(i*31+j*7+1);
+        const auto parity=fec::parity(data,2);
+        std::vector<std::optional<Bytes>> shards{data[0],std::nullopt,data[2],std::nullopt,parity[0],parity[1]};
+        assert(fec::reconstruct(shards,4,2,24)&&*shards[1]==data[1]&&*shards[3]==data[3]);
+        std::vector<std::optional<Bytes>> short1{data[0],std::nullopt,std::nullopt,std::nullopt,parity[0],parity[1]};
+        assert(!fec::reconstruct(short1,4,2,24));
+        assert(fec::multiply(0x80,2)==0x1d&&fec::coefficient(0,0,2)!=0);
+    }
+    {
+        FrameAssembler assembler(true);Frame frame;
+        constexpr std::size_t payloadBytes=20,offset=12+4+16,shardLength=offset+payloadBytes;
+        assembler.setShardLength(shardLength);
+        const Bytes au={0,0,0,1,0x40,0x01,0xaa,0xab,0xac,0xad,0,0,1,0x26,0x01,0xbb,0xcc,0xcd,0xce,0xcf,0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb};
+        Bytes whole={0x01,8,0,1,0x10,0x20,0x30,0x40};whole.insert(whole.end(),au.begin(),au.end());
+        assert(whole.size()==40);
+        // Three data shards; the middle (full-size) one is lost and repaired from parity.
+        auto packet=[&](unsigned shard,std::uint8_t flags,const Bytes& payload){
+            Bytes p={0x90,96,0,static_cast<std::uint8_t>(50+shard),0,0,0,1,0,0,0,9,0xbe,0xde,0,4};
+            const auto e=nv(40+shard,30,flags,0,0,shard,3,50);p.insert(p.end(),e.begin(),e.end());
+            p.insert(p.end(),payload.begin(),payload.end());p.resize(shardLength,0);return p;
+        };
+        const Bytes p0(whole.begin(),whole.begin()+20),p1(whole.begin()+20,whole.end()),p2={0,0,1,0x26,0x01,0xee};
+        const std::vector<Bytes> data={packet(0,0x05,p0),packet(1,0x01,p1),packet(2,0x03,p2)};
+        auto parity=fec::parity(data,2);
+        // Parity packets carry their own RTP envelope and NV coordinates (packet and frame
+        // index, block byte, FEC word); the flags bytes and the payload are parity.
+        for(unsigned i=0;i<2;++i) {
+            Bytes envelope={0x90,96,0,static_cast<std::uint8_t>(53+i),0,0,0,1,0,0,0,9,0xbe,0xde,0,4};
+            std::copy(envelope.begin(),envelope.end(),parity[i].begin());
+            const auto e=nv(43+i,30,0x01,0,0,3+i,3,50);
+            std::copy(e.begin(),e.begin()+8,parity[i].begin()+16);parity[i][16+11]=e[11];std::copy(e.begin()+12,e.end(),parity[i].begin()+28);
+        }
+        assert(!assembler.push(parseNv(nv(40,30,0x05,0,0,0,3,50)),500,p0.data(),p0.size(),frame,data[0].data(),data[0].size(),offset));
+        assert(!assembler.push(parseNv(nv(42,30,0x03,0,0,2,3,50)),502,p2.data(),p2.size(),frame,data[2].data(),data[2].size(),offset));
+        assert(assembler.push(parseNv(nv(43,30,0x01,0,0,3,3,50)),503,parity[0].data()+offset,payloadBytes,frame,parity[0].data(),parity[0].size(),offset));
+        Bytes expected=au;expected.insert(expected.end(),p2.begin(),p2.end());
+        assert(frame.index==30&&frame.bytes==expected&&assembler.fecRepaired==1&&assembler.fecBlocksRepaired==1&&assembler.fecPackets==1);
+    }
     Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
     assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
     std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation and frame assembly passed");

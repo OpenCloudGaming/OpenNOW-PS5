@@ -621,6 +621,106 @@ bool keyframe(const Bytes& b,bool hevc) {
     }
     return false;
 }
+namespace fec {
+namespace {
+struct Tables {
+    std::uint8_t exp[512]{},log[256]{};
+    Tables() {
+        unsigned v=1;
+        for(unsigned i=0;i<255;++i){exp[i]=static_cast<std::uint8_t>(v);log[v]=static_cast<std::uint8_t>(i);v<<=1;if(v&0x100)v^=0x11d;}
+        for(unsigned i=255;i<512;++i)exp[i]=exp[i-255];
+    }
+};
+const Tables& tables() {static const Tables t;return t;}
+std::uint8_t inverse(std::uint8_t v) {return v?tables().exp[255-tables().log[v]]:0;}
+void axpy(std::uint8_t* d,const std::uint8_t* s,std::size_t n,std::uint8_t c) {
+    if(!c)return;
+    if(c==1){for(std::size_t i=0;i<n;++i)d[i]^=s[i];return;}
+    for(std::size_t i=0;i<n;++i)d[i]^=multiply(c,s[i]);
+}
+void scale(std::uint8_t* d,std::size_t n,std::uint8_t c) {if(c!=1)for(std::size_t i=0;i<n;++i)d[i]=multiply(d[i],c);}
+}
+std::uint8_t multiply(std::uint8_t a,std::uint8_t b) noexcept {
+    if(!a||!b)return 0;
+    const auto& t=tables();return t.exp[t.log[a]+t.log[b]];
+}
+std::uint8_t coefficient(std::size_t d,std::size_t p,std::size_t parityShards) noexcept {
+    const std::size_t x=parityShards+d;
+    if(x>255||p>255)return 0;
+    return inverse(static_cast<std::uint8_t>(x^p));
+}
+bool reconstruct(std::vector<std::optional<Bytes>>& shards,std::size_t data,std::size_t parity,std::size_t length) {
+    if(!data||!parity||data+parity>255||shards.size()!=data+parity||!length)return false;
+    std::vector<std::size_t> missing,rows;
+    for(std::size_t i=0;i<data;++i)if(!shards[i])missing.push_back(i);
+    if(missing.empty())return true;
+    for(std::size_t p=0;p<parity&&rows.size()<missing.size();++p)if(shards[data+p])rows.push_back(p);
+    if(rows.size()!=missing.size())return false;
+    const std::size_t n=missing.size();
+    std::vector<std::vector<std::uint8_t>> matrix(n,std::vector<std::uint8_t>(n));
+    std::vector<Bytes> recovered(n);
+    for(std::size_t r=0;r<n;++r) {
+        for(std::size_t c=0;c<n;++c)if(!(matrix[r][c]=coefficient(missing[c],rows[r],parity)))return false;
+        recovered[r]=*shards[data+rows[r]];recovered[r].resize(length,0);
+        // Remove the known data shards' contribution from this parity row.
+        for(std::size_t d=0;d<data;++d) {
+            if(!shards[d])continue;
+            const auto c=coefficient(d,rows[r],parity);if(!c)return false;
+            axpy(recovered[r].data(),shards[d]->data(),std::min(shards[d]->size(),length),c);
+        }
+    }
+    for(std::size_t col=0;col<n;++col) {
+        std::size_t pivot=col;while(pivot<n&&!matrix[pivot][col])++pivot;
+        if(pivot==n)return false;
+        std::swap(matrix[col],matrix[pivot]);std::swap(recovered[col],recovered[pivot]);
+        const auto inv=inverse(matrix[col][col]);
+        scale(matrix[col].data()+col,n-col,inv);scale(recovered[col].data(),length,inv);
+        for(std::size_t r=0;r<n;++r) {
+            if(r==col||!matrix[r][col])continue;
+            const auto c=matrix[r][col];
+            axpy(matrix[r].data()+col,matrix[col].data()+col,n-col,c);
+            axpy(recovered[r].data(),recovered[col].data(),length,c);
+        }
+    }
+    for(std::size_t i=0;i<n;++i)shards[missing[i]]=std::move(recovered[i]);
+    return true;
+}
+std::vector<Bytes> parity(const std::vector<Bytes>& data,std::size_t parityShards) {
+    std::size_t length=0;for(const auto& d:data)length=std::max(length,d.size());
+    std::vector<Bytes> out(parityShards,Bytes(length,0));
+    for(std::size_t p=0;p<parityShards;++p)for(std::size_t d=0;d<data.size();++d)axpy(out[p].data(),data[d].data(),data[d].size(),coefficient(d,p,parityShards));
+    return out;
+}
+}
+void FrameAssembler::repair(Pending& f,Block& block,unsigned blockIndex) {
+    const std::size_t data=block.shards.size();
+    if(!shardLength_||block.count>=data||block.rawCount<data||block.triedAt==block.rawCount)return;
+    block.triedAt=block.rawCount;
+    for(const auto& raw:block.raw)if(raw&&raw->size()>shardLength_){++fecFailed;return;}
+    // The RTP envelope of any received shard is the template for the recovered packets.
+    const Bytes* tmpl=nullptr;for(const auto& raw:block.raw)if(raw){tmpl=&*raw;break;}
+    const std::size_t offset=block.payloadOffset;
+    if(!tmpl||offset<16||offset>shardLength_){++fecFailed;return;}
+    auto shards=block.raw;
+    if(!fec::reconstruct(shards,data,block.parity,shardLength_)){++fecFailed;return;}
+    unsigned repaired=0;
+    for(std::size_t i=0;i<data;++i) {
+        if(block.have[i])continue;
+        auto& bytes=*shards[i];
+        // nvst.rs FecBlock::finish: the envelope, frame index and block coordinates of a
+        // recovered packet are not FEC output (they come from the block); the NV flags and the
+        // payload are.
+        const std::uint8_t flags=bytes[offset-16+8]&0x0f;
+        if(flags&~0x07){++fecFailed;return;}
+        block.shards[i].assign(bytes.begin()+static_cast<std::ptrdiff_t>(offset),bytes.end());
+        block.have[i]=true;++block.count;++repaired;
+        f.bytes+=block.shards[i].size();
+        // A repaired first/last packet carries the frame boundaries.
+        if((flags&0x04)&&blockIndex==0)f.start=true;
+        if((flags&0x02)&&blockIndex==f.lastBlock)f.end=true;
+    }
+    fecRepaired+=repaired;++fecBlocksRepaired;
+}
 bool FrameAssembler::complete(const Pending& f) const {
     if(!f.start||!f.end)return false;
     if(f.sharded) {
@@ -629,9 +729,30 @@ bool FrameAssembler::complete(const Pending& f) const {
     }
     return f.last>=f.first&&f.bySequence.size()==f.last-f.first+1;
 }
-bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out) {
-    if(h.fec){++fecPackets;return false;}
-    if(lastEmitted_&&static_cast<std::int32_t>(h.frameIndex-*lastEmitted_)<=0){++stale;return false;}
+bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
+                          const std::uint8_t* raw,std::size_t rawSize,std::size_t payloadOffset) {
+    if(h.fec)++fecPackets;
+    if(lastEmitted_&&static_cast<std::int32_t>(h.frameIndex-*lastEmitted_)<=0){if(!h.fec)++stale;return false;}
+    const bool keepRaw=shardLength_&&raw&&rawSize&&payloadOffset<=rawSize&&h.dataShards&&h.repairPercent;
+    if(h.fec) {
+        // Parity: kept for repair only, never part of the frame bytes.
+        if(!keepRaw)return false;
+        const auto found=pending_.find(h.frameIndex);
+        if(found==pending_.end()&&pending_.size()>=16)return false;
+        auto& f=pending_[h.frameIndex];
+        auto& block=f.blocks[h.block];
+        if(block.shards.empty()){block.shards.resize(h.dataShards);block.have.assign(h.dataShards,false);}
+        const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
+        if(block.shards.size()!=h.dataShards||!parity||h.shard>=h.dataShards+parity)return false;
+        if(block.raw.empty()){block.raw.resize(h.dataShards+parity);block.parity=parity;}
+        if(block.parity!=parity)return false;
+        auto& slot=block.raw[h.shard];
+        if(!slot){slot=Bytes(raw,raw+rawSize);++block.rawCount;block.payloadOffset=payloadOffset;}
+        f.lastBlock=std::max(f.lastBlock,h.lastBlock);
+        repair(f,block,h.block);
+        if(!f.packets||!complete(f))return false;
+        return emit(h.frameIndex,out);
+    }
     if(!newest_||static_cast<std::int32_t>(h.frameIndex-*newest_)>0)newest_=h.frameIndex;
     auto& f=pending_[h.frameIndex];
     if(f.bytes+size>max_){++malformed;pending_.erase(h.frameIndex);return false;}
@@ -646,16 +767,26 @@ bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::ui
         if(block.shards.empty()){block.shards.resize(h.dataShards);block.have.assign(h.dataShards,false);}
         if(block.shards.size()!=h.dataShards){++malformed;return false;}
         if(!block.have[h.shard]){block.have[h.shard]=true;++block.count;block.shards[h.shard].assign(payload,payload+size);}
+        if(keepRaw) {
+            const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
+            if(block.raw.empty()){block.raw.resize(h.dataShards+parity);block.parity=parity;}
+            if(block.parity==parity&&h.shard<block.raw.size()&&!block.raw[h.shard]){block.raw[h.shard]=Bytes(raw,raw+rawSize);++block.rawCount;block.payloadOffset=payloadOffset;}
+            repair(f,block,h.block);
+        }
     } else f.bySequence[sequence].assign(payload,payload+size);
     if(!complete(f))return false;
-    Frame frame;frame.index=h.frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
+    return emit(h.frameIndex,out);
+}
+bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
+    auto& f=pending_[frameIndex];
+    Frame frame;frame.index=frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
     if(f.sharded){for(auto& [index,block]:f.blocks)for(auto& shard:block.shards)frame.bytes.insert(frame.bytes.end(),shard.begin(),shard.end());}
     else for(auto& [s,data]:f.bySequence)frame.bytes.insert(frame.bytes.end(),data.begin(),data.end());
     // Older frames still pending can no longer be presented in order: count them as lost.
     for(auto it=pending_.begin();it!=pending_.end();) {
-        if(static_cast<std::int32_t>(it->first-h.frameIndex)<=0){if(it->first!=h.frameIndex)++dropped;it=pending_.erase(it);}else ++it;
+        if(static_cast<std::int32_t>(it->first-frameIndex)<=0){if(it->first!=frameIndex)++dropped;it=pending_.erase(it);}else ++it;
     }
-    lastEmitted_=h.frameIndex;
+    lastEmitted_=frameIndex;
     while(pending_.size()>16){pending_.erase(pending_.begin());++dropped;}
     if(!stripFrameHeader(frame.bytes,frame.frameType)){++malformed;return false;}
     // strip_trailing_access_unit_delimiter
