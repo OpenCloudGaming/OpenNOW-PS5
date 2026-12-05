@@ -29,7 +29,8 @@ int take(std::string& buffer,Response& out);
 using Note=void(*)(void*,const char*);
 // Logs the DESCRIBE SDP shape and attributes. Values of credential-like attributes
 // (ICE user/password, fingerprints, keys, ping payloads) are replaced by their length.
-void summarize(const std::string& sdp,Note note,void* context);
+// detail=false: the size line only (production logs); true adds the filtered attribute lines.
+void summarize(const std::string& sdp,Note note,void* context,bool detail=true);
 bool sensitive(const std::string& name);
 // Printable, escaped (\r \n \xNN) prefix of raw channel bytes, at most limit characters,
 // with credential-like header/attribute values and candidates redacted.

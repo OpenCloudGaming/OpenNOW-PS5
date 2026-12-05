@@ -156,7 +156,7 @@ static bool important(const std::string& name) {
         if(key.rfind(prefix,0)==0)return true;
     return false;
 }
-void summarize(const std::string& sdp,Note note,void* context) {
+void summarize(const std::string& sdp,Note note,void* context,bool detail) {
     if(!note)return;
     std::vector<std::string> lines;
     std::size_t at=0;
@@ -176,6 +176,7 @@ void summarize(const std::string& sdp,Note note,void* context) {
     char line[512];unsigned attributes=0;
     for(const auto& l:lines)if(l.rfind("a=",0)==0)++attributes;
     std::snprintf(line,sizeof(line),"CLASSIC-RTSP describe bytes=%zu lines=%zu attributes=%u",sdp.size(),lines.size(),attributes);note(context,line);
+    if(!detail)return;
     std::string packed;unsigned emitted=0,omitted=0;
     constexpr unsigned maxLines=48;
     auto flush=[&]{if(!packed.empty()){if(emitted++<maxLines){std::snprintf(line,sizeof(line),"CLASSIC-RTSP sdp%s",packed.c_str());note(context,line);}packed.clear();}};

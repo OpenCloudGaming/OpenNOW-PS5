@@ -58,6 +58,7 @@ int sceSystemServiceParamGetInt(int,int*);
 void opennow_media_note(const char*);
 void opennow_classic_note(const char*);
 void opennow_media_mirror_classic(int);
+void opennow_classic_log_begin();
 #ifndef OPENNOW_HOST_PREVIEW
 int ps5_socket_close(int);
 int ps5_socket_poll(struct pollfd*,nfds_t,int);
@@ -262,6 +263,12 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
 }
 #endif
 void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
+// Per-message RTSP, SDP and per-packet traces in classic-stream.log: debug builds only.
+#ifdef OPENNOW_CLASSIC_DEBUG
+constexpr bool classicVerbose=true;
+#else
+constexpr bool classicVerbose=false;
+#endif
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
 // Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
 struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0,messages=0;};
@@ -272,12 +279,12 @@ bool classicRtspOpen(void* p,const char* url,const char* session,char* error,std
     // DESCRIBE exceeds the 64 KiB WebRTC signaling default; upstream nvst_rtsp.rs allows 4 MiB.
     s.ws->set_max_incoming_message(4*1024*1024);
     s.ws->set_on_message([&s](const std::string& message){
-        if(s.messages++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP message size=%zu",message.size());opennow_classic_note(line);}
+        if(classicVerbose&&s.messages++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP message size=%zu",message.size());opennow_classic_note(line);}
         if(s.inbox.size()<8*1024*1024)s.inbox+=message;
     });
     s.ws->set_on_frame([&s](std::uint8_t opcode,std::size_t size,bool final){
         // Frame shape only (first 12): tells text/binary/ping framing apart if parsing fails.
-        if(s.frames++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP frame opcode=%u size=%zu fin=%d",static_cast<unsigned>(opcode),size,final?1:0);opennow_classic_note(line);}
+        if(classicVerbose&&s.frames++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP frame opcode=%u size=%zu fin=%d",static_cast<unsigned>(opcode),size,final?1:0);opennow_classic_note(line);}
     });
     if(s.ws->connect()){opennow_classic_note("CLASSIC-RTSP websocket upgraded");return true;}
     std::snprintf(error,size,"%s",s.ws->get_last_error().c_str());s.ws.reset();return false;
@@ -417,7 +424,7 @@ bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fp
     const opennow::StreamSettings settings{static_cast<int>(width),static_cast<int>(height),static_cast<int>(fps),100000,
         hevc?VideoMode::hevcMain10SdrHardware:VideoMode::h264Hardware,opennow::QualityMode::original,opennow::NetworkPolicy::fixed};
     const bool qualified=acceptSettings(settings);
-    // Decoder notes (NATIVE decode rc/error, HEVC SPS, VIDEO units) also go to classic-probe.log.
+    // Decoder notes (NATIVE decode rc/error, HEVC SPS, VIDEO units) also go to classic-stream.log.
     opennow_media_mirror_classic(1);
     const bool started=qualified&&media.start(settings,2);
     char line[160];std::snprintf(line,sizeof(line),"CLASSIC-PROBE stream decoder qualified=%d started=%d mode=%s %ux%u@%u",
@@ -786,6 +793,14 @@ void* worker(void*) {
                 if(static_cast<unsigned>(request.index)<entries.count) {
                     rejectedGame=entries.games[request.index];
                     const bool play=probeTarget.play;
+                    opennow_classic_log_begin();
+                    {
+                        char line[200];
+                        std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s bitrate=%dkbps audio=%uch%s",
+                            opennow::ui::engineName(chosen->engine),probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.h264?"h264":probeTarget.tenBit?"hevc-main10":"hevc",
+                            probeTarget.bitrateKbps,probeTarget.audioChannels,classicDebug?" (debug probe)":"");
+                        opennow_classic_note(line);
+                    }
                     pthread_mutex_lock(&viewMutex);
                     publishedCloud.state=CloudState::starting;publishedCloud.current=rejectedGame;publishedCloud.launchError=false;
                     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s: asking NVIDIA for %dx%d@%d...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps);
@@ -795,7 +810,7 @@ void* worker(void*) {
                     if(cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
                         opennow::classic::Environment env;
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
-                        env.note=classicProbeNote;env.sleep=classicProbeSleep;
+                        env.note=classicProbeNote;env.sleep=classicProbeSleep;env.verbose=classicVerbose;
                         ClassicRtspSocket rtspSocket;
                         env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose,classicRtspPing};
                         ClassicPlay classicPlay;
@@ -828,7 +843,11 @@ void* worker(void*) {
                     } else if(ran&&result.firstFrame()&&play) {
                         // The game was on screen: show it as an ended stream, not a failed launch.
                         std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
-                    } else std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
+                        char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
+                    } else {
+                        std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
+                        char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started: %.180s",why);opennow_classic_note(line);
+                    }
                 }
                 probed=!*fallback;
             }

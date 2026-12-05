@@ -161,7 +161,7 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     context.target=target;context.common=common;context.session=session;
     context.udp=env.udp;context.sink=env.sink;if(env.level>=4)context.play=env.session;
     context.clock=env.clock?env.clock:steadyMicros;context.clockContext=env.clockContext;
-    context.note=env.note;context.noteContext=env.noteContext;
+    context.note=env.note;context.noteContext=env.noteContext;context.verbose=env.verbose;
     stream::Config config;
     config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
     config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
@@ -249,7 +249,7 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
             std::string session=describe.header("Session");
             if(const auto semi=session.find(';');semi!=std::string::npos)session.resize(semi);
             note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
-            rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env));
+            rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env),env.verbose);
             if(env.level>=3&&!session.empty()&&describe.status==200)streamAttempt(env,exchangeTo,target,common,session,describe.body,probe,result,buffer,idle);
             if(!session.empty()) {
                 auto teardown=common;teardown.emplace_back("Session",session);

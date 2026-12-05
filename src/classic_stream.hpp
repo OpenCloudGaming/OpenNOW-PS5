@@ -102,6 +102,7 @@ struct Context {
     std::string target;rtsp::Headers common;std::string session;
     Udp udp;Sink sink;Session play;Clock clock=nullptr;void* clockContext=nullptr;
     Note note=nullptr;void* noteContext=nullptr;
+    bool verbose=false; // per-packet / per-message traces (debug builds)
 };
 // Runs SETUP/ANNOUNCE/PLAY and the bounded receive loop. The caller sends TEARDOWN and
 // releases the CloudMatch seat on every path.

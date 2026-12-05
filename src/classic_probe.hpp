@@ -84,6 +84,8 @@ struct Environment {
     bool (*cancelled)(void*)=nullptr;void* cancelContext=nullptr;
     // Optional: a short status line for the UI ("queue position 12").
     void (*progress)(void*,const char*)=nullptr;void* progressContext=nullptr;
+    // Debug builds (OPENNOW_CLASSIC_DEBUG): the DESCRIBE attribute dump and per-packet traces.
+    bool verbose=false;
 };
 // Logs the granted profile and connection descriptors of one CloudMatch session object.
 // Never logs the session ID, tokens or query strings.

@@ -31,6 +31,13 @@ struct Log {
         if(!c.note)return;char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
     }
 };
+// Per-packet and per-message lines: debug builds only (Context::verbose).
+struct Trace {
+    const Context& c;
+    void operator()(const char* format,...) const __attribute__((format(printf,2,3))) {
+        if(!c.note||!c.verbose)return;char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
+    }
+};
 bool ipv4(const std::string& text,std::uint32_t& out) {
     unsigned a,b,c,d;char tail;
     if(std::sscanf(text.c_str(),"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)!=4||a>255||b>255||c>255||d>255)return false;
@@ -124,7 +131,7 @@ struct Reception {
 };
 }
 Outcome run(const Context& c,const std::string& describe,const Config& config) {
-    Outcome out;const Log log{c};
+    Outcome out;const Log log{c};const Trace trace{c};
 #define STOP(...) do{std::snprintf(out.message,sizeof(out.message),__VA_ARGS__);std::snprintf(out.reason,sizeof(out.reason),"%s",out.message);log("CLASSIC-PROBE stream stop: %s",out.message);return out;}while(0)
     if(!c.exchange||!c.udp.open||!c.udp.send||!c.udp.receive||!c.udp.close||!c.udp.port||!c.clock)STOP("stream attempt not wired");
     const auto now=[&]{return c.clock(c.clockContext);};
@@ -345,7 +352,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     }
     auto flushDtls=[&]{
         for(const auto& r:records)for(const auto target:bundleTargets())if(c.udp.send(c.udp.context,sockets.bundle,r.data(),r.size(),bundlePeer,target)){
-            if(++dtlsSent<=6)log("CLASSIC-STREAM bundle DTLS out #%llu to :%u bytes=%zu type=%u",dtlsSent,target,r.size(),static_cast<unsigned>(r[0]));
+            if(++dtlsSent<=6)trace("CLASSIC-STREAM bundle DTLS out #%llu to :%u bytes=%zu type=%u",dtlsSent,target,r.size(),static_cast<unsigned>(r[0]));
         }
         records.clear();
     };
@@ -372,7 +379,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             std::uint8_t app[2048];
             for(int i=0;i<32;++i) {
                 const long n=endpoint.read(app,sizeof(app),records);if(n<=0)break;
-                if(++bundleApp<=4)log("CLASSIC-STREAM bundle DTLS application data #%llu bytes=%ld first=%02x",bundleApp,n,app[0]);
+                if(++bundleApp<=4)trace("CLASSIC-STREAM bundle DTLS application data #%llu bytes=%ld first=%02x",bundleApp,n,app[0]);
                 association.input(app,static_cast<std::size_t>(n),t/1000,sctpOut);
             }
             flushDtls();
@@ -404,7 +411,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 const auto sid=in::sid(e.route);
                 const bool ok=sendControl(sid,e.bytes,t);
                 if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
-                if(++inputLogs<=8)log("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
+                if(++inputLogs<=8)trace("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
             }
         }
     };
@@ -438,7 +445,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
                 ++controlCodes[static_cast<unsigned>(data[at]|data[at+1]<<8)];at+=4+len;
             }
-            if(controlIn<=40)log("CLASSIC-STREAM control in #%llu sid=%u label=%s bytes=%zu %s",controlIn,message.sid,label,data.size(),ctl::describe(data.data(),data.size()).c_str());
+            if(controlIn<=40)trace("CLASSIC-STREAM control in #%llu sid=%u label=%s bytes=%zu %s",controlIn,message.sid,label,data.size(),ctl::describe(data.data(),data.size()).c_str());
             if(message.sid==sc::sidControlReliable||message.sid==sc::sidControlPartial) {
                 for(std::size_t at=0;data.size()-at>=4;) {
                     const unsigned code=data[at]|data[at+1]<<8;const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
@@ -525,7 +532,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(pingVersion==6)sent=sendStun(videoSocket,pingText+":"+credentials.localUfrag,credentials.remotePassword,videoPeer,videoPeerPort);
             else sent=c.udp.send(c.udp.context,videoSocket,reinterpret_cast<const std::uint8_t*>(pingText.data()),pingText.size(),videoPeer,videoPeerPort);
             if(sent)++natt;
-            if(natt<=2||!sent)log("CLASSIC-STREAM video NATT send #%llu to %s:%u ok=%d shape=%s",natt,videoPeerIp.c_str(),videoPeerPort,sent,
+            if(natt<=2||!sent)trace("CLASSIC-STREAM video NATT send #%llu to %s:%u ok=%d shape=%s",natt,videoPeerIp.c_str(),videoPeerPort,sent,
                                   pingVersion==6?nattShape.c_str():"raw");
             lastVideoPing=t;
         }
@@ -546,7 +553,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 if(controlling&&randomBytes(tid,sizeof(tid))) {
                     const auto check=m::iceRequest(iceUser,credentials.remotePassword,tid,2130706431u,tiebreaker,true);
                     if(c.udp.send(c.udp.context,sockets.bundle,check.data(),check.size(),bundlePeer,target))++ice;
-                    if(++controllingChecks<=2)log("CLASSIC-STREAM bundle hole punch to %s:%u ice=%llu natt=%llu shape=%s",bundlePeerIp.c_str(),target,ice,bundleNatt,m::stunShape(check).c_str());
+                    if(++controllingChecks<=2)trace("CLASSIC-STREAM bundle hole punch to %s:%u ice=%llu natt=%llu shape=%s",bundlePeerIp.c_str(),target,ice,bundleNatt,m::stunShape(check).c_str());
                 }
             }
             if(controlling)lastControllingCheck=t;
@@ -567,7 +574,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(!n)break;
             ++out.datagrams;if(!playing)++prePlay;
             const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
-            if(out.datagrams<=4)log("CLASSIC-STREAM video datagram #%llu from=%s:%u bytes=%ld first=%02x%02x playing=%d",out.datagrams,dotted(ip).c_str(),port,n,d[0],size>1?d[1]:0,playing);
+            if(out.datagrams<=4)trace("CLASSIC-STREAM video datagram #%llu from=%s:%u bytes=%ld first=%02x%02x playing=%d",out.datagrams,dotted(ip).c_str(),port,n,d[0],size>1?d[1]:0,playing);
             if(ip!=videoPeer){++wrongSource;continue;}
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun!=m::Stun::notStun) {
@@ -585,7 +592,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             ++out.decrypted;out.bytes+=size;lastPacketAt=now();reception.record(header.ssrc,index);
             if(!header.hasNv){++noNv;continue;}
             const auto nv=m::parseNv(header.nv);
-            if(out.decrypted<=6)log("CLASSIC-STREAM packet #%llu bytes=%zu seq=%u pt=%u ssrc=%08x frame=%u packet=%u flags=%x block=%u/%u shard=%u/%u fec=%u%%",
+            if(out.decrypted<=6)trace("CLASSIC-STREAM packet #%llu bytes=%zu seq=%u pt=%u ssrc=%08x frame=%u packet=%u flags=%x block=%u/%u shard=%u/%u fec=%u%%",
                 out.decrypted,size,header.sequence,header.payloadType,header.ssrc,nv.frameIndex,nv.packetIndex,nv.flags,nv.block,nv.lastBlock,nv.shard,nv.dataShards,nv.repairPercent);
             // The 24-bit stream packet index runs across frames (data and parity): a jump means
             // packets the socket never delivered (upstream FrameDiscontinuity).
@@ -613,7 +620,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(!firstFrameAt)firstFrameAt=now();
             lastFrameAt=now();
             if(out.frames<=5||(frame.keyframe&&out.keyframes<=3))
-                log("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
+                trace("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
                     frame.keyframe,frame.frameType,frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
             if(frame.keyframe&&out.keyframes>1&&++keyframeLogs<=10)
                 log("CLASSIC-PROBE stream keyframe #%llu index=%u bytes=%zu type=%d (recovery requests=%llu idrSent=%llu)",out.keyframes,frame.index,frame.bytes.size(),frame.frameType,recovery.keyframeRequests,recovery.idrSent);
@@ -639,7 +646,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     reception.base?static_cast<long long>(reception.highest-*reception.base+1)-static_cast<long long>(reception.received):0LL,assembler.dropped);
             lastLossCount=lossCount;jumpsAtLastFrame=packetIndexJumps;
             if(!admitted){++withheld;continue;}
-            if(sinkStarted&&auLogs<5){++auLogs;log("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
+            if(sinkStarted&&auLogs<5){++auLogs;trace("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
             if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe)) {
                 ++sinkRejected;
                 // The decoder waits for an IDR (decode error, queue overflow): ask for one now.
@@ -678,11 +685,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 if(header.payloadType!=audio::opusPayload&&header.payloadType!=audio::redPayload){if(++audioOther<=4)log("CLASSIC-STREAM bundle RTP pt=%u ssrc=%08x bytes=%zu (not audio)",header.payloadType,header.ssrc,size);continue;}
                 ++out.audioPackets;
                 if(audioSsrc!=header.ssrc){if(audioSsrc)log("CLASSIC-STREAM audio ssrc changed %08x -> %08x",audioSsrc,header.ssrc);audioSsrc=header.ssrc;}
-                if(++audioLogs<=3)log("CLASSIC-PROBE stream audio packet #%llu seq=%u pt=%u ts=%u ssrc=%08x opus=%zu playing=%d",out.audioPackets,header.sequence,header.payloadType,header.timestamp,header.ssrc,opus.size(),playing);
+                if(++audioLogs<=3)trace("CLASSIC-PROBE stream audio packet #%llu seq=%u pt=%u ts=%u ssrc=%08x opus=%zu playing=%d",out.audioPackets,header.sequence,header.payloadType,header.timestamp,header.ssrc,opus.size(),playing);
                 if(audioStarted&&c.sink.audio)c.sink.audio(c.sink.context,opus.data(),opus.size(),header.sequence,header.payloadType,header.timestamp);
             }
             else if(stun==m::Stun::notStun)++other;
-            if(bundleIn<=6)log("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
+            if(bundleIn<=6)trace("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
         }
         driveDtls(now());
         driveControl(now());

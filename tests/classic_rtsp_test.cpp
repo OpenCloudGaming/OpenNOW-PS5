@@ -89,7 +89,7 @@ int main() {
         server.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY\r\n\r\n",
             std::string("RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Type: application/sdp\r\nContent-Length: ")+std::to_string(std::strlen(describeSdp))+"\r\n\r\n"+describeSdp,
             "\r\nRTSP/1.0 200 OK\r\nCSeq: 3\r\n\r\n"};
-        classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;
+        classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;env.verbose=true;
         env.rtsp={&server,open,send,receive,close};
         notes.clear();Game game;std::snprintf(game.id,sizeof(game.id),"%s","42");
         const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
@@ -100,6 +100,9 @@ int main() {
         assert(server.sent[1].find("x-nv-abtesting: 2\r\n")!=std::string::npos&&server.sent[2].rfind("TEARDOWN ",0)==0&&server.sent[2].find("Session: 77AB\r\n")!=std::string::npos);
         assert(logged("CLASSIC-RTSP DESCRIBE status=200")&&logged("general.nativeRtcOnBundlePort=1")&&logged("rtsp=200/200 released=1"));
         for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find("super-secret")==std::string::npos);
+        // Production logs keep the DESCRIBE size line, not the attribute dump.
+        notes.clear();rtsp::summarize(describeSdp,note,nullptr,false);
+        assert(notes.size()==1&&logged("CLASSIC-RTSP describe bytes=")&&!logged("general.nativeRtcOnBundlePort=1"));
     }
     // Unexpected leading bytes: logged raw, then the parser resynchronises on the response.
     {

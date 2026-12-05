@@ -216,7 +216,7 @@ int main() {
     channel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply,
         std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
         "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
-    classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;
+    classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;env.verbose=true; // per-packet traces are asserted below
     env.rtsp={&channel,open,send,receive,close,ping};
     env.level=3;env.streamMs=8000;
     env.udp={&net,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
@@ -295,7 +295,7 @@ int main() {
         playChannel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",reply,
             std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
             "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
-        classic::Environment play;play.request=cloud;play.note=note;play.maxPolls=1;
+        classic::Environment play;play.request=cloud;play.note=note;play.maxPolls=1;play.verbose=true;
         play.rtsp={&playChannel,open,send,receive,close,ping};
         play.level=4;play.streamMs=0;play.stallMs=600000;
         play.udp={&playNet,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
