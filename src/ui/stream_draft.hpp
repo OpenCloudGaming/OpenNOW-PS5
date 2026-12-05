@@ -5,7 +5,7 @@
 #include <cstdio>
 
 namespace opennow::ui {
-enum class StreamRow : unsigned { preset, decoding, codec, resolution, fps, bitrate, hdr, reset, count };
+enum class StreamRow : unsigned { preset, decoding, codec, resolution, fps, bitrate, hdr, engine, reset, count };
 constexpr unsigned rowBit(StreamRow row) {return 1U<<static_cast<unsigned>(row);}
 constexpr unsigned audioBit=1U<<31;
 constexpr unsigned controllerBit=1U<<30,mouseBit=1U<<29,persistenceBit=1U<<28,buttonSwapBit=1U<<27;
@@ -44,6 +44,7 @@ inline unsigned changedRows(const StreamSettings& a,const StreamSettings& b) noe
     if(a.fps!=b.fps)rows|=rowBit(StreamRow::fps);
     if(a.bitrate_kbps!=b.bitrate_kbps||a.quality!=b.quality||a.network!=b.network)rows|=rowBit(StreamRow::bitrate);
     if(a.hdr()!=b.hdr())rows|=rowBit(StreamRow::hdr);
+    if(a.engine!=b.engine)rows|=rowBit(StreamRow::engine);
     if(a.audio_mode!=b.audio_mode)rows|=audioBit;
     if(a.controller_left_deadzone!=b.controller_left_deadzone||a.controller_right_deadzone!=b.controller_right_deadzone||
        a.vibration_intensity!=b.vibration_intensity)rows|=controllerBit;
@@ -84,7 +85,14 @@ inline StreamSettings presetFor(StreamProfile profile,const StreamSettings& keep
     auto s=settingsFor(profile);s.audio_mode=keep.audio_mode;
     s.controller_left_deadzone=keep.controller_left_deadzone;s.controller_right_deadzone=keep.controller_right_deadzone;
     s.vibration_intensity=keep.vibration_intensity;s.mouse_sensitivity=keep.mouse_sensitivity;
-    s.persist_game_settings=keep.persist_game_settings;s.swap_cross_circle=keep.swap_cross_circle;return s;
+    s.persist_game_settings=keep.persist_game_settings;s.swap_cross_circle=keep.swap_cross_circle;s.engine=keep.engine;return s;
+}
+inline StreamSettings stepEngine(StreamSettings s,int direction) noexcept {
+    const int next=std::clamp(static_cast<int>(s.engine)+direction,0,static_cast<int>(StreamEngine::webrtc));
+    s.engine=static_cast<StreamEngine>(next);return s;
+}
+inline const char* engineName(StreamEngine engine) noexcept {
+    return engine==StreamEngine::classic?"Classic":engine==StreamEngine::webrtc?"WebRTC":"Auto";
 }
 inline bool needsFixedNetwork(const StreamSettings& s) noexcept {return s.mode==VideoMode::h264Hardware&&s.network==NetworkPolicy::adaptive;}
 inline StreamSettings modeProbe(VideoMode mode) noexcept {return {320,180,30,4000,mode,QualityMode::original,NetworkPolicy::fixed};}
@@ -164,6 +172,7 @@ inline const char* settingsProblem(const StreamSettings& s,bool available) noexc
     case SettingsError::audio: return "Audio channels setting isn\xE2\x80\x99t valid";
     case SettingsError::controller: return "Stick deadzones must be 0 to 50% and vibration 0 to 100%";
     case SettingsError::mouse: return "Mouse sensitivity must be 10 to 300%";
+    case SettingsError::engine: return "Streaming engine setting isn\xE2\x80\x99t valid";
     case SettingsError::mode: case SettingsError::quality: return "These settings aren\xE2\x80\x99t valid";
     case SettingsError::none: break;
     }

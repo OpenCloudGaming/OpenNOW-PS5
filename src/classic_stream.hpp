@@ -77,6 +77,7 @@ struct Outcome {
     double fps=0;unsigned width=0,height=0;
     SinkStats sink{};
     char message[192]{};
+    char reason[96]{}; // short, user-readable: why the stream stopped or never started
 };
 using Note=void(*)(void*,const char*);
 using Clock=std::uint64_t(*)(void*); // monotonic microseconds

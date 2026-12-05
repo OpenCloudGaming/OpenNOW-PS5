@@ -10,6 +10,7 @@
 #include "classic_stream.hpp"
 #include "cloud.hpp"
 #include "gfn.hpp"
+#include "stream/stream_settings.hpp"
 #include <cstddef>
 #include <string>
 struct cJSON;
@@ -35,7 +36,7 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
 using Note=void(*)(void*,const char*);
 using Sleep=void(*)(void*,unsigned milliseconds);
 struct Result {
-    bool allocated=false,ready=false,released=false,conflict=false,userQuit=false;
+    bool allocated=false,ready=false,released=false,conflict=false,userQuit=false,serverEnded=false;
     int status=-1,width=0,height=0,fps=0,bitDepth=-1,hdr=-1;
     int rtspOptions=-1,rtspDescribe=-1; // RTSP status codes, -1 when not reached.
     int rtspSetup=-1,rtspAnnounce=-1,rtspPlay=-1;
@@ -45,7 +46,14 @@ struct Result {
     char codec[16]{};
     char rtsps[256]{};
     char message[192]{};
+    // Short, user-readable cause when the session did not start or ended (empty on user quit).
+    char reason[128]{};
+    // True once a video frame was assembled: a classic failure before it may fall back to WebRTC.
+    bool firstFrame() const noexcept {return frames>0;}
 };
+// Production launch: the classic target for the chosen stream settings. False (with a short
+// reason) when the classic engine cannot honour them, so Auto goes straight to WebRTC.
+bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason) noexcept;
 // Text WebSocket carrying NVST RTSP (milestone 2). The PS5 build wires WebSocketClient.
 struct RtspChannel {
     void* context=nullptr;

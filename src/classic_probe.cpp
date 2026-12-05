@@ -175,13 +175,16 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     result.rtspSetup=outcome.setup;result.rtspAnnounce=outcome.announce;result.rtspPlay=outcome.play;
     result.frames=outcome.frames;result.keyframes=outcome.keyframes;result.streamFps=outcome.fps;
     result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;result.userQuit=outcome.userQuit;
+    result.serverEnded=outcome.serverEnded;
+    if(!outcome.userQuit)std::snprintf(result.reason,sizeof(result.reason),"%s",outcome.reason);
     note(env,"CLASSIC-PROBE stream result %s",outcome.message);
 }
 // Milestone 2: OPTIONS + DESCRIBE over the NVST RTSP WebSocket, then TEARDOWN. No SETUP, so no media.
 void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& probe,Result& result) {
     const auto& channel=env.rtsp;
     std::string websocket,target;
-    if(!*result.rtsps||!rtsp::urls(result.rtsps,websocket,target)){note(env,"CLASSIC-RTSP skipped: no RTSPS endpoint in connectionInfo");return;}
+    std::snprintf(result.reason,sizeof(result.reason),"the RTSP handshake failed");
+    if(!*result.rtsps||!rtsp::urls(result.rtsps,websocket,target)){note(env,"CLASSIC-RTSP skipped: no RTSPS endpoint in connectionInfo");std::snprintf(result.reason,sizeof(result.reason),"the seat offered no RTSPS endpoint");return;}
     note(env,"CLASSIC-RTSP connect %s",websocket.c_str());
     char error[160]{};
     if(!channel.open(channel.context,websocket.c_str(),sessionId,error,sizeof(error))){note(env,"CLASSIC-RTSP connect failed: %s",error);return;}
@@ -258,6 +261,17 @@ bool conflict(const cJSON* root) {
     const auto* status=obj(root,"requestStatus");
     return field(status,"statusCode")==11||std::strstr(str(status,"statusDescription"),"SESSION_LIMIT")!=nullptr;
 }
+}
+bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason) noexcept {
+    reason=nullptr;target={};
+    if(settings.engine==StreamEngine::webrtc){reason="WebRTC chosen in settings";return false;}
+    if(!settings.hardware()){reason="classic streaming needs hardware decoding";return false;}
+    // HDR is not carried on classic yet: Auto keeps the HDR profile on WebRTC, Classic streams it as SDR Main10.
+    if(settings.hdr()&&settings.engine==StreamEngine::automatic){reason="HDR stays on WebRTC for now";return false;}
+    target.width=settings.width;target.height=settings.height;target.fps=settings.fps;
+    target.hdr=false;target.tenBit=settings.tenBit();target.h264=!settings.tenBit();
+    target.stream=target.play=true;
+    return true;
 }
 bool parseTarget(const char* text,ProbeTarget& target) noexcept {
     ProbeTarget parsed;
@@ -372,12 +386,16 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
              r.status,field(status,"statusCode"),str(status,"statusDescription"),
              cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
              r.error?" transport-error":"");
-        if(root.p&&conflict(root.p)){result.conflict=true;FINISH("another cloud session is active; stop it first (nothing allocated)");}
+        if(root.p&&conflict(root.p)){result.conflict=true;std::snprintf(result.reason,sizeof(result.reason),"another cloud session is active");FINISH("another cloud session is active; stop it first (nothing allocated)");}
         if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
         if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
         char learned[512];
         if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
-        if(!*sessionId) FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
+        if(!*sessionId){
+            if(r.error)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA could not be reached");
+            else std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
+            FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
+        }
     }
     result.allocated=true;
     int lastStatus=result.status;
@@ -403,6 +421,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
+    if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
     for(const char* base:{static_cast<const char*>(control),allocationBase}) {

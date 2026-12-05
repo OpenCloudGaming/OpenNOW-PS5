@@ -229,17 +229,14 @@ void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Gam
     std::snprintf(view.message,sizeof(view.message),"Not started: %s",reason);
 }
 #ifndef OPENNOW_HOST_PREVIEW
-// Piste 2 opt-in: a "classic-probe" file in the storage folder turns a game launch into a
-// CloudMatch probe with the native classic identity (see docs/CLASSIC_STREAMER.md). Its optional
-// text picks the target ("3840x2160@120", "... sdr", "... 8bit", "... hevc"); the result goes to
-// classic-probe.log. Test builds without FTP access to the sandbox set the compile-time default:
-// OPENNOW_CLASSIC_PROBE_DEFAULT=1 probes 3840x2160@120 HDR with upstream's exact body,
-// =2 adds the HEVC codec hint, =3 asks 3840x2160@120 SDR 10-bit and runs the bounded stream
-// attempt (SETUP/ANNOUNCE/PLAY, HEVC video into the native decoder, 75 s, then TEARDOWN +
-// DELETE). A marker file can ask the same with the word "stream". =4 makes it a playable
-// classic session at the same profile: video, audio, DualSense/keyboard/mouse input and rumble
-// until the user quits (Options + touchpad, as on WebRTC) or the seat ends it, then TEARDOWN +
-// DELETE (marker word "play"). 0 (default) keeps launches normal unless the file exists.
+// Classic NVST streamer (docs/CLASSIC_STREAMER.md). Production: the "Streaming engine" setting
+// (Auto/Classic/WebRTC) picks the transport; Auto tries classic first and falls back to WebRTC
+// when classic fails before the first frame. Debug builds (OPENNOW_CLASSIC_DEBUG) keep the
+// probe levels: a "classic-probe" file in the storage folder, or OPENNOW_CLASSIC_PROBE_DEFAULT,
+// turns a launch into a CloudMatch probe (1, "3840x2160@120 [sdr|8bit|hevc]"), adds the HEVC
+// hint (2), runs the bounded 75 s stream attempt (3, word "stream") or a playable session at
+// the marker's profile (4, word "play").
+#ifdef OPENNOW_CLASSIC_DEBUG
 #ifndef OPENNOW_CLASSIC_PROBE_DEFAULT
 #define OPENNOW_CLASSIC_PROBE_DEFAULT 0
 #endif
@@ -261,6 +258,7 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
     }
     return true;
 }
+#endif
 void classicProbeNote(void*,const char* line) {opennow_classic_note(line);}
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
 // Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
@@ -600,6 +598,8 @@ void* worker(void*) {
     };
     bool forwardPending=launchArgs.status==opennow::forwarder::LaunchArgsStatus::valid;
     char streamFailure[192]{};
+    // Auto engine: why classic was left for WebRTC, shown on the launch screen until WebRTC streams.
+    char classicNotice[96]{};
     bool signOutCleanupFailed=false;
     opennow::ui::StreamStore store;
     pthread_mutex_lock(&viewMutex);const bool artworkStart=artworkWanted;pthread_mutex_unlock(&viewMutex);
@@ -740,52 +740,78 @@ void* worker(void*) {
             }
             if(action==21&&idle&&cloud.refreshRegions(login.cloudToken(),id))cloud.measureRegions(login.cloudToken(),id);
             bool probed=false;
+            char fallback[160]{};
 #ifndef OPENNOW_HOST_PREVIEW
             opennow::classic::ProbeTarget probeTarget;
-            if(action==5&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0&&classicProbeRequested(probeTarget)) {
+            bool classicDebug=false,classicLaunch=false;
+            if(action==5&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
+#ifdef OPENNOW_CLASSIC_DEBUG
+                classicDebug=classicProbeRequested(probeTarget);
+#endif
+                const char* skip=nullptr;
+                classicLaunch=classicDebug||opennow::classic::targetFor(*chosen,probeTarget,skip);
+                if(!classicLaunch&&chosen->engine==opennow::StreamEngine::classic) {
+                    // Classic only: say why instead of silently using WebRTC.
+                    streamFailure[0]=0;
+                    const auto& entries=request.source==1?cloud.library():cloud.view();
+                    if(static_cast<unsigned>(request.index)<entries.count)rejectedGame=entries.games[request.index];
+                    std::snprintf(rejected,sizeof(rejected),"Classic engine: %s",skip?skip:"not available");
+                    probed=true;
+                } else if(!classicLaunch&&skip&&chosen->engine==opennow::StreamEngine::automatic) {
+                    char line[160];std::snprintf(line,sizeof(line),"CLASSIC-STREAM not used: %s (WebRTC)",skip);opennow_classic_note(line);
+                }
+            }
+            if(action==5)classicNotice[0]=0;
+            if(classicLaunch) {
                 streamFailure[0]=0;rejected[0]=0;
                 const auto& entries=request.source==1?cloud.library():cloud.view();
                 if(static_cast<unsigned>(request.index)<entries.count) {
                     rejectedGame=entries.games[request.index];
+                    const bool play=probeTarget.play;
                     pthread_mutex_lock(&viewMutex);
-                    publishedCloud.state=CloudState::starting;
-                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic probe: asking NVIDIA for %dx%d@%d...",probeTarget.width,probeTarget.height,probeTarget.fps);
+                    publishedCloud.state=CloudState::starting;publishedCloud.current=rejectedGame;publishedCloud.launchError=false;
+                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s: asking NVIDIA for %dx%d@%d...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps);
                     pthread_mutex_unlock(&viewMutex);
                     char origin[512];
+                    opennow::classic::Result result;bool ran=false;
                     if(cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
                         opennow::classic::Environment env;
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;
                         ClassicRtspSocket rtspSocket;
                         env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose,classicRtspPing};
-                        ClassicPlay play;
+                        ClassicPlay classicPlay;
                         if(probeTarget.stream) {
                             env.level=3;env.streamMs=75000;
                             env.udp={nullptr,classicUdpOpen,classicUdpPort,classicUdpRoute,classicUdpSend,classicUdpReceive,classicUdpClose,classicUdpResolve};
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop};
                             env.clock=classicClock;
-                            pthread_mutex_lock(&viewMutex);
-                            std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic probe: %dx%d@%d stream test (up to 75 s)...",probeTarget.width,probeTarget.height,probeTarget.fps);
-                            pthread_mutex_unlock(&viewMutex);
                         }
-                        if(probeTarget.play) {
+                        if(play) {
                             // Until the user quits; a queue may take a while (up to 30 min of polls).
                             env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
-                            play.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
-                            env.session={&play,classicQuitRequested,classicInputReady,classicCollectInput,classicControl};
+                            classicPlay.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
+                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl};
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;
-                            pthread_mutex_lock(&viewMutex);
-                            publishedLaunch=*chosen;
-                            std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic session: asking NVIDIA for %dx%d@%d...",probeTarget.width,probeTarget.height,probeTarget.fps);
-                            pthread_mutex_unlock(&viewMutex);
+                            pthread_mutex_lock(&viewMutex);publishedLaunch=*chosen;pthread_mutex_unlock(&viewMutex);
                         }
-                        const auto result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
-                        if(probeTarget.play&&result.userQuit)opennow_classic_note("CLASSIC-PROBE session ended by the user");
-                        else std::snprintf(rejected,sizeof(rejected),"classic %s %.100s",probeTarget.play?"session":"probe",result.message);
-                    } else std::snprintf(rejected,sizeof(rejected),"classic probe: %.100s",cloud.view().message);
+                        result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        ran=true;
+                    }
+                    const char* why=ran?(*result.reason?result.reason:result.message):cloud.view().message;
+                    if(ran&&result.userQuit)opennow_classic_note("CLASSIC-STREAM session ended by the user");
+                    else if(!classicDebug&&chosen->engine==opennow::StreamEngine::automatic&&!(ran&&result.firstFrame())) {
+                        // Nothing was shown yet and the seat is released: start the same game on WebRTC.
+                        std::snprintf(fallback,sizeof(fallback),"Classic stream unavailable (%.100s). Starting WebRTC...",why);
+                        std::snprintf(classicNotice,sizeof(classicNotice),"%.95s",why);
+                        char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM fallback to WebRTC: %.160s",why);opennow_classic_note(line);
+                    } else if(ran&&result.firstFrame()&&play) {
+                        // The game was on screen: show it as an ended stream, not a failed launch.
+                        std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
+                    } else std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
                 }
-                probed=true;
+                probed=!*fallback;
             }
 #endif
             if(action==5&&!probed&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
@@ -794,7 +820,7 @@ void* worker(void*) {
                     launchSettings=*chosen;
                     pthread_mutex_lock(&viewMutex);
                     publishedCloud.state=CloudState::starting;publishedLaunch=launchSettings;
-                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Starting cloud session...");
+                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",*fallback?fallback:"Starting cloud session...");
                     pthread_mutex_unlock(&viewMutex);
                     const unsigned audioChannels=opennow::audio::requestedChannels(launchSettings.audio_mode,audioCapacity);
                     pthread_mutex_lock(&viewMutex);publishedAudio={audioCapacity,audioChannels,0,false};pthread_mutex_unlock(&viewMutex);
@@ -864,6 +890,11 @@ void* worker(void*) {
         if(stream.active()){publishedAudio.negotiated=media.audioChannels.load();publishedAudio.fallback=media.audioStereoFallbacks.load()>0;}
 #endif
         if(*rejected)rejectLaunch(publishedCloud,rejected,rejectedGame);
+        if(*classicNotice&&(publishedCloud.state==CloudState::starting||publishedCloud.state==CloudState::queued||publishedCloud.state==CloudState::ready)) {
+            char line[sizeof(publishedCloud.message)];
+            std::snprintf(line,sizeof(line),"WebRTC fallback (classic: %.80s) | %.100s",classicNotice,publishedCloud.message);
+            std::memcpy(publishedCloud.message,line,sizeof(line));
+        }
         publishedSession=*cloud.session().id!=0;
         publishedStreamFailure=*streamFailure!=0;
         if(*streamFailure) {
@@ -959,6 +990,7 @@ void editStream(unsigned pressed,const opennow::ui::StreamCaps& caps) noexcept {
     if(direction&&row==StreamRow::decoding)proposeDraft(opennow::ui::withHardware(draft,direction<0,caps));
     if(direction&&row==StreamRow::codec)proposeDraft(opennow::ui::withHevc(draft,direction>0,caps));
     if(direction&&row==StreamRow::hdr)draft=opennow::ui::withHdr(draft,direction>0,caps);
+    if(direction&&row==StreamRow::engine)draft=opennow::ui::stepEngine(draft,direction);
     if(direction&&(row==StreamRow::fps||row==StreamRow::bitrate))draft=opennow::ui::stepValue(draft,row,direction);
     if((direction&&row==StreamRow::resolution)||(common&&(row==StreamRow::resolution||row==StreamRow::fps||row==StreamRow::bitrate)))
         draft=opennow::ui::stepCommon(draft,row,direction?direction:common);

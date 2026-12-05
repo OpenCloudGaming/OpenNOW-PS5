@@ -946,7 +946,7 @@ void streamPane(Canvas& c, const Model& m) {
     char text[96],name[48];
     for(unsigned i=0;i<static_cast<unsigned>(StreamRow::count);++i) {
         const auto row=static_cast<StreamRow>(i);
-        const float h=80, y=rowsTop+i*(h+4), cy=y+h/2, rx=rowsX+rowsW-22;
+        const float h=74, y=rowsTop+i*(h+4), cy=y+h/2, rx=rowsX+rowsW-22;
         const bool focused=m.settingsContent&&m.settingsRow==i;
         rowFrame(c,m,rowsX,y,rowsW,h,focused);
         const char* head="";const char* sub="";Color subColor=muted;
@@ -1005,6 +1005,14 @@ void streamPane(Canvas& c, const Model& m) {
             if(d.tenBit()&&!m.caps.hevcHdr)subColor=yellow;
             const Option o[]={{"Off",!d.hdr(),d.tenBit()&&!m.caps.hevcSdr},{"On",d.hdr(),!d.tenBit()||!m.caps.hevcHdr}};
             segments(c,m,2,rx,cy,o,2);
+            break;
+        }
+        case StreamRow::engine: {
+            head="Streaming engine";
+            sub=d.engine==StreamEngine::classic?"Classic NVST only (HEVC up to 4K120)":
+                d.engine==StreamEngine::webrtc?"Browser-style WebRTC only":"Classic first, WebRTC if it can\xE2\x80\x99t start";
+            const Option o[]={{"Auto",d.engine==StreamEngine::automatic,false},{"Classic",d.engine==StreamEngine::classic,false},{"WebRTC",d.engine==StreamEngine::webrtc,false}};
+            segments(c,m,3,rx,cy,o,3);
             break;
         }
         case StreamRow::reset:

@@ -125,7 +125,7 @@ struct Reception {
 }
 Outcome run(const Context& c,const std::string& describe,const Config& config) {
     Outcome out;const Log log{c};
-#define STOP(...) do{std::snprintf(out.message,sizeof(out.message),__VA_ARGS__);log("CLASSIC-PROBE stream stop: %s",out.message);return out;}while(0)
+#define STOP(...) do{std::snprintf(out.message,sizeof(out.message),__VA_ARGS__);std::snprintf(out.reason,sizeof(out.reason),"%s",out.message);log("CLASSIC-PROBE stream stop: %s",out.message);return out;}while(0)
     if(!c.exchange||!c.udp.open||!c.udp.send||!c.udp.receive||!c.udp.close||!c.udp.port||!c.clock)STOP("stream attempt not wired");
     const auto now=[&]{return c.clock(c.clockContext);};
 
@@ -784,6 +784,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         out.sink.audioPackets,out.sink.audioErrors,out.sink.audioSamples,out.sink.audioConcealed,out.sink.audioUnderruns);
     if(interactive)log("CLASSIC-PROBE stream input ready=%d sent=%llu [%s] rejected=%llu rumble=%llu userQuit=%d serverEnded=%d",
         inputReadyNotified,out.inputPackets,inputSummary().c_str(),inputErrors,out.rumble,out.userQuit,out.serverEnded);
+    std::snprintf(out.reason,sizeof(out.reason),"%s",stopReason);
     std::snprintf(out.message,sizeof(out.message),"%s: %llu frames (%llu key) %.1f fps, decoded %u presented %u %dx%d",stopReason,out.frames,out.keyframes,out.fps,
                   out.sink.decoded,out.sink.presented,out.sink.width,out.sink.height);
     return out;

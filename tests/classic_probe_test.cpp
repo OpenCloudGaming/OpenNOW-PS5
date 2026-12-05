@@ -58,6 +58,22 @@ int main() {
     assert(classic::parseTarget("3840x2160@120",t)&&!t.stream&&!t.h264&&!t.rtcpOnSctp);
     for(const char* bad:{"4k","3840x2160","3840x2160@500","100x100@60","3840x2160@120 dolby"})assert(!classic::parseTarget(bad,t));
     assert(!classic::parseTarget(nullptr,t));
+    {
+        // Production targets follow the stream settings and the engine choice.
+        const char* why=nullptr;
+        auto sdr=opennow::settingsFor(opennow::StreamProfile::native_hdr120);sdr.mode=opennow::VideoMode::hevcMain10SdrHardware;
+        assert(classic::targetFor(sdr,t,why)&&!why&&t.width==3840&&t.height==2160&&t.fps==120&&!t.hdr&&t.tenBit&&!t.h264&&t.stream&&t.play);
+        auto p1080=opennow::settingsFor(opennow::StreamProfile::native_1080);
+        assert(classic::targetFor(p1080,t,why)&&t.width==1920&&t.height==1080&&t.fps==60&&t.h264&&!t.tenBit);
+        auto hdr=opennow::settingsFor(opennow::StreamProfile::native_hdr120);
+        assert(!classic::targetFor(hdr,t,why)&&why);
+        hdr.engine=opennow::StreamEngine::classic;
+        assert(classic::targetFor(hdr,t,why)&&!t.hdr&&t.tenBit);
+        auto soft=opennow::StreamSettings{};
+        assert(!classic::targetFor(soft,t,why)&&why);
+        sdr.engine=opennow::StreamEngine::webrtc;
+        assert(!classic::targetFor(sdr,t,why)&&why);
+    }
 
     // Body: upstream native build_create_body, never the browser/WebRTC markers.
     {
