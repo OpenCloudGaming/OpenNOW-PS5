@@ -159,14 +159,14 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
         buffer.clear();
     };
     context.target=target;context.common=common;context.session=session;
-    context.udp=env.udp;context.sink=env.sink;
+    context.udp=env.udp;context.sink=env.sink;if(env.level>=4)context.play=env.session;
     context.clock=env.clock?env.clock:steadyMicros;context.clockContext=env.clockContext;
     context.note=env.note;context.noteContext=env.noteContext;
     stream::Config config;
     config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
     config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
     config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
-    config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;
+    config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;config.stallMs=env.stallMs;
     config.bundleIp=result.bundleIp;config.bundlePort=static_cast<std::uint16_t>(result.bundlePort);
     config.mediaIp=result.mediaIp;config.mediaPort=static_cast<std::uint16_t>(result.mediaPort);
     note(env,"CLASSIC-PROBE stream start %ux%u@%u codec=%s bitDepth=%u limit=%ums bundle=%s:%d media=%s:%d",config.width,config.height,config.fps,
@@ -174,7 +174,7 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     const auto outcome=stream::run(context,describe,config);
     result.rtspSetup=outcome.setup;result.rtspAnnounce=outcome.announce;result.rtspPlay=outcome.play;
     result.frames=outcome.frames;result.keyframes=outcome.keyframes;result.streamFps=outcome.fps;
-    result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;
+    result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;result.userQuit=outcome.userQuit;
     note(env,"CLASSIC-PROBE stream result %s",outcome.message);
 }
 // Milestone 2: OPTIONS + DESCRIBE over the NVST RTSP WebSocket, then TEARDOWN. No SETUP, so no media.
@@ -277,6 +277,7 @@ bool parseTarget(const char* text,ProbeTarget& target) noexcept {
         else if(!std::strcmp(mode,"h264"))parsed.h264=true;
         else if(!std::strcmp(mode,"rtcpsctp"))parsed.rtcpOnSctp=true;
         else if(!std::strcmp(mode,"stream"))parsed.stream=true;
+        else if(!std::strcmp(mode,"play"))parsed.stream=parsed.play=true;
         else if(std::strcmp(mode,"hdr"))return false;
     }
     target=parsed;return true;
@@ -380,8 +381,10 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     }
     result.allocated=true;
     int lastStatus=result.status;
+    bool cancelled=false;
     for(unsigned poll=0;poll<env.maxPolls&&result.status!=2&&result.status!=3&&result.status!=7;++poll) {
         if(env.sleep)env.sleep(env.sleepContext,env.pollIntervalMs);
+        if(env.cancelled&&env.cancelled(env.cancelContext)){cancelled=result.userQuit=true;note(env,"CLASSIC-PROBE cancelled by the user while the seat was starting (poll %u)",poll);break;}
         char pollUrl[768];std::snprintf(pollUrl,sizeof(pollUrl),"%sv2/session/%s",control,sessionId);
         const auto r=env.request(env.context,"GET",pollUrl,nullptr,jwt,device);
         Json root(r);const auto* session=obj(root.p,"session");
@@ -391,9 +394,15 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
             continue;
         }
         capture(session,result);
+        if(env.progress) {
+            char line[96];const int queue=field(session,"queuePosition",field(obj(session,"seatSetupInfo"),"queuePosition"));
+            if(queue>0)std::snprintf(line,sizeof(line),"Classic session: queue position %d...",queue);
+            else std::snprintf(line,sizeof(line),"Classic session: preparing the seat (status %d)...",result.status);
+            env.progress(env.progressContext,line);
+        }
         if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
     }
-    result.ready=result.status==2||result.status==3;
+    result.ready=!cancelled&&(result.status==2||result.status==3);
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
     for(const char* base:{static_cast<const char*>(control),allocationBase}) {

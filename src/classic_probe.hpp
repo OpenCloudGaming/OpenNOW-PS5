@@ -21,10 +21,12 @@ struct ProbeTarget {
     bool h264=false;     // stream attempt: announce H.264 (bitStreamFormat 0, 8-bit) instead of HEVC
     bool rtcpOnSctp=false; // stream attempt: keep the server's rtcpOnSctp (RR then needs the SCTP bundle)
     bool stream=false;   // run the level-3 stream attempt (marker word "stream")
+    bool play=false;     // playable session (marker word "play"): stream until the user quits, with audio and input
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
-// "stream" (level-3 stream attempt), "h264" (its codec) and "rtcpsctp" (keep the server's rtcpOnSctp).
+// "stream" (level-3 stream attempt), "play" (level-4 playable session, implies "stream"),
+// "h264" (its codec) and "rtcpsctp" (keep the server's rtcpOnSctp).
 // Empty text keeps the defaults.
 bool parseTarget(const char* text,ProbeTarget& target) noexcept;
 // Upstream build_create_body (native/opennow-core/src/cloudmatch.rs) field for field.
@@ -33,7 +35,7 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
 using Note=void(*)(void*,const char*);
 using Sleep=void(*)(void*,unsigned milliseconds);
 struct Result {
-    bool allocated=false,ready=false,released=false,conflict=false;
+    bool allocated=false,ready=false,released=false,conflict=false,userQuit=false;
     int status=-1,width=0,height=0,fps=0,bitDepth=-1,hdr=-1;
     int rtspOptions=-1,rtspDescribe=-1; // RTSP status codes, -1 when not reached.
     int rtspSetup=-1,rtspAnnounce=-1,rtspPlay=-1;
@@ -66,8 +68,13 @@ struct Environment {
     RtspChannel rtsp{};
     unsigned rtspTimeoutMs=10000;
     // 3: after DESCRIBE, SETUP/ANNOUNCE/PLAY and receive video for streamMs (milestones 3-4).
-    unsigned level=2;unsigned streamMs=75000;
-    stream::Udp udp{};stream::Sink sink{};stream::Clock clock=nullptr;void* clockContext=nullptr;
+    // 4: playable session: streamMs 0 (until the user quits or the seat ends it), session hooks.
+    unsigned level=2;unsigned streamMs=75000,stallMs=5000;
+    stream::Udp udp{};stream::Sink sink{};stream::Session session{};stream::Clock clock=nullptr;void* clockContext=nullptr;
+    // Optional: true when the user gave up (checked between seat polls and while streaming).
+    bool (*cancelled)(void*)=nullptr;void* cancelContext=nullptr;
+    // Optional: a short status line for the UI ("queue position 12").
+    void (*progress)(void*,const char*)=nullptr;void* progressContext=nullptr;
 };
 // Logs the granted profile and connection descriptors of one CloudMatch session object.
 // Never logs the session ID, tokens or query strings.

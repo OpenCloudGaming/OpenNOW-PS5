@@ -2,11 +2,15 @@
 // Level-3 probe end to end against a scripted seat: CloudMatch ready, RTSP OPTIONS/DESCRIBE/
 // SETUP/ANNOUNCE/PLAY/TEARDOWN, then a fake Mjolnir peer that answers the NATT ping and sends
 // two SRTP-GCM video frames (FEC-sharded keyframe + delta) encrypted with the ANNOUNCEd key.
+// Then the level-4 playable session: DTLS-SRTP audio from the seat, input on the classic
+// channels, rumble back, and the user's quit ending it with TEARDOWN and DELETE.
+#include "classic_audio.hpp"
 #include "classic_control.hpp"
 #include "classic_dtls.hpp"
 #include "classic_sctp.hpp"
 #include "classic_media.hpp"
 #include "classic_probe.hpp"
+#include "stream/input_wire.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -56,7 +60,10 @@ struct Net {
     // sends its input version on control_channel_reliable, records the control codes it gets.
     classic::sctp::Association* sctp=nullptr;classic::sctp::DataChannels* channels=nullptr;
     bool sctpInit=false,versionSent=false;std::map<unsigned,unsigned> codes;std::map<unsigned,unsigned> codesBySid;media::Bytes rfi;
+    bool play=false,audioSent=false,rumbleSent=false;std::vector<media::Bytes> opus; // level-4 seat extras
 };
+// After PLAY and the client activation (window state 0x0320): the client is playing by then.
+bool playSent(const Net& n){return n.channel->sent.size()>=5&&n.channel->sent[4].rfind("PLAY ",0)==0&&n.codes.count(0x0320);}
 void seatPump(Net& n,int h) {
     std::vector<classic::dtls::Bytes> records;n.seat->step(*n.clock/1000,records);
     if(n.seat->state()==classic::dtls::State::connected) {
@@ -79,7 +86,24 @@ void seatPump(Net& n,int h) {
             const std::uint8_t version[]={0x0e,0x02,0x02,0x00,0x02,0x00};
             n.versionSent=n.channels->send(0,version,sizeof(version),ms,out);
         }
+        if(n.play&&playSent(n)&&!n.rumbleSent&&n.channels->isOpen(0)) {
+            // nvst_haptics.rs record kind 1: pad 0, low 0x8000, high 0x4000.
+            const std::uint8_t rumble[]={0x0b,0x01,10,0,1,0,6,0,0,0,0x00,0x80,0x00,0x40};
+            n.rumbleSent=n.channels->send(0,rumble,sizeof(rumble),ms,out);
+        }
         for(const auto& packet:out)n.seat->write(packet.data(),packet.size(),records);
+        if(n.play&&playSent(n)&&!n.audioSent) {
+            // Opus on the bundle, protected with the seat's DTLS-SRTP send keys (the third one as RED).
+            std::uint8_t material[60];classic::audio::CmKeys keys;
+            assert(n.seat->srtpMaterial(material)&&classic::audio::sendKeys(material,false,n.seat->srtpTagLength(),keys));
+            for(std::uint16_t i=0;i<3;++i) {
+                const std::uint8_t pt=i==2?classic::audio::redPayload:classic::audio::opusPayload;
+                media::Bytes header={0x80,pt,0,static_cast<std::uint8_t>(10+i),0,0,static_cast<std::uint8_t>(i*3),static_cast<std::uint8_t>(i*0xc0),0x0a,0x0b,0x0c,0x0d};
+                const media::Bytes payload{0xfc,static_cast<std::uint8_t>(i),0x55,0xaa};
+                n.opus.push_back(payload);records.push_back(classic::audio::protect(keys,header,payload,0));
+            }
+            n.audioSent=true;
+        }
     }
     for(auto& r:records)n.inbox[h].push_back(r);
 }
@@ -154,7 +178,25 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
     const auto d=q.front();q.pop_front();assert(d.size()<=size);std::memcpy(out,d.data(),d.size());ip=peer;port=47998;return static_cast<long>(d.size());
 }
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
-struct Decoder {bool started=false,stopped=false,hevc=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;};
+struct Decoder {bool started=false,stopped=false,hevc=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
+               std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;};
+bool sinkAudioStart(void* p,int payload,int red){assert(payload==111&&red==63);static_cast<Decoder*>(p)->audioStarted=true;return true;}
+void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
+// The PS5 side of the playable session: one burst of input, quit once audio and rumble arrived.
+struct Player {
+    Decoder* decoder=nullptr;unsigned collects=0,finals=0,readyOn=0,readyOff=0;std::vector<media::Bytes> controls;
+};
+bool playerStop(void* p){auto& pl=*static_cast<Player*>(p);return (pl.collects>=50&&pl.decoder->audio.size()>=3&&!pl.controls.empty())||pl.collects>=20000;}
+void playerReady(void* p,bool ready){auto& pl=*static_cast<Player*>(p);++(ready?pl.readyOn:pl.readyOff);}
+void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vector<std::uint8_t>>& out) {
+    auto& pl=*static_cast<Player*>(p);
+    if(final){++pl.finals;out.push_back(wire::key(false,0x41,0x1e,0,3,stamp));out.push_back(wire::gamepad({},3,stamp));return;}
+    if(pl.collects++)return;
+    GamepadState pad;pad.connected=true;pad.buttons=0x1000;pad.lx=1200;
+    out.push_back(wire::gamepad(pad,3,stamp));out.push_back(wire::key(true,0x41,0x1e,0,3,stamp));out.push_back(wire::mouseMove(3,-4,3,stamp));
+    out.push_back(wire::mouseButton(true,1,3,stamp));out.push_back({0x63,0,0,0}); // the last one is rejected
+}
+void playerControl(void* p,const std::uint8_t* data,std::size_t size){static_cast<Player*>(p)->controls.emplace_back(data,data+size);}
 bool sinkStart(void* p,bool hevc,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.w=w;d.h=h;d.fps=fps;return true;}
 bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
 void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
@@ -241,5 +283,47 @@ int main() {
         else assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-independent video=50000 bundle=50007 pool=64")&&busy.ports.size()==64&&busy.closed==64);
         assert(logged("CLASSIC-PROBE stream sockets video="));
     }
-    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback, bundle DTLS before PLAY and release passed");
+    {   // Level 4: playable session until the user quits.
+        notes.clear();methods.clear();
+        Channel playChannel;Net playNet;playNet.channel=&playChannel;playNet.play=true;Decoder playDecoder;Player player;player.decoder=&playDecoder;
+        classic::dtls::Endpoint playSeat;std::string fp,err;assert(playSeat.init(false,fp,err));
+        playNet.seat=&playSeat;playNet.clock=&clock;
+        classic::sctp::Association sctp(0x5ea75ea8,77);classic::sctp::DataChannels seatCh(sctp);playNet.sctp=&sctp;playNet.channels=&seatCh;
+        playNet.keyframe=net.keyframe;playNet.delta=net.delta;
+        const auto sdp=describeFor(fp);
+        const std::string reply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(sdp.size())+"\r\n\r\n"+sdp;
+        playChannel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",reply,
+            std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
+        classic::Environment play;play.request=cloud;play.note=note;play.maxPolls=1;
+        play.rtsp={&playChannel,open,send,receive,close,ping};
+        play.level=4;play.streamMs=0;play.stallMs=600000;
+        play.udp={&playNet,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
+        play.sink={&playDecoder,sinkStart,sinkFrame,sinkStats,sinkStop,sinkAudioStart,sinkAudio};
+        play.session={&player,playerStop,playerReady,playerCollect,playerControl};
+        play.clock=fakeClock;play.clockContext=&clock;
+        classic::ProbeTarget target;assert(classic::parseTarget("3840x2160@120 sdr play",target)&&target.play&&target.stream);
+        const auto r=classic::run(play,"https://alloc.example/","en-US","jwt","device",game,target);
+        if(std::getenv("CLASSIC_TEST_VERBOSE"))for(const auto& l:notes)std::puts(l.c_str());
+        assert(r.rtspPlay==200&&r.released&&methods.back()=="DELETE"&&playChannel.sent.back().rfind("TEARDOWN ",0)==0);
+        assert(logged("reason=\"user quit\"")&&logged("CLASSIC-PROBE stream user quit after=")&&player.collects<20000);
+        // Audio: DTLS-SRTP keys, three Opus/RED packets decrypted into the sink in order.
+        assert(logged("CLASSIC-PROBE stream audio keys ready (tag=10 bytes)")&&logged("CLASSIC-PROBE stream audio decoder started"));
+        assert(playDecoder.audioStarted&&playDecoder.audio==playNet.opus&&playDecoder.audioTypes==(std::vector<unsigned>{111,111,63}));
+        assert(logged("CLASSIC-PROBE stream audio packet #1 seq=10 pt=111")&&logged("CLASSIC-PROBE stream audio packets=3 decryptFailed=0"));
+        // Input: ready once, gamepad state on SID 10, key and button on SID 0 (with the activation's
+        // haptics), mouse motion on SID 6, pad descriptors on SID 0; released on quit.
+        assert(player.readyOn==1&&player.readyOff==1&&player.finals==1&&logged("CLASSIC-PROBE stream input ready after="));
+        assert(playNet.codesBySid[0x020d<<8|10]==1&&playNet.codesBySid[0x0206<<8|6]==1&&playNet.codesBySid[0x0206<<8|0]>=4);
+        assert(playNet.codesBySid[0x020d<<8|0]>=4); // activation descriptor, pad registered, neutral + empty descriptor on quit
+        assert(logged("CLASSIC-STREAM input #1 type=descriptor sid=0")&&logged("type=gamepad sid=10")&&logged("type=mouseRel sid=6"));
+        assert(logged("CLASSIC-STREAM input packet rejected bytes=4 error=2")&&logged("CLASSIC-PROBE stream input released packets=2"));
+        assert(logged("CLASSIC-PROBE stream input ready=1 sent=")&&logged("rejected=1 rumble=1 userQuit=1 serverEnded=0"));
+        // Rumble back on control_channel_reliable, handed to the session as is.
+        bool rumble=false;for(const auto& c:player.controls)rumble=rumble||(c.size()>=4&&c[0]==0x0b&&c[1]==0x01);
+        assert(rumble&&logged("CLASSIC-PROBE stream rumble #1 sid=0 bytes=10"));
+        assert(playDecoder.started&&playDecoder.stopped&&playDecoder.units.size()==2);
+        for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find(serverPassword)==std::string::npos);
+    }
+    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback, bundle DTLS before PLAY, playable session (audio, input, rumble, quit) and release passed");
 }

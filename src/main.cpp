@@ -28,6 +28,7 @@
 #ifndef OPENNOW_HOST_PREVIEW
 #include "stream/stream.hpp"
 #include "classic_probe.hpp"
+#include "classic_play.hpp"
 #include "stream/WebSocketClient.hpp"
 #include <memory>
 #include <arpa/inet.h>
@@ -235,8 +236,10 @@ void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Gam
 // OPENNOW_CLASSIC_PROBE_DEFAULT=1 probes 3840x2160@120 HDR with upstream's exact body,
 // =2 adds the HEVC codec hint, =3 asks 3840x2160@120 SDR 10-bit and runs the bounded stream
 // attempt (SETUP/ANNOUNCE/PLAY, HEVC video into the native decoder, 75 s, then TEARDOWN +
-// DELETE). A marker file can ask the same with the word "stream". 0 (default) keeps launches
-// normal unless the file exists.
+// DELETE). A marker file can ask the same with the word "stream". =4 makes it a playable
+// classic session at the same profile: video, audio, DualSense/keyboard/mouse input and rumble
+// until the user quits (Options + touchpad, as on WebRTC) or the seat ends it, then TEARDOWN +
+// DELETE (marker word "play"). 0 (default) keeps launches normal unless the file exists.
 #ifndef OPENNOW_CLASSIC_PROBE_DEFAULT
 #define OPENNOW_CLASSIC_PROBE_DEFAULT 0
 #endif
@@ -245,6 +248,7 @@ bool classicProbeRequested(opennow::classic::ProbeTarget& target) noexcept {
     if(fd<0) {
         target={};target.hevcHint=OPENNOW_CLASSIC_PROBE_DEFAULT==2;
         if(OPENNOW_CLASSIC_PROBE_DEFAULT>=3){target.stream=true;target.hdr=false;}
+        if(OPENNOW_CLASSIC_PROBE_DEFAULT>=4)target.play=true;
         return OPENNOW_CLASSIC_PROBE_DEFAULT!=0;
     }
     char text[64]{};
@@ -424,11 +428,55 @@ bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fp
     return true;
 }
 bool classicSinkFrame(void*,const std::uint8_t* data,std::size_t size,bool) {return media.video(data,size);}
+// Classic audio: Opus stereo (upstream's audioTrack), RED primary extracted by the receiver.
+bool classicSinkAudioStart(void*,int payload,int redPayload) {
+    opennow::audio::Format format;format.channels=2;format.streams=1;format.coupled=1;format.payload=payload;format.redPayload=redPayload;
+    format.mapping={0,1};
+    return media.configureAudio(format);
+}
+void classicSinkAudio(void*,const std::uint8_t* data,std::size_t size,std::uint16_t sequence,std::uint8_t payloadType,std::uint32_t timestamp) {
+    media.audio(data,size,sequence,payloadType,timestamp);
+}
 void classicSinkStats(void*,opennow::classic::stream::SinkStats& stats) {
     stats.decoded=media.frames.load();stats.presented=media.presented.load();stats.dropped=media.dropped.load();stats.idr=media.idrFrames.load();
     stats.error=media.decodeError.load();stats.width=media.decodedWidth.load();stats.height=media.decodedHeight.load();
     stats.queueDepth=media.queueDepth.load();stats.queuePeak=media.queuePeak.load();stats.queueDrops=media.queueDrops.load();
     stats.recoveryResets=media.recoveryResets.load();stats.decodeCalls=media.decodeCalls.load();
+    stats.audioPackets=media.audioPackets.load();stats.audioErrors=media.audioErrors.load();stats.audioSamples=media.audioSamples.load();
+    stats.audioUnderruns=media.audioUnderruns.load();stats.audioConcealed=media.audioConcealed.load();stats.audioChannels=media.audioChannels.load();
+    stats.audioQueue=media.audioQueueFrames.load();
+}
+// Playable classic session (level 4): the render thread's pad state and input queue become
+// classic input, rumble goes back to the pad, and the usual quit (Options + touchpad) or app
+// exit ends the stream. The worker thread is inside classic::run meanwhile.
+struct ClassicPlay {opennow::classic::play::InputSource source;opennow::classic::play::InputSettings settings;};
+bool classicQuitRequested(void*) {
+    const int pending=command.load();
+    if(pending!=2&&pending!=10&&pending!=11)return false;
+    // The quit also cancelled HTTP; the seat release (CloudMatch DELETE) still has to go out.
+    if(activeHttp)activeHttp->cancelled.store(false);
+    return true;
+}
+void classicInputReady(void*,bool ready) {
+    if(ready)inputQueue.clear();
+    pthread_mutex_lock(&viewMutex);publishedInputReady=ready;pthread_mutex_unlock(&viewMutex);
+}
+void classicCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std::vector<std::uint8_t>>& packets) {
+    auto& play=*static_cast<ClassicPlay*>(p);
+    if(final){play.source.release(stamp,packets);return;}
+    PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
+    play.source.collect(pad,inputQueue,play.settings,sceKernelGetProcessTime(),stamp,packets);
+}
+void classicControl(void*,const std::uint8_t* data,std::size_t size) {
+    const auto rumble=opennow::wire::decodeRumble(data,size);
+    if(!rumble[0])return;
+    const auto now=sceKernelGetProcessTime();
+    pthread_mutex_lock(&viewMutex);
+    publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
+    pthread_mutex_unlock(&viewMutex);
+}
+void classicProgress(void*,const char* line) {
+    pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",line);pthread_mutex_unlock(&viewMutex);
 }
 void classicSinkStop(void*) {
     pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
@@ -710,6 +758,7 @@ void* worker(void*) {
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;
                         ClassicRtspSocket rtspSocket;
                         env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose,classicRtspPing};
+                        ClassicPlay play;
                         if(probeTarget.stream) {
                             env.level=3;env.streamMs=75000;
                             env.udp={nullptr,classicUdpOpen,classicUdpPort,classicUdpRoute,classicUdpSend,classicUdpReceive,classicUdpClose,classicUdpResolve};
@@ -719,8 +768,21 @@ void* worker(void*) {
                             std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic probe: %dx%d@%d stream test (up to 75 s)...",probeTarget.width,probeTarget.height,probeTarget.fps);
                             pthread_mutex_unlock(&viewMutex);
                         }
+                        if(probeTarget.play) {
+                            // Until the user quits; a queue may take a while (up to 30 min of polls).
+                            env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
+                            env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
+                            play.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
+                            env.session={&play,classicQuitRequested,classicInputReady,classicCollectInput,classicControl};
+                            env.cancelled=classicQuitRequested;env.progress=classicProgress;
+                            pthread_mutex_lock(&viewMutex);
+                            publishedLaunch=*chosen;
+                            std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic session: asking NVIDIA for %dx%d@%d...",probeTarget.width,probeTarget.height,probeTarget.fps);
+                            pthread_mutex_unlock(&viewMutex);
+                        }
                         const auto result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
-                        std::snprintf(rejected,sizeof(rejected),"classic probe %.100s",result.message);
+                        if(probeTarget.play&&result.userQuit)opennow_classic_note("CLASSIC-PROBE session ended by the user");
+                        else std::snprintf(rejected,sizeof(rejected),"classic %s %.100s",probeTarget.play?"session":"probe",result.message);
                     } else std::snprintf(rejected,sizeof(rejected),"classic probe: %.100s",cloud.view().message);
                 }
                 probed=true;

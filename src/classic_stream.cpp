@@ -3,12 +3,15 @@
 // PreparedNvstRtspSession::finish and nvst.rs run_nvst_video_receiver (see classic_stream.hpp).
 // Never logs keys, ICE credentials, ping payloads or the session ID.
 #include "classic_stream.hpp"
+#include "classic_audio.hpp"
 #include "classic_control.hpp"
 #include "classic_dtls.hpp"
+#include "classic_input.hpp"
 #include "classic_media.hpp"
 #include "classic_sctp.hpp"
 #include "random.hpp"
 #include <algorithm>
+#include <limits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +23,7 @@ namespace opennow::classic::stream {
 namespace m=opennow::classic::media;
 namespace sc=opennow::classic::sctp;
 namespace ctl=opennow::classic::control;
+namespace in=opennow::classic::input;
 namespace {
 struct Log {
     const Context& c;
@@ -277,7 +281,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     // keep running while PLAY is in flight. Everything below shares one pump.
     m::SrtpReceiver srtp(keys);m::FrameAssembler assembler(config.hevc);Reception reception;
     const bool sendReports=!params.rtcpOnSctp;
-    const auto armed=now();const auto deadline=armed+std::uint64_t(config.streamMs)*1000;
+    const auto armed=now();const auto deadline=config.streamMs?armed+std::uint64_t(config.streamMs)*1000:std::numeric_limits<std::uint64_t>::max();
     std::uint64_t started=armed,lastVideoPing=0,lastBundlePing=0,lastReport=0,lastKeepalive=armed,lastStats=armed,firstFrameAt=0,lastFrameAt=0,lastPacketAt=0;
     std::uint64_t dtlsStartedAt=0,lastControllingCheck=0;unsigned long long bundleNatt=0;unsigned controllingChecks=0;
     std::string nattShape;
@@ -306,6 +310,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                        packetIndexJumps=0,auLogs=0,keyframeLogs=0;
     std::optional<std::uint32_t> lastPacketIndex;unsigned lastLossCount=0;unsigned long long jumpsAtLastFrame=0;
     std::uint64_t tiebreaker=0;randomBytes(&tiebreaker,sizeof(tiebreaker));
+    // Audio (DTLS-SRTP Opus on the bundle) and the playable session (input, rumble, quit).
+    std::optional<audio::CmReceiver> audioReceiver;bool audioStarted=false;
+    unsigned long long audioDecryptFailed=0,audioPreKeys=0,audioOther=0,bundleRtcp=0,audioLogs=0;std::uint32_t audioSsrc=0;
+    const bool interactive=c.play.active();bool quit=false,inputReadyNotified=false,inputClosed=false;
+    in::Codec inputCodec;std::map<std::uint32_t,unsigned long long> inputSent;unsigned long long inputErrors=0,inputLogs=0,rumbleLogs=0;
+    std::uint64_t lastInputStats=0;
     const char* stopReason="time limit reached";
     const bool useDtls=dtlsReady&&!unified;
     if(!useDtls)log("CLASSIC-PROBE stream bundle DTLS off (%s)",unified?"unified socket":"no local certificate");
@@ -369,9 +379,34 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 const auto described=dtls::normalizeFingerprint(remoteFingerprint.value_or(""));
                 log("CLASSIC-PROBE stream DTLS connected after=%llums cipher=%s srtp=%s peerFingerprintMatch=%d records=%u",
                     (unsigned long long)((t-dtlsStartedAt)/1000),endpoint.cipher().c_str(),endpoint.srtpProfile().c_str(),!peer.empty()&&peer==described,endpoint.records());
+                // DTLS-SRTP receive keys for the bundle audio (the seat's half of the exported material).
+                std::uint8_t material[60];audio::CmKeys audioKeys;const unsigned tag=endpoint.srtpTagLength();
+                const bool keyed=tag&&endpoint.srtpMaterial(material)&&audio::receiveKeys(material,true,tag,audioKeys);
+                std::memset(material,0,sizeof(material));
+                if(keyed)audioReceiver.emplace(audioKeys);
+                std::memset(&audioKeys,0,sizeof(audioKeys));
+                log("CLASSIC-PROBE stream audio keys %s (tag=%u bytes)",keyed?"ready":"unavailable",tag);
             } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
                        static_cast<unsigned>(-endpoint.lastError()),endpoint.records());
         }
+    };
+    auto sendInput=[&](const std::vector<std::vector<std::uint8_t>>& packets,std::uint64_t t) {
+        for(const auto& packet:packets) {
+            std::vector<in::Encoded> encoded;
+            const auto error=inputCodec.encode(packet.data(),packet.size(),t-armed,encoded);
+            if(error!=in::Error::none){if(++inputErrors<=4)log("CLASSIC-STREAM input packet rejected bytes=%zu error=%d",packet.size(),static_cast<int>(error));continue;}
+            for(const auto& e:encoded) {
+                const auto sid=in::sid(e.route);
+                const bool ok=sendControl(sid,e.bytes,t);
+                if(ok){++inputSent[e.type];++out.inputPackets;}
+                if(++inputLogs<=8)log("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
+            }
+        }
+    };
+    auto inputSummary=[&]{
+        std::string text;char t[40];
+        for(const auto& [type,count]:inputSent){std::snprintf(t,sizeof(t),"%s%s:%llu",text.empty()?"":" ",in::typeName(type),count);text+=t;}
+        return text;
     };
     // SCTP timers, channel opening, inbound control messages, and the client control plane
     // (upstream run_nvst_webrtc_bundle: only after PLAY for keepalive/QoS/IDR).
@@ -399,6 +434,18 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 ++controlCodes[static_cast<unsigned>(data[at]|data[at+1]<<8)];at+=4+len;
             }
             if(controlIn<=40)log("CLASSIC-STREAM control in #%llu sid=%u label=%s bytes=%zu %s",controlIn,message.sid,label,data.size(),ctl::describe(data.data(),data.size()).c_str());
+            if(message.sid==sc::sidControlReliable||message.sid==sc::sidControlPartial) {
+                for(std::size_t at=0;data.size()-at>=4;) {
+                    const unsigned code=data[at]|data[at+1]<<8;const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
+                    if(code==0x010b){++out.rumble;if(++rumbleLogs<=5)log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu",out.rumble,message.sid,len);}
+                    if(code==0x0109&&!out.serverEnded) {
+                        out.serverEnded=true;
+                        log("CLASSIC-PROBE stream server ended the session (0x0109 bytes=%zu wire=%02x%02x%02x%02x)",len,len>0?data[at+4]:0,len>1?data[at+5]:0,len>2?data[at+6]:0,len>3?data[at+7]:0);
+                    }
+                    at+=4+len;
+                }
+                if(c.play.control)c.play.control(c.play.context,data.data(),data.size());
+            }
             if(message.sid==sc::sidControlReliable&&!inputVersion) {
                 if(const auto v=ctl::inputProtocolVersion(data.data(),data.size())){inputVersion=v;log("CLASSIC-PROBE stream control input version=%u after=%llums",*v,ms(armed));}
             }
@@ -408,6 +455,16 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(inputVersion&&!activationSent) {
                 bool all=true;for(const auto& command:ctl::activationChain((t-armed)))all=sendControl(sc::sidControlReliable,command,t)&&all;
                 activationSent=true;log("CLASSIC-PROBE stream control activation sent=%d (window state 19, cursor capture, input enable)",all);
+            }
+            // Playable session: renderer input through the classic codec (SID 0 keys/buttons/wheel,
+            // SID 6 mouse motion, SID 10 gamepad state). Only counts and types are logged.
+            if(interactive&&!inputClosed&&activationSent&&c.play.collectInput&&channels.isOpen(sc::sidControlPartial)&&channels.isOpen(sc::sidInputPartial)) {
+                if(!inputReadyNotified) {
+                    inputReadyNotified=true;if(c.play.inputReady)c.play.inputReady(c.play.context,true);
+                    log("CLASSIC-PROBE stream input ready after=%llums (version %d)",ms(armed),inputVersion?static_cast<int>(*inputVersion):-1);
+                }
+                std::vector<std::vector<std::uint8_t>> packets;c.play.collectInput(c.play.context,t-armed,false,packets);
+                sendInput(packets,t);
             }
             if(const auto range=recovery.rfiDue(t)) {
                 const bool ok=sendControl(sc::sidControlReliable,ctl::frameInvalidation(range->first,range->second,0),t);
@@ -450,6 +507,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     // One pass over both sockets; false on a socket error.
     auto pump=[&]()->bool {
         const auto t=now();
+        if(interactive&&!quit&&c.play.stopRequested&&c.play.stopRequested(c.play.context)){quit=true;log("CLASSIC-PROBE stream user quit after=%llums playing=%d",ms(armed),playing);}
         // NattHolePunch::SendPing (v6: USERNAME pingPayload:localUfrag, HMAC with the DESCRIBE password).
         if(t-lastVideoPing>=(videoPeerSeen?100000u:20000u)) {
             bool sent=false;
@@ -590,6 +648,21 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             }
             if(stun==m::Stun::request||stun==m::Stun::success){++bundleStun;if(!bundlePeerSeen)log("CLASSIC-STREAM bundle peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",ms(armed));bundlePeerSeen=true;}
             else if(stun==m::Stun::notStun&&d[0]>=20&&d[0]<=63){++bundleDtls;if(useDtls)endpoint.input(d,size);}
+            else if(stun==m::Stun::notStun&&size>=12&&d[0]>>6==2) {
+                if(d[1]>=192&&d[1]<=223){++bundleRtcp;continue;}
+                // Audio: SRTP (DTLS-SRTP keys) Opus 111 / RED 63 from the seat.
+                if(!audioReceiver){++audioPreKeys;continue;}
+                m::Rtp header;m::Bytes opus;
+                if(!audioReceiver->unprotect(d,size,header,opus)) {
+                    if(++audioDecryptFailed<=4)log("CLASSIC-STREAM audio decrypt failed #%llu bytes=%zu pt=%u authFailed=%llu",audioDecryptFailed,size,d[1]&0x7fu,audioReceiver->authFailed);
+                    continue;
+                }
+                if(header.payloadType!=audio::opusPayload&&header.payloadType!=audio::redPayload){if(++audioOther<=4)log("CLASSIC-STREAM bundle RTP pt=%u ssrc=%08x bytes=%zu (not audio)",header.payloadType,header.ssrc,size);continue;}
+                ++out.audioPackets;
+                if(audioSsrc!=header.ssrc){if(audioSsrc)log("CLASSIC-STREAM audio ssrc changed %08x -> %08x",audioSsrc,header.ssrc);audioSsrc=header.ssrc;}
+                if(++audioLogs<=3)log("CLASSIC-PROBE stream audio packet #%llu seq=%u pt=%u ts=%u ssrc=%08x opus=%zu playing=%d",out.audioPackets,header.sequence,header.payloadType,header.timestamp,header.ssrc,opus.size(),playing);
+                if(audioStarted&&c.sink.audio)c.sink.audio(c.sink.context,opus.data(),opus.size(),header.sequence,header.payloadType,header.timestamp);
+            }
             else if(stun==m::Stun::notStun)++other;
             if(bundleIn<=6)log("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
         }
@@ -622,6 +695,13 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 recovery.keyframeNeeded(),recovery.rfiSent,recovery.idrSent,recovery.recoveredI,recovery.recoveredIntraRefresh,recovery.recoveredRefPicI,
                 sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets,sink.decodeCalls,association.established(),channels.isOpen(sc::sidControlReliable),
                 channels.isOpen(sc::sidControlPartial),controlIn,qosSent,acksSent);
+            log("CLASSIC-STREAM audio t=%llus packets=%llu decryptFailed=%llu preKeys=%llu other=%llu rtcp=%llu started=%d decoderPackets=%u errors=%u samples=%u concealed=%u underruns=%u queue=%u channels=%u",
+                (unsigned long long)((t2-armed)/1000000),out.audioPackets,audioDecryptFailed,audioPreKeys,audioOther,bundleRtcp,audioStarted,
+                sink.audioPackets,sink.audioErrors,sink.audioSamples,sink.audioConcealed,sink.audioUnderruns,sink.audioQueue,sink.audioChannels);
+            if(interactive&&t2-lastInputStats>=10000000) {
+                lastInputStats=t2;
+                log("CLASSIC-STREAM input t=%llus ready=%d sent=%llu [%s] rejected=%llu rumble=%llu",(unsigned long long)((t2-armed)/1000000),inputReadyNotified,out.inputPackets,inputSummary().c_str(),inputErrors,out.rumble);
+            }
             statsFrames=out.frames;lastStats=t2;
         }
         return true;
@@ -629,13 +709,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     // wait_authenticated_transport: DTLS before PLAY, at most 20 s.
     if(useDtls) {
         const auto until=armed+20000000;
-        while(now()<until&&now()<deadline&&endpoint.state()!=dtls::State::connected&&endpoint.state()!=dtls::State::failed)
+        while(!quit&&now()<until&&now()<deadline&&endpoint.state()!=dtls::State::connected&&endpoint.state()!=dtls::State::failed)
             if(!pump()){socketError=true;break;}
         if(endpoint.state()!=dtls::State::connected)
             log("CLASSIC-PROBE stream DTLS not connected before PLAY (state=%d after %llums, bundleIn=%llu stun=%llu dtlsIn=%llu dtlsOut=%llu): sending PLAY anyway",
                 static_cast<int>(endpoint.state()),ms(armed),bundleIn,bundleStun,bundleDtls,dtlsSent);
     }
     if(socketError)STOP("UDP socket error before PLAY");
+    if(quit){out.userQuit=true;STOP("user quit before PLAY");}
     if(!disablePlay) {
         auto headers=c.common;headers.emplace_back("Session",c.session);
         rtsp::Response response;
@@ -652,13 +733,29 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
 
     sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,config.width,config.height,config.fps);
     log("CLASSIC-PROBE stream decoder %s codec=%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",config.width,config.height,config.fps);
+    if(sinkStarted&&c.sink.audioStart&&c.sink.audio) {
+        audioStarted=c.sink.audioStart(c.sink.context,audio::opusPayload,audio::redPayload);
+        log("CLASSIC-PROBE stream audio decoder %s (opus pt=%u red=%u stereo 48 kHz, keys=%d)",audioStarted?"started":"unavailable",audio::opusPayload,audio::redPayload,audioReceiver.has_value());
+    }
     playing=true;started=now();
     for(;;) {
         const auto t=now();
         if(t>=deadline)break;
+        if(quit){stopReason="user quit";out.userQuit=true;break;}
+        if(out.serverEnded){stopReason="server ended the session";break;}
         if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){stopReason="no video within the startup window";break;}
         if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){stopReason="video stopped";break;}
         if(!pump()){stopReason="socket error";break;}
+    }
+    if(inputReadyNotified) {
+        // Release held keys, buttons and the pad, then give SCTP a moment to deliver them.
+        inputClosed=true;
+        std::vector<std::vector<std::uint8_t>> packets;c.play.collectInput(c.play.context,now()-armed,true,packets);
+        sendInput(packets,now());flushSctp();
+        const auto until=now()+150000;
+        while(now()<until&&association.outstanding())if(!pump())break;
+        if(c.play.inputReady)c.play.inputReady(c.play.context,false);
+        log("CLASSIC-PROBE stream input released packets=%zu outstanding=%zu",packets.size(),association.outstanding());
     }
     if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,out.sink);
     if(sinkStarted&&c.sink.stop)c.sink.stop(c.sink.context);
@@ -682,6 +779,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             inputVersion?static_cast<int>(*inputVersion):-1,activationSent,controlIn,codes.c_str(),controlKeepalives,qosSent,acksSent,bw.estimateKbps,
             association.stats.packetsIn,association.stats.packetsOut,association.stats.retransmits,association.stats.badChecksum);
     }
+    log("CLASSIC-PROBE stream audio packets=%llu decryptFailed=%llu authFailed=%llu preKeys=%llu other=%llu rtcp=%llu started=%d decoderPackets=%u errors=%u samples=%u concealed=%u underruns=%u",
+        out.audioPackets,audioDecryptFailed,audioReceiver?audioReceiver->authFailed:0ULL,audioPreKeys,audioOther,bundleRtcp,audioStarted,
+        out.sink.audioPackets,out.sink.audioErrors,out.sink.audioSamples,out.sink.audioConcealed,out.sink.audioUnderruns);
+    if(interactive)log("CLASSIC-PROBE stream input ready=%d sent=%llu [%s] rejected=%llu rumble=%llu userQuit=%d serverEnded=%d",
+        inputReadyNotified,out.inputPackets,inputSummary().c_str(),inputErrors,out.rumble,out.userQuit,out.serverEnded);
     std::snprintf(out.message,sizeof(out.message),"%s: %llu frames (%llu key) %.1f fps, decoded %u presented %u %dx%d",stopReason,out.frames,out.keyframes,out.fps,
                   out.sink.decoded,out.sink.presented,out.sink.width,out.sink.height);
     return out;
