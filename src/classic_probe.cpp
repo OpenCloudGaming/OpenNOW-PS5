@@ -167,6 +167,7 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
     config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
     config.bitrateKbps=probe.bitrateKbps>0?static_cast<unsigned>(probe.bitrateKbps):100000;
+    config.audioChannels=probe.audioChannels==6||probe.audioChannels==8?probe.audioChannels:2;
     config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;config.stallMs=env.stallMs;
     config.bundleIp=result.bundleIp;config.bundlePort=static_cast<std::uint16_t>(result.bundlePort);
     config.mediaIp=result.mediaIp;config.mediaPort=static_cast<std::uint16_t>(result.mediaPort);
@@ -325,7 +326,10 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     cJSON_AddBoolToObject(r,"useOps",true);
     cJSON_AddNumberToObject(r,"audioMode",2);
     auto* meta=cJSON_AddArrayToObject(r,"metaData");
-    const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo"};const char* values[]={"1",subSession?subSession:"","2"};
+    // Stereo keeps upstream's exact shape ("2"); surround carries the channel count like cloud.cpp.
+    const bool surround=target.audioChannels==6||target.audioChannels==8;
+    const std::string channels=std::to_string(surround?target.audioChannels:2);
+    const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo"};const char* values[]={"1",subSession?subSession:"",channels.c_str()};
     for(int i=0;i<3;++i){auto* m=cJSON_CreateObject();cJSON_AddStringToObject(m,"key",keys[i]);cJSON_AddStringToObject(m,"value",values[i]);cJSON_AddItemToArray(meta,m);}
     cJSON_AddNumberToObject(r,"sdrHdrMode",target.hdr?1:0);
     cJSON_AddNullToObject(r,"clientDisplayHdrCapabilities");
@@ -338,7 +342,7 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     cJSON_AddNullToObject(r,"partnerCustomData");
     cJSON_AddBoolToObject(r,"accountLinked",accountLinked);
     cJSON_AddBoolToObject(r,"enablePersistingInGameSettings",true);
-    cJSON_AddNumberToObject(r,"requestedAudioFormat",0);
+    cJSON_AddNumberToObject(r,"requestedAudioFormat",surround?(target.audioChannels==8?3:2):0);
     cJSON_AddNumberToObject(r,"userAge",25);
     auto* f=cJSON_AddObjectToObject(r,"requestedStreamingFeatures");
     cJSON_AddBoolToObject(f,"reflex",target.fps>=120);

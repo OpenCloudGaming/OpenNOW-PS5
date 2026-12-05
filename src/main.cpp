@@ -426,10 +426,17 @@ bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fp
     return true;
 }
 bool classicSinkFrame(void*,const std::uint8_t* data,std::size_t size,bool) {return media.video(data,size);}
-// Classic audio: Opus stereo (upstream's audioTrack), RED primary extracted by the receiver.
-bool classicSinkAudioStart(void*,int payload,int redPayload) {
-    opennow::audio::Format format;format.channels=2;format.streams=1;format.coupled=1;format.payload=payload;format.redPayload=redPayload;
-    format.mapping={0,1};
+// Classic audio: Opus stereo (upstream's audioTrack), or multistream Opus for 5.1/7.1 with the
+// layouts GFN's WebRTC multiopus offers use; RED primary extracted by the receiver. A surround
+// decoder that cannot start falls back to stereo, and Media's receiver drops back to stereo
+// when the server sends stereo packets anyway.
+bool classicSinkAudioStart(void*,int payload,int redPayload,unsigned channels) {
+    opennow::audio::Format format;format.payload=payload;format.redPayload=redPayload;
+    if(channels==6){format.channels=6;format.streams=4;format.coupled=2;format.mapping={0,4,1,2,3,5};}
+    else if(channels==8){format.channels=8;format.streams=5;format.coupled=3;format.mapping={0,6,1,2,3,4,5,7};}
+    if(format.channels&&opennow::audio::validFormat(format)&&media.configureAudio(format))return true;
+    if(format.channels){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-STREAM audio %u channels unavailable, using stereo",channels);opennow_classic_note(line);}
+    format.channels=2;format.streams=1;format.coupled=1;format.mapping={0,1};
     return media.configureAudio(format);
 }
 void classicSinkAudio(void*,const std::uint8_t* data,std::size_t size,std::uint16_t sequence,std::uint8_t payloadType,std::uint32_t timestamp) {
@@ -750,6 +757,8 @@ void* worker(void*) {
 #endif
                 const char* skip=nullptr;
                 classicLaunch=classicDebug||opennow::classic::targetFor(*chosen,probeTarget,skip);
+                // Same channel request as the WebRTC launch (stereo while audioCapacity is 2).
+                probeTarget.audioChannels=opennow::audio::requestedChannels(chosen->audio_mode,audioCapacity);
                 if(!classicLaunch&&chosen->engine==opennow::StreamEngine::classic) {
                     // Classic only: say why instead of silently using WebRTC.
                     streamFailure[0]=0;

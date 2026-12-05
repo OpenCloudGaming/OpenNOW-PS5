@@ -23,6 +23,7 @@ struct ProbeTarget {
     bool rtcpOnSctp=false; // stream attempt: keep the server's rtcpOnSctp (RR then needs the SCTP bundle)
     bool stream=false;   // run the level-3 stream attempt (marker word "stream")
     bool play=false;     // playable session (marker word "play"): stream until the user quits, with audio and input
+    unsigned audioChannels=2; // 6/8: surroundAudioInfo + requestedAudioFormat as the WebRTC request asks
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),

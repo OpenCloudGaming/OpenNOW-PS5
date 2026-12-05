@@ -734,8 +734,9 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,config.width,config.height,config.fps);
     log("CLASSIC-PROBE stream decoder %s codec=%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",config.width,config.height,config.fps);
     if(sinkStarted&&c.sink.audioStart&&c.sink.audio) {
-        audioStarted=c.sink.audioStart(c.sink.context,audio::opusPayload,audio::redPayload);
-        log("CLASSIC-PROBE stream audio decoder %s (opus pt=%u red=%u stereo 48 kHz, keys=%d)",audioStarted?"started":"unavailable",audio::opusPayload,audio::redPayload,audioReceiver.has_value());
+        audioStarted=c.sink.audioStart(c.sink.context,audio::opusPayload,audio::redPayload,config.audioChannels);
+        log("CLASSIC-PROBE stream audio decoder %s (opus pt=%u red=%u channels=%u 48 kHz, keys=%d)",audioStarted?"started":"unavailable",audio::opusPayload,audio::redPayload,
+            config.audioChannels,audioReceiver.has_value());
     }
     playing=true;started=now();
     for(;;) {

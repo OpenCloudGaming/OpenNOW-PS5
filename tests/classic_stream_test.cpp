@@ -180,7 +180,7 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
 struct Decoder {bool started=false,stopped=false,hevc=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
                std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;};
-bool sinkAudioStart(void* p,int payload,int red){assert(payload==111&&red==63);static_cast<Decoder*>(p)->audioStarted=true;return true;}
+bool sinkAudioStart(void* p,int payload,int red,unsigned channels){assert(payload==111&&red==63&&channels==2);static_cast<Decoder*>(p)->audioStarted=true;return true;}
 void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
 // The PS5 side of the playable session: one burst of input, quit once audio and rumble arrived.
 struct Player {

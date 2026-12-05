@@ -44,8 +44,9 @@ struct Sink {
     bool (*frame)(void*,const std::uint8_t*,std::size_t,bool keyframe)=nullptr;
     void (*stats)(void*,SinkStats&)=nullptr;
     void (*stop)(void*)=nullptr;
-    // Optional audio: Opus payload type (and RED, -1 without) once the decoder runs, then RTP packets.
-    bool (*audioStart)(void*,int payload,int redPayload)=nullptr;
+    // Optional audio: Opus payload type (and RED, -1 without) and the channel count asked of
+    // CloudMatch (2, 6 or 8) once the decoder runs, then RTP packets.
+    bool (*audioStart)(void*,int payload,int redPayload,unsigned channels)=nullptr;
     void (*audio)(void*,const std::uint8_t*,std::size_t,std::uint16_t sequence,std::uint8_t payloadType,std::uint32_t timestamp)=nullptr;
 };
 // Playable session hooks (all optional; none set = bounded probe).
@@ -63,7 +64,7 @@ struct Session {
     bool active() const {return stopRequested||collectInput;}
 };
 struct Config {
-    unsigned width=3840,height=2160,fps=120,bitrateKbps=100000,bitDepth=10;
+    unsigned width=3840,height=2160,fps=120,bitrateKbps=100000,bitDepth=10,audioChannels=2;
     bool hevc=true;
     bool keepServerRtcpOnSctp=false; // announce the DESCRIBE value (needs the SCTP bundle for RR)
     unsigned streamMs=75000,startupMs=20000,stallMs=5000; // streamMs 0: until the session ends

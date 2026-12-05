@@ -93,6 +93,15 @@ int main() {
         assert(!classic::targetFor(sdr,t,why)&&why);
     }
 
+    // Surround (audio_mode 5.1/7.1 with an output that takes it): channel count and format like the WebRTC request.
+    for(unsigned channels:{6u,8u}) {
+        classic::ProbeTarget surround;surround.audioChannels=channels;
+        auto* root=cJSON_Parse(classic::createBody(surround,42,"x",false,"d","s").c_str());const auto* r=item(root,"sessionRequestData");
+        assert(item(r,"requestedAudioFormat")->valueint==(channels==8?3:2));
+        const cJSON* entry;bool found=false;
+        cJSON_ArrayForEach(entry,item(r,"metaData"))if(!std::strcmp(item(entry,"key")->valuestring,"surroundAudioInfo"))found=std::stoul(item(entry,"value")->valuestring)==channels;
+        assert(found);cJSON_Delete(root);
+    }
     // Body: upstream native build_create_body, never the browser/WebRTC markers.
     {
         const auto body=classic::createBody(classic::ProbeTarget{},42,"Fixture Game",true,"device-id","sub-session");
@@ -113,6 +122,7 @@ int main() {
         const cJSON* entry;bool sub=false;
         cJSON_ArrayForEach(entry,item(r,"metaData")){assert(std::strcmp(item(entry,"key")->valuestring,"GSStreamerType"));if(!std::strcmp(item(entry,"key")->valuestring,"SubSessionId"))sub=!std::strcmp(item(entry,"value")->valuestring,"sub-session");}
         assert(sub&&cJSON_GetArraySize(item(r,"metaData"))==3);
+        cJSON_ArrayForEach(entry,item(r,"metaData"))if(!std::strcmp(item(entry,"key")->valuestring,"surroundAudioInfo"))assert(!std::strcmp(item(entry,"value")->valuestring,"2"));
         cJSON_Delete(root);
         classic::ProbeTarget sdr;assert(classic::parseTarget("1920x1080@60 8bit",sdr));
         root=cJSON_Parse(classic::createBody(sdr,42,"x",false,"d","s").c_str());r=item(root,"sessionRequestData");
