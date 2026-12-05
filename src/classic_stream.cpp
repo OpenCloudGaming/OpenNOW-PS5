@@ -42,19 +42,25 @@ std::string hexText(const unsigned char* raw,std::size_t size) {
     std::string out;char hex[3];for(std::size_t i=0;i<size;++i){std::snprintf(hex,sizeof(hex),"%02X",raw[i]);out+=hex;}return out;
 }
 struct Sockets {
-    const Udp& udp;int video=-1,bundle=-1;
-    explicit Sockets(const Udp& u):udp(u){}
+    const Udp& udp;const Log& log;int video=-1,bundle=-1;
+    Sockets(const Udp& u,const Log& l):udp(u),log(l){}
     ~Sockets(){if(video>=0)udp.close(udp.context,video);if(bundle>=0&&bundle!=video)udp.close(udp.context,bundle);}
-    // reserve_nvst_socket_pair: 49005/49006 first, then a dynamic adjacent pair.
+    bool pair(std::uint16_t port,const char* selection) {
+        video=udp.open(udp.context,port);
+        if(video<0){log("CLASSIC-STREAM reserve %s video=%u unavailable",selection,port);return false;}
+        const auto bound=udp.port(udp.context,video);
+        if(!bound||bound==65535){log("CLASSIC-STREAM reserve %s video=%u local=%u unusable",selection,port,bound);udp.close(udp.context,video);video=-1;return false;}
+        bundle=udp.open(udp.context,static_cast<std::uint16_t>(bound+1));
+        if(bundle>=0){log("CLASSIC-PROBE stream reserved selection=%s video=%u bundle=%u",selection,static_cast<unsigned>(bound),static_cast<unsigned>(bound+1));return true;}
+        log("CLASSIC-STREAM reserve %s video=%u bundle=%u unavailable",selection,static_cast<unsigned>(bound),static_cast<unsigned>(bound+1));
+        udp.close(udp.context,video);video=-1;return false;
+    }
+    // reserve_nvst_socket_pair: 49005/49006 first (official useReserved pair), then a few fixed
+    // adjacent pairs (PS5 deviation), then upstream's dynamic adjacent pair (32 attempts).
     bool reserve() {
-        video=udp.open(udp.context,49005);
-        if(video>=0){bundle=udp.open(udp.context,49006);if(bundle>=0)return true;udp.close(udp.context,video);video=-1;}
-        for(int attempt=0;attempt<32;++attempt) {
-            video=udp.open(udp.context,0);if(video<0)return false;
-            const auto port=udp.port(udp.context,video);
-            if(port&&port<65535){bundle=udp.open(udp.context,static_cast<std::uint16_t>(port+1));if(bundle>=0)return true;}
-            udp.close(udp.context,video);video=-1;
-        }
+        if(pair(49005,"preferred"))return true;
+        for(const std::uint16_t port:{std::uint16_t{49007},std::uint16_t{49105},std::uint16_t{50005},std::uint16_t{55005}})if(pair(port,"fixed"))return true;
+        for(int attempt=0;attempt<32;++attempt)if(pair(0,"dynamic"))return true;
         return false;
     }
 };
@@ -86,7 +92,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     log("CLASSIC-PROBE stream describe control=%s ping=%d remoteUfrag=%d remotePassword=%d remoteFingerprint=%d disablePlay=%d rtcpOnSctp=%d unified=%d qos=%d/%d/%d",
         control.c_str(),describedPing,remoteUfrag?1:0,remotePassword?1:0,remoteFingerprint?1:0,disablePlay,describedRtcpOnSctp,describedUnified,qos.feedback,qos.timings,qos.blobStats);
 
-    Sockets sockets(c.udp);
+    Sockets sockets(c.udp,log);
     if(!sockets.reserve())STOP("could not reserve the UDP video/bundle pair");
     const auto mjolnirPort=c.udp.port(c.udp.context,sockets.video),bundlePort=c.udp.port(c.udp.context,sockets.bundle);
     log("CLASSIC-PROBE stream sockets video=%u bundle=%u",mjolnirPort,bundlePort);

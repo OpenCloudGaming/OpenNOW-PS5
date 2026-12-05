@@ -300,31 +300,60 @@ bool classicRtspPing(void* p) {
     return s.ws->send_ping(payload,sizeof(payload));
 }
 // Milestones 3-4 media path: plain UDP sockets (PS5 socket adapter) and the native Media pipeline.
+// FreeBSD/sceNet sockaddr_in carries sin_len; libpeer sets it explicitly on PS5, so do the same.
+sockaddr_in classicAddress(std::uint32_t ip,std::uint16_t port) {
+    sockaddr_in address{};
+    if constexpr(requires{address.sin_len;})address.sin_len=sizeof(address);
+    address.sin_family=AF_INET;address.sin_port=htons(port);address.sin_addr.s_addr=htonl(ip);return address;
+}
+void classicUdpNote(const char* what,int fd,std::uint16_t port,int error) {
+    char line[128];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp %s failed fd=%d port=%u errno=%d (%s)",what,fd,port,error,std::strerror(error));
+    opennow_classic_note(line);
+}
 int classicUdpOpen(void*,std::uint16_t port) {
-    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0)return -1;
-    int size=8*1024*1024;setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size));
-    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);address.sin_addr.s_addr=htonl(INADDR_ANY);
-    if(bind(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0){ps5_socket_close(fd);return -1;}
+    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+    if(fd<0){classicUdpNote("socket",fd,port,errno);return -1;}
+    // Upstream asks for 8 MiB; sceNet rejects large values, so walk down and keep the first accepted size.
+    static constexpr int sizes[]{8<<20,4<<20,2<<20,1<<20,512<<10,256<<10};
+    int accepted=0,lastError=0;
+    for(const int size:sizes){if(setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,sizeof(size))==0){accepted=size;break;}lastError=errno;}
+    const auto address=classicAddress(INADDR_ANY,port);
+    if(bind(fd,reinterpret_cast<const sockaddr*>(&address),sizeof(address))<0){
+        const int error=errno;classicUdpNote("bind",fd,port,error);ps5_socket_close(fd);errno=error;return -1;
+    }
     int actual=0;socklen_t length=sizeof(actual);getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&actual,&length);
-    char line[96];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp bound port=%u rcvbuf=%d",port,actual);opennow_classic_note(line);
+    sockaddr_in local{};socklen_t localLength=sizeof(local);
+    const int named=getsockname(fd,reinterpret_cast<sockaddr*>(&local),&localLength);
+    const int nameError=named<0?errno:0;
+    char line[192];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp bound fd=%d requested=%u local=%u getsockname=%d errno=%d len=%u family=%u rcvbuf requested=%d actual=%d lastRejectErrno=%d",
+        fd,port,named==0?ntohs(local.sin_port):0u,named,nameError,static_cast<unsigned>(localLength),static_cast<unsigned>(local.sin_family),accepted,actual,lastError);
+    opennow_classic_note(line);
     return fd;
 }
 std::uint16_t classicUdpPort(void*,int fd) {
     sockaddr_in address{};socklen_t length=sizeof(address);
-    return getsockname(fd,reinterpret_cast<sockaddr*>(&address),&length)==0?ntohs(address.sin_port):0;
+    if(getsockname(fd,reinterpret_cast<sockaddr*>(&address),&length)!=0){classicUdpNote("getsockname",fd,0,errno);return 0;}
+    return ntohs(address.sin_port);
 }
 bool classicUdpRoute(void*,const char* peer,char* out,std::size_t size) {
-    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0)return false;
-    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(9);
+    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0){classicUdpNote("route socket",fd,9,errno);return false;}
+    auto address=classicAddress(0,9);
     bool ok=inet_pton(AF_INET,peer,&address.sin_addr)==1&&connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0;
+    if(!ok)classicUdpNote("route connect",fd,9,errno);
     sockaddr_in local{};socklen_t length=sizeof(local);
     ok=ok&&getsockname(fd,reinterpret_cast<sockaddr*>(&local),&length)==0&&local.sin_addr.s_addr!=0;
     if(ok){const auto ip=ntohl(local.sin_addr.s_addr);std::snprintf(out,size,"%u.%u.%u.%u",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255);}
     ps5_socket_close(fd);return ok;
 }
 bool classicUdpSend(void*,int fd,const std::uint8_t* data,std::size_t size,std::uint32_t ip,std::uint16_t port) {
-    sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port);address.sin_addr.s_addr=htonl(ip);
-    return sendto(fd,data,size,0,reinterpret_cast<sockaddr*>(&address),sizeof(address))==static_cast<ssize_t>(size);
+    const auto address=classicAddress(ip,port);
+    const auto sent=sendto(fd,data,size,0,reinterpret_cast<const sockaddr*>(&address),sizeof(address));
+    if(sent!=static_cast<ssize_t>(size)){
+        static unsigned failures=0;
+        if(failures++<8)classicUdpNote("sendto",fd,port,errno);
+        return false;
+    }
+    return true;
 }
 long classicUdpReceive(void*,int fd,std::uint8_t* data,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned timeoutMs) {
     pollfd waiting{fd,POLLIN,0};

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 using namespace opennow;
@@ -45,11 +46,11 @@ Response cloud(void*,const char* method,const char*,const char*,const char*,cons
 }
 // Fake Mjolnir/bundle peer.
 struct Net {
-    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::map<int,std::deque<media::Bytes>> inbox;
+    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::map<int,std::deque<media::Bytes>> inbox;
     bool served=false;unsigned rr=0,natt=0,bundleIce=0;media::Bytes keyframe,delta;
 };
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
-int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);const int h=static_cast<int>(n.ports.size())+3;n.ports[h]=port?port:50000;return h;}
+int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;n.ports[h]=port?port:50000;return h;}
 std::uint16_t udpPort(void* p,int h){return static_cast<Net*>(p)->ports[h];}
 bool udpRoute(void*,const char* ip,char* out,std::size_t size){assert(!std::strcmp(ip,"203.0.113.9"));std::snprintf(out,size,"192.168.1.20");return true;}
 media::Bytes nvPacket(const media::SrtpKeys& keys,std::uint16_t sequence,std::uint32_t frame,std::uint8_t flags,unsigned shard,unsigned data,const media::Bytes& payload) {
@@ -133,11 +134,21 @@ int main() {
     assert(decoder.units.size()==2&&decoder.units[0]==net.keyframe&&decoder.keys[0]&&decoder.units[1]==net.delta&&!decoder.keys[1]);
     assert(result.frames==2&&result.keyframes==1&&result.decoded==2);
     assert(logged("CLASSIC-PROBE stream ANNOUNCE status=200")&&logged("decrypt failed #1")&&logged("video peer answered STUN (success)"));
+    assert(logged("CLASSIC-PROBE stream reserved selection=preferred video=49005 bundle=49006"));
     assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=2 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
     const auto key=media::attribute(announce,"runtime.encryptionKey").value();
     const auto pwd=media::attribute(announce,"ice-pwd").value();
     for(const auto& l:notes)assert(l.find(serverPassword)==std::string::npos&&l.find(pingPayload)==std::string::npos&&l.find(key)==std::string::npos&&
                                    l.find(pwd)==std::string::npos&&l.find("seat-secret-id")==std::string::npos);
-    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR and release passed");
+    // Reservation fallback: preferred and fixed pairs taken -> dynamic adjacent pair (getsockname port + 1).
+    {
+        Channel quiet;quiet.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply};
+        Net busy;busy.channel=&quiet;busy.busy={49005,49007,49105,50005,55005};Decoder idle;
+        env.rtsp={&quiet,open,send,receive,close,ping};env.udp={&busy,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};env.sink={&idle,sinkStart,sinkFrame,sinkStats,sinkStop};
+        const auto fallback=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+        assert(logged("CLASSIC-STREAM reserve preferred video=49005 unavailable")&&logged("CLASSIC-STREAM reserve fixed video=55005 unavailable"));
+        assert(logged("CLASSIC-PROBE stream reserved selection=dynamic video=50000 bundle=50001")&&fallback.released&&fallback.rtspSetup!=200&&!idle.started);
+    }
+    std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback and release passed");
 }

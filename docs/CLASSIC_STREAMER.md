@@ -265,8 +265,11 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
 3840x2160@120 **SDR** 10-bit and, after DESCRIBE, runs `src/classic_stream.cpp` for at most
 75 s before the usual TEARDOWN + DELETE:
 
-1. Reserve the UDP pair video 49005 / bundle 49006 (dynamic adjacent pair as fallback), 8 MiB
-   receive buffers.
+1. Reserve the UDP pair video 49005 / bundle 49006, then the fixed adjacent pairs
+   49007, 49105, 50005, 55005 (PS5 deviation), then upstream's dynamic adjacent pair (port 0,
+   `getsockname`, bind port+1; 32 attempts). Addresses carry `sin_len` as libpeer does on PS5.
+   Receive buffer: 8 MiB, 4, 2, 1 MiB, 512 KiB, 256 KiB, first accepted size kept (the first
+   live run showed sceNet refusing 8 MiB, default 42080 bytes; libpeer asks 2 MiB).
 2. `setup_video_sweep`: `SETUP streamid=video/0/0` (upstream's "official" form), then the raw
    control and the absolute forms, with an empty `Transport`, then
    `unicast;X-GS-ClientPort=N-N+1`; `Session`, `x-nv-ping: <describe pingVersion>`. The peer
@@ -293,7 +296,10 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
 Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
 
 * `stream describe control=... ping=... rtcpOnSctp=... unified=...`, `stream sockets video=..
-  bundle=..`, `CLASSIC-STREAM udp bound port=.. rcvbuf=..`.
+  bundle=..`, `stream reserved selection=preferred|fixed|dynamic video=.. bundle=..`,
+  `CLASSIC-STREAM udp bound fd=.. requested=.. local=.. getsockname=.. errno=.. rcvbuf
+  requested=.. actual=..`, and on failure `CLASSIC-STREAM udp socket|bind|getsockname|sendto
+  failed ... errno=..` plus `CLASSIC-STREAM reserve <selection> video=.. unavailable`.
 * `stream SETUP candidate=i/n form=empty|client-udp status=.. transport=.. peer=.. ping=..
   pingPayload=..` — which form the seat accepts; `stream route local=.. video=..->ip:port
   bundle=..->ip:port ping=6 ...`.
