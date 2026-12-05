@@ -33,6 +33,8 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
+#include <map>
+#include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
 #endif
@@ -310,8 +312,12 @@ void classicUdpNote(const char* what,int fd,std::uint16_t port,int error) {
     char line[128];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp %s failed fd=%d port=%u errno=%d (%s)",what,fd,port,error,std::strerror(error));
     opennow_classic_note(line);
 }
+// Per-socket receive counters, logged when the socket closes (is the PS5 receive path alive?).
+struct ClassicUdpCounters {unsigned long long calls=0,ok=0,bytes=0,empty=0,errors=0;int lastErrno=0;};
+std::map<int,ClassicUdpCounters> classicUdpCounters;
 int classicUdpOpen(void*,std::uint16_t port) {
-    const int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+    // Non-blocking like libpeer's sockets: receive never depends on sceNet epoll readiness.
+    const int fd=socket(AF_INET,SOCK_DGRAM|SOCK_NONBLOCK,IPPROTO_UDP);
     if(fd<0){classicUdpNote("socket",fd,port,errno);return -1;}
     // Upstream asks for 8 MiB; the PS5 live run accepted 512 KiB at most (4 MiB: ENOBUFS), so start there.
     static constexpr int sizes[]{512<<10,256<<10,128<<10};
@@ -328,6 +334,7 @@ int classicUdpOpen(void*,std::uint16_t port) {
     char line[192];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp bound fd=%d requested=%u local=%u getsockname=%d errno=%d len=%u family=%u rcvbuf requested=%d actual=%d lastRejectErrno=%d",
         fd,port,named==0?ntohs(local.sin_port):0u,named,nameError,static_cast<unsigned>(localLength),static_cast<unsigned>(local.sin_family),accepted,actual,lastError);
     static unsigned boundLines=0;if(boundLines++<4)opennow_classic_note(line); // the ephemeral pool binds up to 64 sockets
+    classicUdpCounters[fd]={};
     return fd;
 }
 std::uint16_t classicUdpPort(void*,int fd) {
@@ -356,14 +363,49 @@ bool classicUdpSend(void*,int fd,const std::uint8_t* data,std::size_t size,std::
     return true;
 }
 long classicUdpReceive(void*,int fd,std::uint8_t* data,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned timeoutMs) {
-    pollfd waiting{fd,POLLIN,0};
-    if(ps5_socket_poll(&waiting,1,static_cast<int>(timeoutMs))<=0||!(waiting.revents&POLLIN))return 0;
-    sockaddr_in from{};socklen_t length=sizeof(from);
-    const auto n=recvfrom(fd,data,size,MSG_DONTWAIT,reinterpret_cast<sockaddr*>(&from),&length);
-    if(n<0)return errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR||errno==ECONNREFUSED?0:-1;
-    ip=ntohl(from.sin_addr.s_addr);port=ntohs(from.sin_port);return static_cast<long>(n);
+    auto& counters=classicUdpCounters[fd];
+    // Plain non-blocking recvfrom (no MSG_DONTWAIT, no epoll); a short sleep stands in for the wait.
+    for(int attempt=0;attempt<2;++attempt) {
+        ++counters.calls;
+        sockaddr_in from{};socklen_t length=sizeof(from);
+        const auto n=recvfrom(fd,data,size,0,reinterpret_cast<sockaddr*>(&from),&length);
+        if(n>=0){++counters.ok;counters.bytes+=static_cast<unsigned long long>(n);ip=ntohl(from.sin_addr.s_addr);port=ntohs(from.sin_port);return static_cast<long>(n);}
+        const int error=errno;
+        if(error!=EAGAIN&&error!=EWOULDBLOCK&&error!=EINTR&&error!=ECONNREFUSED) {
+            if(++counters.errors<=4)classicUdpNote("recvfrom",fd,0,error);
+            counters.lastErrno=error;return -1;
+        }
+        ++counters.empty;
+        if(error==ECONNREFUSED)counters.lastErrno=error;
+        if(!timeoutMs||attempt)return 0;
+        sceKernelUsleep(std::min(timeoutMs,2u)*1000);
+    }
+    return 0;
 }
-void classicUdpClose(void*,int fd) {ps5_socket_close(fd);}
+bool classicUdpResolve(void*,const char* host,std::uint32_t& ip) {
+    addrinfo hints{};hints.ai_family=AF_INET;hints.ai_socktype=SOCK_DGRAM;addrinfo* found=nullptr;
+    const int r=getaddrinfo(host,"0",&hints,&found);
+    bool ok=false;
+    if(!r&&found&&found->ai_addr&&found->ai_addr->sa_family==AF_INET){ip=ntohl(reinterpret_cast<const sockaddr_in*>(found->ai_addr)->sin_addr.s_addr);ok=ip!=0;}
+    if(found)freeaddrinfo(found);
+    if(!ok){char line[160];std::snprintf(line,sizeof(line),"CLASSIC-STREAM resolve %s failed rc=%d",host,r);opennow_classic_note(line);}
+    return ok;
+}
+void classicUdpClose(void*,int fd) {
+    if(const auto it=classicUdpCounters.find(fd);it!=classicUdpCounters.end()) {
+        const auto& c=it->second;
+        if(c.calls>c.empty||c.errors||c.ok) {
+            char line[192];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp closed fd=%d recv calls=%llu ok=%llu bytes=%llu empty=%llu errors=%llu lastErrno=%d",
+                fd,c.calls,c.ok,c.bytes,c.empty,c.errors,c.lastErrno);
+            opennow_classic_note(line);
+        } else if(c.calls) {
+            char line[160];std::snprintf(line,sizeof(line),"CLASSIC-STREAM udp closed fd=%d recv calls=%llu ok=0 (nothing ever arrived) lastErrno=%d",fd,c.calls,c.lastErrno);
+            opennow_classic_note(line);
+        }
+        classicUdpCounters.erase(it);
+    }
+    ps5_socket_close(fd);
+}
 std::uint64_t classicClock(void*) {return sceKernelGetProcessTime();}
 bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fps) {
     using opennow::VideoMode;
@@ -664,7 +706,7 @@ void* worker(void*) {
                         env.rtsp={&rtspSocket,classicRtspOpen,classicRtspSend,classicRtspReceive,classicRtspClose,classicRtspPing};
                         if(probeTarget.stream) {
                             env.level=3;env.streamMs=75000;
-                            env.udp={nullptr,classicUdpOpen,classicUdpPort,classicUdpRoute,classicUdpSend,classicUdpReceive,classicUdpClose};
+                            env.udp={nullptr,classicUdpOpen,classicUdpPort,classicUdpRoute,classicUdpSend,classicUdpReceive,classicUdpClose,classicUdpResolve};
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop};
                             env.clock=classicClock;
                             pthread_mutex_lock(&viewMutex);

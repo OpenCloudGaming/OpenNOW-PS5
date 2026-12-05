@@ -23,6 +23,8 @@ struct Udp {
     // Bytes received (>0), 0 when nothing arrived within timeoutMs, <0 on a socket error.
     long (*receive)(void*,int handle,std::uint8_t*,std::size_t,std::uint32_t& ip,std::uint16_t& port,unsigned timeoutMs)=nullptr;
     void (*close)(void*,int handle)=nullptr;
+    // IPv4 of a host name (public STUN servers for the receive-path check); optional.
+    bool (*resolve)(void*,const char* host,std::uint32_t& ip)=nullptr;
 };
 struct SinkStats {unsigned decoded=0,presented=0,dropped=0,idr=0;int error=0,width=0,height=0;};
 // Decoder/presenter for assembled Annex-B access units (the PS5 build wires Media).

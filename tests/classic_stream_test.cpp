@@ -48,7 +48,7 @@ Response cloud(void*,const char* method,const char*,const char*,const char*,cons
 // Fake Mjolnir/bundle peer.
 struct Net {
     Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<media::Bytes>> inbox;
-    bool served=false,nattAnswered=false;unsigned rr=0,natt=0,bundleIce=0,dtlsIn=0;media::Bytes keyframe,delta;
+    bool served=false,nattAnswered=false;unsigned rr=0,natt=0,bundleIce=0,dtlsIn=0,stunProbes=0;media::Bytes keyframe,delta;
     classic::dtls::Endpoint* seat=nullptr;const std::uint64_t* clock=nullptr; // seat-side DTLS server
 };
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
@@ -62,8 +62,21 @@ media::Bytes nvPacket(const media::SrtpKeys& keys,std::uint16_t sequence,std::ui
     header.insert(header.end(),e,e+16);
     return media::srtpProtect(keys,header,payload,0);
 }
+constexpr std::uint32_t stunServer=0xc6336401u; // 198.51.100.1
+bool udpResolve(void*,const char* host,std::uint32_t& ip){if(std::strcmp(host,"s1.stun.gamestream.nvidia.com"))return false;ip=stunServer;return true;}
 bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32_t ip,std::uint16_t port) {
     auto& n=*static_cast<Net*>(p);
+    if(ip==stunServer) {
+        // Public STUN server: plain Binding Request in, XOR-MAPPED-ADDRESS (port + 1000) out.
+        assert(port==19308&&size==20&&data[0]==0&&data[1]==1);
+        const std::uint16_t mapped=static_cast<std::uint16_t>(n.ports[h]+1000);
+        media::Bytes r={0x01,0x01,0,12,0x21,0x12,0xa4,0x42};r.insert(r.end(),data+8,data+20);
+        const std::uint32_t addr=0xcb007199u^0x2112a442u;
+        const media::Bytes attr={0,0x20,0,8,0,1,static_cast<std::uint8_t>((mapped^0x2112)>>8),static_cast<std::uint8_t>(mapped^0x2112),
+                                 static_cast<std::uint8_t>(addr>>24),static_cast<std::uint8_t>(addr>>16),static_cast<std::uint8_t>(addr>>8),static_cast<std::uint8_t>(addr)};
+        r.insert(r.end(),attr.begin(),attr.end());
+        n.inbox[h].push_back(r);++n.stunProbes;return true;
+    }
     assert(ip==peer);
     if(size>=2&&data[0]==0x81&&data[1]==201){assert(port==47998&&n.ports[h]==49005);++n.rr;return true;}
     if(port==47999) {
@@ -128,7 +141,7 @@ int main() {
     classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;
     env.rtsp={&channel,open,send,receive,close,ping};
     env.level=3;env.streamMs=8000;
-    env.udp={&net,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};
+    env.udp={&net,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
     env.sink={&decoder,sinkStart,sinkFrame,sinkStats,sinkStop};
     env.clock=fakeClock;env.clockContext=&clock;
     Game game;std::snprintf(game.id,sizeof(game.id),"%s","42");
@@ -157,6 +170,11 @@ int main() {
     assert(seat.state()==classic::dtls::State::connected&&net.dtlsIn>=2);
     assert(classic::dtls::normalizeFingerprint(seat.peerFingerprint())==classic::dtls::normalizeFingerprint(media::attribute(announce,"fingerprint").value()));
     assert(!logged("DTLS not connected before PLAY"));
+    // Receive-path check against the public STUN server, from both sockets.
+    assert(net.stunProbes==2&&logged("stun-probe s1.stun.gamestream.nvidia.com socket=video local=49005 mapped=203.0.x.x:50005 portPreserved=0"));
+    assert(logged("stun-probe s1.stun.gamestream.nvidia.com socket=bundle local=49006 mapped=203.0.x.x:50006"));
+    assert(logged("CLASSIC-STREAM resolve")==false&&logged("bundle targets 203.0.113.9:{47999}"));
+    assert(logged("shape=type=0001 len=")&&logged("0024:4 802a:8 0025:0 0008:20 8028:4]"));
     assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=2 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
     const auto key=media::attribute(announce,"runtime.encryptionKey").value();

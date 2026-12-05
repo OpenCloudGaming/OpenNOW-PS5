@@ -122,6 +122,45 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     if(!sockets.reserve())STOP("could not reserve the UDP video/bundle pair");
     const auto mjolnirPort=c.udp.port(c.udp.context,sockets.video),bundlePort=c.udp.port(c.udp.context,sockets.bundle);
     log("CLASSIC-PROBE stream sockets video=%u bundle=%u",mjolnirPort,bundlePort);
+    // Receive-path check: a public STUN server (the WebRTC path's, then Google's) must answer
+    // both sockets; the mapped ports also show whether the NAT preserves them.
+    if(c.udp.resolve) {
+        struct Server {const char* host;std::uint16_t port;};
+        static const Server servers[]{{"s1.stun.gamestream.nvidia.com",19308},{"stun.l.google.com",19302}};
+        struct Probe {int socket;std::uint16_t local;const char* role;const char* host;std::uint32_t ip;std::uint16_t port;std::uint8_t tid[12];std::uint64_t sent;bool answered;};
+        std::vector<Probe> probes;
+        for(const auto& server:servers) {
+            std::uint32_t ip=0;if(!c.udp.resolve(c.udp.context,server.host,ip))continue;
+            for(int which=0;which<2;++which) {
+                Probe probe{which?sockets.bundle:sockets.video,which?bundlePort:mjolnirPort,which?"bundle":"video",server.host,ip,server.port,{},now(),false};
+                if(!randomBytes(probe.tid,sizeof(probe.tid)))continue;
+                const auto request=m::stunBindingRequest(probe.tid);
+                const bool sent=c.udp.send(c.udp.context,probe.socket,request.data(),request.size(),ip,server.port);
+                if(!sent){log("CLASSIC-PROBE stream stun-probe %s socket=%s send failed",server.host,probe.role);continue;}
+                probes.push_back(probe);
+            }
+        }
+        std::vector<std::uint8_t> scratch(2048);
+        const auto until=now()+1500000;unsigned stray=0;
+        while(now()<until&&std::any_of(probes.begin(),probes.end(),[](const Probe& p){return !p.answered;})) {
+            for(const int socket:{sockets.video,sockets.bundle}) {
+                std::uint32_t ip=0;std::uint16_t port=0;
+                const long n=c.udp.receive(c.udp.context,socket,scratch.data(),scratch.size(),ip,port,1);
+                if(n<=0)continue;
+                bool matched=false;
+                for(auto& probe:probes) {
+                    std::uint32_t mappedIp=0;std::uint16_t mappedPort=0;
+                    if(probe.answered||probe.socket!=socket||!m::stunMappedAddress(scratch.data(),static_cast<std::size_t>(n),probe.tid,mappedIp,mappedPort))continue;
+                    probe.answered=matched=true;
+                    log("CLASSIC-PROBE stream stun-probe %s socket=%s local=%u mapped=%u.%u.x.x:%u portPreserved=%d rtt=%llums",probe.host,probe.role,probe.local,
+                        mappedIp>>24,(mappedIp>>16)&255,mappedPort,mappedPort==probe.local,(unsigned long long)((now()-probe.sent)/1000));
+                }
+                if(!matched&&++stray<=4)log("CLASSIC-STREAM stun-probe stray datagram from=%s:%u bytes=%ld",dotted(ip).c_str(),port,n);
+            }
+        }
+        for(const auto& probe:probes)if(!probe.answered)log("CLASSIC-PROBE stream stun-probe %s socket=%s local=%u NO ANSWER in 1500ms",probe.host,probe.role,probe.local);
+        if(probes.empty())log("CLASSIC-PROBE stream stun-probe skipped (no STUN server resolved)");
+    }
 
     // bundle_endpoint: CloudMatch usage 17 (IP literal) wins, else the media connection.
     std::string bundlePeerIp;std::uint16_t bundlePeerPort=0;const char* bundleSource="setup";
@@ -218,7 +257,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     const bool sendReports=!params.rtcpOnSctp;
     const auto armed=now();const auto deadline=armed+std::uint64_t(config.streamMs)*1000;
     std::uint64_t started=armed,lastVideoPing=0,lastBundlePing=0,lastReport=0,lastKeepalive=armed,lastStats=armed,firstFrameAt=0,lastFrameAt=0,lastPacketAt=0;
-    std::uint64_t dtlsStartedAt=0;
+    std::uint64_t dtlsStartedAt=0,lastControllingCheck=0;unsigned long long bundleNatt=0;unsigned controllingChecks=0;
+    std::string nattShape;
+    {
+        std::uint8_t tid[12]{};
+        nattShape=m::stunShape(m::stunRequest(pingText+":"+credentials.localUfrag,credentials.remotePassword,tid));
+    }
     bool videoPeerSeen=false,bundlePeerSeen=false,playing=false,inExchange=false,socketError=false,dtlsLogged=false;
     unsigned long long natt=0,ice=0,bundleIn=0,bundleStun=0,bundleDtls=0,bundleApp=0,dtlsSent=0,wrongSource=0,stunInvalid=0,rtcpIn=0,other=0,reports=0,noNv=0,sinkRejected=0,prePlay=0;
     unsigned long long statsFrames=0;std::uint32_t srtcpIndex=0;
@@ -234,9 +278,22 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         const auto packet=m::stunRequest(username,key,tid);
         return c.udp.send(c.udp.context,socket,packet.data(),packet.size(),ip,port);
     };
+    // Bundle destinations: upstream's bundle peer, plus DESCRIBE's serverBundlePort on the same
+    // address when the peer only came from SETUP (both tried until one of them answers).
+    std::vector<std::uint16_t> bundlePorts{bundlePeerPort};
+    if(const auto described=m::attribute(describe,"general.serverBundlePort")) {
+        const long value=std::atol(described->c_str());
+        if(!std::strcmp(bundleSource,"setup")&&value>0&&value<65536&&value!=bundlePeerPort)bundlePorts.push_back(static_cast<std::uint16_t>(value));
+    }
+    std::uint16_t bundleActive=0;
+    auto bundleTargets=[&]{return bundleActive?std::vector<std::uint16_t>{bundleActive}:bundlePorts;};
+    {
+        std::string list;for(const auto p:bundlePorts)list+=(list.empty()?"":",")+std::to_string(p);
+        log("CLASSIC-PROBE stream bundle targets %s:{%s} natt=%s:local ice=remote:local",bundlePeerIp.c_str(),list.c_str(),bundleUsername.empty()?"PING":"<bundleUfrag+port>");
+    }
     auto flushDtls=[&]{
-        for(const auto& r:records)if(c.udp.send(c.udp.context,sockets.bundle,r.data(),r.size(),bundlePeer,bundlePeerPort)){
-            if(++dtlsSent<=6)log("CLASSIC-STREAM bundle DTLS out #%llu bytes=%zu type=%u",dtlsSent,r.size(),static_cast<unsigned>(r[0]));
+        for(const auto& r:records)for(const auto target:bundleTargets())if(c.udp.send(c.udp.context,sockets.bundle,r.data(),r.size(),bundlePeer,target)){
+            if(++dtlsSent<=6)log("CLASSIC-STREAM bundle DTLS out #%llu to :%u bytes=%zu type=%u",dtlsSent,target,r.size(),static_cast<unsigned>(r[0]));
         }
         records.clear();
     };
@@ -269,19 +326,31 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(pingVersion==6)sent=sendStun(videoSocket,pingText+":"+credentials.localUfrag,credentials.remotePassword,videoPeer,videoPeerPort);
             else sent=c.udp.send(c.udp.context,videoSocket,reinterpret_cast<const std::uint8_t*>(pingText.data()),pingText.size(),videoPeer,videoPeerPort);
             if(sent)++natt;
-            if(natt<=2||!sent)log("CLASSIC-STREAM video NATT send #%llu to %s:%u ok=%d",natt,videoPeerIp.c_str(),videoPeerPort,sent);
+            if(natt<=2||!sent)log("CLASSIC-STREAM video NATT send #%llu to %s:%u ok=%d shape=%s",natt,videoPeerIp.c_str(),videoPeerPort,sent,
+                                  pingVersion==6?nattShape.c_str():"raw");
             lastVideoPing=t;
         }
-        // Bundle: ICE connectivity check as the controlling agent (str0m) + the NATT ping.
-        if(!unified&&t-lastBundlePing>=(bundlePeerSeen?100000u:20000u)) {
-            std::uint8_t tid[12];
-            if(randomBytes(tid,sizeof(tid))) {
-                const auto check=m::iceRequest(credentials.remoteUfrag+":"+credentials.localUfrag,credentials.remotePassword,tid,2130706431u,tiebreaker,true);
-                const bool sent=c.udp.send(c.udp.context,sockets.bundle,check.data(),check.size(),bundlePeer,bundlePeerPort);
-                if(sent)++ice;
-                if(ice<=2||!sent)log("CLASSIC-STREAM bundle ICE check #%llu to %s:%u ok=%d",ice,bundlePeerIp.c_str(),bundlePeerPort,sent);
+        // Bundle hole punch (run_nvst_webrtc_bundle): before DTLS a burst of three binding
+        // requests (USERNAME remote:local, remote password) every 20 ms, then the NATT ping whose
+        // USERNAME is bundleNattRemoteUsername:local (ufrag+serverBundlePort, "PING" without it);
+        // every 100 ms once DTLS is up. str0m's own ICE check (PRIORITY, ICE-CONTROLLING,
+        // USE-CANDIDATE) goes along every 200 ms.
+        const bool dtlsUp=useDtls&&endpoint.state()==dtls::State::connected;
+        if(!unified&&t-lastBundlePing>=(dtlsUp?100000u:20000u)) {
+            const auto iceUser=credentials.remoteUfrag+":"+credentials.localUfrag;
+            const auto nattUser=(bundleUsername.empty()?std::string("PING"):bundleUsername)+":"+credentials.localUfrag;
+            const bool controlling=t-lastControllingCheck>=200000;
+            for(const auto target:bundleTargets()) {
+                if(!dtlsUp)for(int i=0;i<3;++i)if(sendStun(sockets.bundle,iceUser,credentials.remotePassword,bundlePeer,target))++ice;
+                if(sendStun(sockets.bundle,nattUser,credentials.remotePassword,bundlePeer,target))++bundleNatt;
+                std::uint8_t tid[12];
+                if(controlling&&randomBytes(tid,sizeof(tid))) {
+                    const auto check=m::iceRequest(iceUser,credentials.remotePassword,tid,2130706431u,tiebreaker,true);
+                    if(c.udp.send(c.udp.context,sockets.bundle,check.data(),check.size(),bundlePeer,target))++ice;
+                    if(++controllingChecks<=2)log("CLASSIC-STREAM bundle hole punch to %s:%u ice=%llu natt=%llu shape=%s",bundlePeerIp.c_str(),target,ice,bundleNatt,m::stunShape(check).c_str());
+                }
             }
-            if(pingVersion==6)sendStun(sockets.bundle,pingText+":"+credentials.localUfrag,credentials.remotePassword,bundlePeer,bundlePeerPort);
+            if(controlling)lastControllingCheck=t;
             lastBundlePing=t;
         }
         // Upstream starts DTLS once the bundle saw real inbound STUN; we also start after 3 s
@@ -337,6 +406,9 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             ++bundleIn;const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun==m::Stun::request&&!response.empty())c.udp.send(c.udp.context,sockets.bundle,response.data(),response.size(),ip,port);
+            if(!bundleActive&&ip==bundlePeer&&std::find(bundlePorts.begin(),bundlePorts.end(),port)!=bundlePorts.end()) {
+                bundleActive=port;log("CLASSIC-PROBE stream bundle peer port %u answered first (after %llums)",port,ms(armed));
+            }
             if(stun==m::Stun::request||stun==m::Stun::success){++bundleStun;if(!bundlePeerSeen)log("CLASSIC-STREAM bundle peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",ms(armed));bundlePeerSeen=true;}
             else if(stun==m::Stun::notStun&&d[0]>=20&&d[0]<=63){++bundleDtls;if(useDtls)endpoint.input(d,size);}
             else if(stun==m::Stun::notStun)++other;

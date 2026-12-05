@@ -93,6 +93,12 @@ inline constexpr std::uint32_t stunMagic=0x2112a442;
 std::uint32_t crc32(const std::uint8_t* data,std::size_t size);
 // Binding request with USERNAME, MESSAGE-INTEGRITY (HMAC-SHA1 with key) and FINGERPRINT.
 Bytes stunRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12]);
+// Plain RFC 5389 Binding Request (public STUN servers) and its mapped address
+// (XOR-MAPPED-ADDRESS, else MAPPED-ADDRESS) when the transaction matches.
+Bytes stunBindingRequest(const std::uint8_t (&transaction)[12]);
+bool stunMappedAddress(const std::uint8_t*,std::size_t,const std::uint8_t (&transaction)[12],std::uint32_t& ip,std::uint16_t& port);
+// "type=0001 len=N attrs=[0006:13 0008:20 8028:4]": attribute types and lengths, no values.
+std::string stunShape(const Bytes&);
 // ICE connectivity check as an ICE-controlling agent sends it (str0m): USERNAME, PRIORITY,
 // ICE-CONTROLLING (tiebreaker), USE-CANDIDATE when nominating, then MESSAGE-INTEGRITY and FINGERPRINT.
 Bytes iceRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12],std::uint32_t priority,std::uint64_t tiebreaker,bool useCandidate);

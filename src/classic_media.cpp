@@ -517,6 +517,30 @@ std::uint32_t crc32(const std::uint8_t* data,std::size_t size) {
 Bytes stunRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12]) {
     return stunPacket(0x0001,transaction,key,{{0x0006,Bytes(username.begin(),username.end())}});
 }
+Bytes stunBindingRequest(const std::uint8_t (&transaction)[12]) {
+    Bytes p;put16(p,0x0001);put16(p,0);put32(p,stunMagic);p.insert(p.end(),transaction,transaction+12);return p;
+}
+bool stunMappedAddress(const std::uint8_t* d,std::size_t size,const std::uint8_t (&transaction)[12],std::uint32_t& ip,std::uint16_t& port) {
+    if(size<20||d[0]!=0x01||d[1]!=0x01||(static_cast<std::uint32_t>(d[4])<<24|d[5]<<16|d[6]<<8|d[7])!=stunMagic||std::memcmp(d+8,transaction,12))return false;
+    std::size_t o,l;const std::uint8_t* v;
+    if(findStun(d,size,0x0020,o,v,l)&&l>=8&&v[1]==1) {
+        port=static_cast<std::uint16_t>((v[2]<<8|v[3])^(stunMagic>>16));
+        ip=(static_cast<std::uint32_t>(v[4])<<24|v[5]<<16|v[6]<<8|v[7])^stunMagic;return true;
+    }
+    if(findStun(d,size,0x0001,o,v,l)&&l>=8&&v[1]==1){port=static_cast<std::uint16_t>(v[2]<<8|v[3]);ip=static_cast<std::uint32_t>(v[4])<<24|v[5]<<16|v[6]<<8|v[7];return true;}
+    return false;
+}
+std::string stunShape(const Bytes& p) {
+    if(p.size()<20)return "short";
+    char text[48];std::snprintf(text,sizeof(text),"type=%04x len=%zu attrs=[",static_cast<unsigned>(p[0]<<8|p[1]),p.size());
+    std::string out=text;std::size_t at=20;bool first=true;
+    while(at+4<=p.size()) {
+        const unsigned type=p[at]<<8|p[at+1],len=p[at+2]<<8|p[at+3];
+        std::snprintf(text,sizeof(text),"%s%04x:%u",first?"":" ",type,len);out+=text;first=false;
+        at=(at+4+len+3)&~std::size_t(3);
+    }
+    return out+"]";
+}
 Bytes iceRequest(const std::string& username,const std::string& key,const std::uint8_t (&transaction)[12],std::uint32_t priority,std::uint64_t tiebreaker,bool useCandidate) {
     Bytes p;put32(p,priority);Bytes t;put32(t,static_cast<std::uint32_t>(tiebreaker>>32));put32(t,static_cast<std::uint32_t>(tiebreaker));
     std::vector<std::pair<std::uint16_t,Bytes>> attributes{{0x0006,Bytes(username.begin(),username.end())},{0x0024,p},{0x802a,t}};

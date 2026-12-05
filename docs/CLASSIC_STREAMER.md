@@ -304,6 +304,18 @@ Second live result (c4ca717): OPTIONS 200, DESCRIBE 200 as one 219,548-byte text
    upstream). No SCTP association yet (upstream starts it after DTLS and opens its data
    channels; the server's version message over `control_channel_reliable` normally precedes
    PLAY), so a PLAY that still hangs after DTLS points at SCTP next.
+   Live run of bae5988: zero inbound datagrams on both sockets for 20 s, PLAY then 400. So the
+   attempt now checks the receive path first: right after the sockets are reserved it sends a
+   plain STUN Binding Request from both sockets to the WebRTC path's STUN server
+   (`s1.stun.gamestream.nvidia.com:19308`) and Google's, and logs the mapped port (public IP
+   masked) or `NO ANSWER`. Sockets are non-blocking and read with a plain `recvfrom` (no
+   sceNet epoll), with per-socket counters logged on close (`udp closed fd=.. recv calls=..
+   ok=..`). The bundle hole punch now follows upstream exactly: a burst of three binding
+   requests (USERNAME remote:local) plus the NATT ping whose USERNAME is
+   `bundleNattRemoteUsername:local` (DESCRIBE ufrag + serverBundlePort), every 20 ms before
+   DTLS (it used the video ping payload before), plus str0m's PRIORITY/ICE-CONTROLLING check
+   every 200 ms; when the bundle peer only came from SETUP it goes to both that port and
+   DESCRIBE's `serverBundlePort` until one answers.
    Then the decoder: `Media` with `hevcMain10SdrHardware` 3840x2160@120 (H.264 with the word
    `h264`), drawn by the render loop while the attempt runs.
 6. Receive loop (`run_nvst_video_receiver`): NATT v6 STUN to the video peer every 20 ms
