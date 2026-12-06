@@ -84,9 +84,10 @@ int main() {
             assert(has("a=x-nv-video[0].bitDepth:"+std::to_string(depth)));
         }
         auto hdr=opennow::settingsFor(opennow::StreamProfile::native_hdr120);
-        assert(!classic::targetFor(hdr,t,why)&&why);
+        // HDR profiles stay on classic under Auto and Classic, and ask for HDR.
+        assert(classic::targetFor(hdr,t,why)&&!why&&t.hdr&&t.tenBit&&!t.h264&&t.play);
         hdr.engine=opennow::StreamEngine::classic;
-        assert(classic::targetFor(hdr,t,why)&&!t.hdr&&t.tenBit);
+        assert(classic::targetFor(hdr,t,why)&&t.hdr&&t.tenBit);
         auto soft=opennow::StreamSettings{};
         assert(!classic::targetFor(soft,t,why)&&why);
         sdr.engine=opennow::StreamEngine::webrtc;

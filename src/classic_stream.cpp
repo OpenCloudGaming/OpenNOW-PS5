@@ -284,6 +284,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         if(response.status!=200)STOP("server refused ANNOUNCE with status %d",response.status);
     }
     bool sinkStarted=false;unsigned hdrSeiLogs=0;
+    const bool hdrAnnounced=config.hdr&&config.hevc&&config.bitDepth==10;
     // Upstream arms the Mjolnir receiver and the ICE/DTLS bundle right after ANNOUNCE, waits up
     // to 20 s for DTLS (wait_authenticated_transport) and only then sends PLAY; the receivers
     // keep running while PLAY is in flight. Everything below shares one pump.
@@ -720,6 +721,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             const double seconds=double(t2-lastLive)/1e6;
             LiveStats live;live.width=sink.width>0?static_cast<unsigned>(sink.width):config.width;live.height=sink.height>0?static_cast<unsigned>(sink.height):config.height;
             live.targetFps=config.fps;live.hevc=config.hevc;live.bitDepth=config.hevc?config.bitDepth:8;
+            live.hdrRequested=hdrAnnounced;live.hdr=sink.hdr;
             live.receivedFps=double(out.frames-liveFrames)/seconds;
             live.decodedFps=double(sink.decoded-liveDecoded)/seconds;live.presentedFps=double(sink.presented-livePresented)/seconds;
             live.kbps=static_cast<unsigned>(double(out.bytes-liveBytes)*8/1000/seconds);
@@ -776,7 +778,6 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         if(response.status!=200)STOP("PLAY failed with status %d",response.status);
     } else {out.play=0;log("CLASSIC-PROBE stream PLAY skipped (disablePlay=1)");}
 
-    const bool hdrAnnounced=config.hdr&&config.hevc&&config.bitDepth==10;
     sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,hdrAnnounced,config.width,config.height,config.fps);
     log("CLASSIC-PROBE stream decoder %s codec=%s%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",hdrAnnounced?" HDR10":"",config.width,config.height,config.fps);
     if(sinkStarted&&c.sink.audioStart&&c.sink.audio) {

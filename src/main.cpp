@@ -494,10 +494,20 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
 }
 void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
     char line[sizeof(publishedStats)];
-    std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 FEC %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch \xC2\xB7 RTT n/a",
-        s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
+    // Dynamic range of what is on screen: HDR, SDR, or SDR although HDR was asked (the seat refused it).
+    const char* range=s.hdr==1?" HDR":s.hdr==0&&s.hdrRequested?" SDR (HDR refused)":s.hdr==0?" SDR":s.hdrRequested?" HDR?":"";
+    std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 FEC %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch",
+        s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",range,s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
         s.lostFrames,s.fecRepaired,s.rfi,s.idr,s.audioChannels);
     pthread_mutex_lock(&viewMutex);std::memcpy(publishedStats,line,sizeof(line));pthread_mutex_unlock(&viewMutex);
+}
+// One line per classic run: what was asked, what CloudMatch answered, what was announced and shown.
+void classicHdrResult(const opennow::classic::Result& r) {
+    if(!r.hdrRequested)return;
+    const char* outcome=r.hdrPresented==1?"HDR on screen":r.hdrPresented==0?"SDR on screen (the seat sent an SDR stream)":"no picture";
+    char line[256];std::snprintf(line,sizeof(line),"CLASSIC-HDR result requested=1 shape=%s cloudmatch=%s announced=%d presented=%d -> %s",
+        opennow::classic::hdrRequestName(r.hdrShape),r.hdrEcho==1?"HDR":r.hdrEcho==0?"SDR":"unreported",r.hdrAnnounced?1:0,r.hdrPresented,outcome);
+    opennow_classic_note(line);
 }
 void classicProgress(void*,const char* line) {
     pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",line);pthread_mutex_unlock(&viewMutex);
@@ -776,6 +786,10 @@ void* worker(void*) {
 #endif
                 const char* skip=nullptr;
                 classicLaunch=classicDebug||opennow::classic::targetFor(*chosen,probeTarget,skip);
+                if(classicLaunch&&!classicDebug&&probeTarget.hdr&&!acceptSettings(*chosen)) {
+                    // The HDR decode/output path was not qualified on this console: ask for SDR 10-bit.
+                    probeTarget.hdr=false;opennow_classic_note("CLASSIC-HDR not requested: HEVC Main10 HDR output is not qualified on this PS5 (SDR 10-bit)");
+                }
                 // Same channel request as the WebRTC launch (stereo while audioCapacity is 2).
                 probeTarget.audioChannels=opennow::audio::requestedChannels(chosen->audio_mode,audioCapacity);
                 if(!classicLaunch&&chosen->engine==opennow::StreamEngine::classic) {
@@ -806,7 +820,7 @@ void* worker(void*) {
                     }
                     pthread_mutex_lock(&viewMutex);
                     publishedCloud.state=CloudState::starting;publishedCloud.current=rejectedGame;publishedCloud.launchError=false;
-                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s: asking NVIDIA for %dx%d@%d...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps);
+                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s: asking NVIDIA for %dx%d@%d%s...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.hdr?" HDR":"");
                     pthread_mutex_unlock(&viewMutex);
                     char origin[512];
                     opennow::classic::Result result;bool ran=false;
@@ -835,6 +849,16 @@ void* worker(void*) {
                         }
                         result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         ran=true;
+                        classicHdrResult(result);
+                        if(play&&!classicDebug&&result.hdrAnnounced&&!result.firstFrame()&&!result.userQuit&&!result.conflict) {
+                            // The HDR attempt never showed a frame (the seat may refuse an HDR ANNOUNCE):
+                            // keep the classic stream, once more in SDR 10-bit, before any WebRTC fallback.
+                            char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
+                            opennow_classic_note(line);
+                            probeTarget.hdr=false;
+                            pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic stream: HDR unavailable, asking for SDR...");pthread_mutex_unlock(&viewMutex);
+                            result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        }
                     }
                     const char* why=ran?(*result.reason?result.reason:result.message):cloud.view().message;
                     if(ran&&result.userQuit)opennow_classic_note("CLASSIC-STREAM session ended by the user");

@@ -55,6 +55,7 @@ struct Sink {
 // Once a second while playing, for the in-stream stats overlay.
 struct LiveStats {
     unsigned width=0,height=0,targetFps=0,bitDepth=8;bool hevc=false;
+    bool hdrRequested=false;int hdr=-1; // HDR announced; presented picture 1 HDR10, 0 SDR, -1 none yet
     double receivedFps=0,decodedFps=0,presentedFps=0;unsigned kbps=0;
     unsigned long long frames=0,lostFrames=0,fecRepaired=0,rfi=0,idr=0;
     unsigned audioChannels=0;

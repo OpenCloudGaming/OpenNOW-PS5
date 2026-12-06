@@ -322,10 +322,10 @@ bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& r
     reason=nullptr;target={};
     if(settings.engine==StreamEngine::webrtc){reason="WebRTC chosen in settings";return false;}
     if(!settings.hardware()){reason="classic streaming needs hardware decoding";return false;}
-    // HDR is not carried on classic yet: Auto keeps the HDR profile on WebRTC, Classic streams it as SDR Main10.
-    if(settings.hdr()&&settings.engine==StreamEngine::automatic){reason="HDR stays on WebRTC for now";return false;}
+    // HDR profiles stay on classic (Auto and Classic): HDR is requested, and a seat that stays SDR
+    // streams SDR 10-bit rather than falling back to WebRTC.
     target.width=settings.width;target.height=settings.height;target.fps=settings.fps;target.bitrateKbps=settings.bitrate_kbps;
-    target.hdr=false;target.tenBit=settings.tenBit();target.h264=!settings.tenBit();
+    target.hdr=settings.hdr();target.tenBit=settings.tenBit();target.h264=!settings.tenBit();
     target.stream=target.play=true;
     return true;
 }
