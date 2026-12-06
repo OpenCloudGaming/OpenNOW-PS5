@@ -494,8 +494,9 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
 }
 void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
     char line[sizeof(publishedStats)];
-    // Dynamic range of what is on screen: HDR, SDR, or SDR although HDR was asked (the seat refused it).
-    const char* range=s.hdr==1?" HDR":s.hdr==0&&s.hdrRequested?" SDR (HDR refused)":s.hdr==0?" SDR":s.hdrRequested?" HDR?":"";
+    // Dynamic range of what is on screen. HDR announced but SDR pictures: the seat switches to HDR10
+    // when the game turns its own HDR on (seen live), so point there.
+    const char* range=s.hdr==1?" HDR":s.hdr==0&&s.hdrRequested?" SDR (enable HDR in game)":s.hdr==0?" SDR":s.hdrRequested?" HDR?":"";
     std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 FEC %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch",
         s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",range,s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
         s.lostFrames,s.fecRepaired,s.rfi,s.idr,s.audioChannels);
@@ -504,7 +505,7 @@ void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
 // One line per classic run: what was asked, what CloudMatch answered, what was announced and shown.
 void classicHdrResult(const opennow::classic::Result& r) {
     if(!r.hdrRequested)return;
-    const char* outcome=r.hdrPresented==1?"HDR on screen":r.hdrPresented==0?"SDR on screen (the seat sent an SDR stream)":"no picture";
+    const char* outcome=r.hdrPresented==1?"HDR on screen":r.hdrPresented==0?"SDR on screen (HDR off in the game, or refused by the seat)":"no picture";
     char line[256];std::snprintf(line,sizeof(line),"CLASSIC-HDR result requested=1 shape=%s cloudmatch=%s announced=%d presented=%d -> %s",
         opennow::classic::hdrRequestName(r.hdrShape),r.hdrEcho==1?"HDR":r.hdrEcho==0?"SDR":"unreported",r.hdrAnnounced?1:0,r.hdrPresented,outcome);
     opennow_classic_note(line);

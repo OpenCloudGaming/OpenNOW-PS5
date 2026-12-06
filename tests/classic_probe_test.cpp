@@ -175,7 +175,7 @@ int main() {
         const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
         assert(!result.allocated&&m.calls.size()==1&&logged(m,"create http=403 statusCode=3 statusDescription=INVALID_REQUEST unifiedErrorCode=-1"));
     }
-    // HDR request shapes: upstream keeps the native body; capabilities and enhanced add their fields.
+    // HDR request shapes: upstream keeps the native body; capabilities adds its fields.
     {
         classic::ProbeTarget t;t.hdr=true;
         auto body=[&](classic::HdrRequest shape){t.hdrRequest=shape;return cJSON_Parse(classic::createBody(t,42,"x",false,"d","s").c_str());};
@@ -186,11 +186,9 @@ int main() {
         const auto* d=item(r,"clientDisplayHdrCapabilities");
         assert(item(d,"version")->valueint==1&&item(d,"hdrEdrSupportedFlagsInUint32")->valueint==1&&item(d,"staticMetadataDescriptorId")->valueint==0);
         assert(item(f,"hdrColorSpace")->valueint==4&&item(f,"sdrColorSpace")->valueint==2&&!item(f,"codec")&&item(r,"enhancedStreamMode")->valueint==0&&cJSON_IsFalse(item(f,"trueHdr")));
-        auto* enh=body(classic::HdrRequest::enhanced);r=item(enh,"sessionRequestData");f=item(r,"requestedStreamingFeatures");
-        assert(cJSON_IsObject(item(r,"clientDisplayHdrCapabilities"))&&item(r,"enhancedStreamMode")->valueint==1&&item(f,"codec")->valueint==2&&item(f,"hdrColorSpace")->valueint==4);
-        t.hdr=false;auto* sdr=body(classic::HdrRequest::enhanced);r=item(sdr,"sessionRequestData");f=item(r,"requestedStreamingFeatures");
+        t.hdr=false;auto* sdr=body(classic::HdrRequest::capabilities);r=item(sdr,"sessionRequestData");f=item(r,"requestedStreamingFeatures");
         assert(cJSON_IsNull(item(r,"clientDisplayHdrCapabilities"))&&item(r,"enhancedStreamMode")->valueint==0&&!item(f,"hdrColorSpace")&&item(r,"sdrHdrMode")->valueint==0);
-        for(auto* root:{up,caps,enh,sdr})cJSON_Delete(root);
+        for(auto* root:{up,caps,sdr})cJSON_Delete(root);
     }
     // Seat dynamic range: the server's answers win, the echoed client monitor is ignored.
     {
@@ -202,43 +200,27 @@ int main() {
         assert(seat(R"({"negotiatedStreamProfile":{"enableHdr":false},"monitorSettings":[{"sdrHdrMode":1}]})")==0);
         assert(seat(R"({"sessionRequestData":{"sdrHdrMode":"1"}})")==1);
     }
-    // HDR answered SDR: each refused seat is released at once and the next shape asked; the last is kept.
+    // HDR answered SDR at create (as live): the first seat is kept, one request, the echo is logged.
     {
         const char* sdrSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"sessionControlInfo":{"ip":["203.0.113.50"],"port":443},
             "monitorSettings":[{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"sdrHdrMode":0}],
             "sessionRequestData":{"sdrHdrMode":0,"clientRequestMonitorSettings":[{"sdrHdrMode":1}],"clientDisplayHdrCapabilities":{"version":1}},
             "finalizedStreamingFeatures":{"bitDepth":1,"hdrColorSpace":4}}})";
-        Mock m;m.creates={sdrSeat,sdrSeat,sdrSeat};m.polls={readySeat};
+        Mock m;m.creates={sdrSeat};m.polls={readySeat};
         Game g=fixtureGame();g.catalogFeatures=3;g.catalogHdr=1;std::snprintf(g.catalogHdrKey,sizeof(g.catalogHdrKey),"%s","HDR_SUPPORTED");
         const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",g,classic::ProbeTarget{});
-        assert(m.createBodies.size()==3&&result.released&&result.hdrRequested&&result.hdrShape==classic::HdrRequest::capabilities);
+        assert(m.createBodies.size()==1&&result.released&&result.hdrRequested&&result.hdrShape==classic::HdrRequest::capabilities);
         unsigned deletes=0;for(const auto& call:m.calls)if(call.rfind("DELETE",0)==0)++deletes;
-        assert(deletes==3); // two refused attempts plus the final release
-        assert(m.createBodies[1].find("\"enhancedStreamMode\":1")!=std::string::npos&&m.createBodies[2].find("\"enhancedStreamMode\":0")!=std::string::npos);
+        assert(deletes==1&&m.calls.size()==3); // POST, the ready poll, the final release
+        assert(m.createBodies[0].find("\"enhancedStreamMode\":0")!=std::string::npos&&m.createBodies[0].find("\"hdrEdrSupportedFlagsInUint32\":1")!=std::string::npos);
         assert(logged(m,"CLASSIC-HDR game appId=100013311 title=\"Fixture Game\"")&&logged(m,"catalogFeatures=3 catalogHdr=1 key=HDR_SUPPORTED"));
-        assert(logged(m,"CLASSIC-HDR request 1/3 shape=capabilities sdrHdrMode=1 monitor.sdrHdrMode=1 displayData=1000/0/400 displayCaps=1 trueHdr=0 sdrColorSpace=2 hdrColorSpace=4 codec=-1 enhancedStreamMode=0"));
-        assert(logged(m,"CLASSIC-HDR request 2/3 shape=enhanced")&&logged(m,"codec=2 enhancedStreamMode=1"));
+        assert(logged(m,"CLASSIC-HDR request shape=capabilities sdrHdrMode=1 monitor.sdrHdrMode=1 displayData=1000/0/400 displayCaps=1 trueHdr=0 sdrColorSpace=2 hdrColorSpace=4 codec=-1"));
         assert(logged(m,"CLASSIC-HDR echo create shape=capabilities session.sdrHdrMode=-1 monitorSettings.sdrHdrMode=0 request.sdrHdrMode=0 request.monitor.sdrHdrMode=1 displayCaps=1"));
-        assert(logged(m,"-> seat SDR")&&logged(m,"the seat answered SDR, releasing it and asking with shape enhanced"));
+        assert(logged(m,"-> seat SDR")&&!logged(m,"releasing it"));
         assert(logged(m,"CLASSIC-HDR fields create: monitorSettings[0].sdrHdrMode=0 sessionRequestData.sdrHdrMode=0"));
         assert(logged(m,"sessionRequestData.clientDisplayHdrCapabilities={1}")&&logged(m,"finalizedStreamingFeatures.hdrColorSpace=4"));
         assert(logged(m,"CLASSIC-HDR echo ready shape=capabilities")&&result.hdrEcho==1);
         for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos);
-    }
-    // HDR accepted at once: one create, nothing released early.
-    {
-        const char* hdrSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"monitorSettings":[{"sdrHdrMode":1}]}})";
-        Mock m;m.creates={hdrSeat};m.polls={readySeat};
-        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
-        assert(m.createBodies.size()==1&&result.hdrEcho==1&&result.released&&m.calls.size()==3);
-    }
-    // A seat just released still counts against the limit: the next shape waits and retries.
-    {
-        const char* sdrSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"sessionRequestData":{"sdrHdrMode":0}}})";
-        const char* limit=R"({"requestStatus":{"statusCode":11,"statusDescription":"SESSION_LIMIT_EXCEEDED"}})";
-        Mock m;m.creates={sdrSeat,limit,readySeat};m.polls={readySeat};
-        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
-        assert(!result.conflict&&result.allocated&&result.released&&m.createBodies.size()==3&&result.hdrShape==classic::HdrRequest::enhanced&&result.hdrEcho==1);
     }
     std::puts("classic probe: native body, HDR request shapes and echo, grant logging, seat release, conflicts and refusals passed");
 }

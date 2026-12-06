@@ -17,9 +17,9 @@ struct cJSON;
 namespace opennow::classic {
 // Shape of an HDR CloudMatch request (docs/CLASSIC_STREAMER.md section 9). upstream: OpenNOW's
 // native body (sdrHdrMode 1, displayData, clientDisplayHdrCapabilities null). capabilities: adds
-// the display capability object and the HDR colour-space feature the Electron client sends.
-// enhanced: capabilities plus the WebRTC request's enhancedStreamMode 1 and codec 2.
-enum class HdrRequest : unsigned char {upstream,capabilities,enhanced};
+// the display capability object and the HDR colour-space feature the Electron client sends (what
+// run() sends; HDR itself is decided by the RTSP ANNOUNCE).
+enum class HdrRequest : unsigned char {upstream,capabilities};
 const char* hdrRequestName(HdrRequest) noexcept;
 struct ProbeTarget {
     int width=3840,height=2160,fps=120,bitrateKbps=100000;
@@ -30,7 +30,7 @@ struct ProbeTarget {
     bool stream=false;   // run the level-3 stream attempt (marker word "stream")
     bool play=false;     // playable session (marker word "play"): stream until the user quits, with audio and input
     unsigned audioChannels=2; // 6/8: surroundAudioInfo + requestedAudioFormat as the WebRTC request asks
-    HdrRequest hdrRequest=HdrRequest::upstream; // createBody shape when hdr; run() walks the shapes itself
+    HdrRequest hdrRequest=HdrRequest::upstream; // createBody shape when hdr; run() always sends capabilities
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
