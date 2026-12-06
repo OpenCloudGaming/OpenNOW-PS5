@@ -53,7 +53,7 @@ static int classic_final_line(const char* m) {
         "CLASSIC-PROBE stream stop","CLASSIC-PROBE stream user quit","CLASSIC-PROBE stream server ended","CLASSIC-PROBE stream input released",
         "CLASSIC-PROBE stream frames=","CLASSIC-PROBE stream fec","CLASSIC-PROBE stream recovery gaps","CLASSIC-PROBE stream audio packets=",
         "CLASSIC-PROBE stream input ready=","CLASSIC-PROBE stream control sctp","CLASSIC-STREAM session","CLASSIC-STREAM fallback",
-        "CLASSIC-STREAM udp closed","CLASSIC-PROBE cancelled"};
+        "CLASSIC-STREAM udp closed","CLASSIC-PROBE cancelled","CLASSIC-HDR result","CLASSIC-HDR on screen","CLASSIC-HDR attempt"};
     for(unsigned i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);++i)if(!strncmp(m,prefixes[i],strlen(prefixes[i])))return 1;
     return 0;
 }

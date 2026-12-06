@@ -273,8 +273,8 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     params.ufrag=credentials.localUfrag;params.password=credentials.localPassword;params.fingerprint=fingerprint;
     params.rtcpOnSctp=config.keepServerRtcpOnSctp&&describedRtcpOnSctp;params.qosTimingsV5=qos.v5();params.unifiedSocket=unified;
     const auto announce=m::omitServerAnnounce(m::negotiatedAnnounce(m::buildAnnounce(params),describe),describe);
-    log("CLASSIC-PROBE stream ANNOUNCE %ux%u@%u format=%d bitDepth=%u bitrate=%u rtcpOnSctp=%d (server %d) unified=%d qosV5=%d serverKey=%d srtp=%s bytes=%zu",
-        params.width,params.height,params.fps,params.bitStreamFormat,params.bitDepth,params.bitrateKbps,params.rtcpOnSctp,describedRtcpOnSctp,unified,params.qosTimingsV5,serverKey,profile.c_str(),announce.size());
+    log("CLASSIC-PROBE stream ANNOUNCE %ux%u@%u format=%d bitDepth=%u dynamicRangeMode=%d bitrate=%u rtcpOnSctp=%d (server %d) unified=%d qosV5=%d serverKey=%d srtp=%s bytes=%zu",
+        params.width,params.height,params.fps,params.bitStreamFormat,params.bitDepth,params.hdr?1:0,params.bitrateKbps,params.rtcpOnSctp,describedRtcpOnSctp,unified,params.qosTimingsV5,serverKey,profile.c_str(),announce.size());
     {
         auto headers=c.common;headers.emplace_back("Session",c.session);headers.emplace_back("Content-Type","application/sdp");
         rtsp::Response response;
@@ -283,7 +283,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         log("CLASSIC-PROBE stream ANNOUNCE status=%d body=%zu",response.status,response.body.size());
         if(response.status!=200)STOP("server refused ANNOUNCE with status %d",response.status);
     }
-    bool sinkStarted=false;unsigned hdrSeiLogs=0;
+    bool sinkStarted=false;unsigned hdrSeiLogs=0;int lastHdr=-1;
     const bool hdrAnnounced=config.hdr&&config.hevc&&config.bitDepth==10;
     // Upstream arms the Mjolnir receiver and the ICE/DTLS bundle right after ANNOUNCE, waits up
     // to 20 s for DTLS (wait_authenticated_transport) and only then sends PLAY; the receivers
@@ -732,6 +732,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         }
         if(t2-lastStats>=5000000) {
             SinkStats sink;if(sinkStarted&&c.sink.stats)c.sink.stats(c.sink.context,sink);
+            if(sink.hdr!=lastHdr) {
+                lastHdr=sink.hdr;
+                log("CLASSIC-HDR on screen t=%llus: %s (announced HDR=%d)",(unsigned long long)((t2-armed)/1000000),
+                    sink.hdr==1?"HDR10 (PQ BT.2020, HDR scanout)":sink.hdr==0?"SDR (BT.709, SDR scanout)":"no picture yet",hdrAnnounced?1:0);
+            }
             log("CLASSIC-STREAM stats t=%llus playing=%d datagrams=%llu decrypted=%llu failed=%llu frames=%llu (+%llu) keyframes=%llu fec=%u fecRepaired=%u lostFrames=%u malformed=%u rr=%llu natt=%llu stunOk=%llu bundle=%llu/%llu dtls=%d in=%llu out=%llu decoded=%u presented=%u decodeError=%d",
                 (unsigned long long)((t2-armed)/1000000),playing,out.datagrams,out.decrypted,out.decryptFailed,out.frames,out.frames-statsFrames,out.keyframes,assembler.fecPackets,assembler.fecRepaired,
                 assembler.dropped,assembler.malformed,reports,natt,out.stunOk,bundleIn,bundleStun,static_cast<int>(useDtls?endpoint.state():dtls::State::idle),bundleDtls,dtlsSent,

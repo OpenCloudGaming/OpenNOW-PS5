@@ -813,9 +813,9 @@ void* worker(void*) {
                     opennow_classic_log_begin();
                     {
                         char line[200];
-                        std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s bitrate=%dkbps audio=%uch%s",
+                        std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch%s",
                             opennow::ui::engineName(chosen->engine),probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.h264?"h264":probeTarget.tenBit?"hevc-main10":"hevc",
-                            probeTarget.bitrateKbps,probeTarget.audioChannels,classicDebug?" (debug probe)":"");
+                            probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,classicDebug?" (debug probe)":"");
                         opennow_classic_note(line);
                     }
                     pthread_mutex_lock(&viewMutex);
