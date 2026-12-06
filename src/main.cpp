@@ -512,7 +512,8 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     if(!any)return;
     const auto now=sceKernelGetProcessTime();
     pthread_mutex_lock(&viewMutex);
-    rumbleStats.message(rumble);
+    // Every command counts, even one a later command for the same pad overrides below.
+    opennow::wire::forEachRumble(data,size,[](const opennow::Rumble& r,bool first){rumbleStats.command(r,first);});
     if(rumble[0])publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
     pthread_mutex_unlock(&viewMutex);
 }
@@ -903,11 +904,6 @@ void* worker(void*) {
                         result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         ran=true;
                         classicHdrResult(result);
-                        {
-                            char line[200];
-                            pthread_mutex_lock(&viewMutex);rumbleStats.total(line,sizeof(line));pthread_mutex_unlock(&viewMutex);
-                            opennow_classic_note(line);
-                        }
                         if(play&&!classicDebug&&result.hdrAnnounced&&!result.pictureShown()&&!result.userQuit&&!result.conflict&&!result.seatHeld()) {
                             // The HDR attempt never showed a frame (the seat may refuse an HDR ANNOUNCE):
                             // keep the classic stream, once more in SDR 10-bit, before any WebRTC fallback.
@@ -916,6 +912,12 @@ void* worker(void*) {
                             probeTarget.hdr=false;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        }
+                        {
+                            // After the optional SDR retry, so the total covers the session that played.
+                            char line[200];
+                            pthread_mutex_lock(&viewMutex);rumbleStats.total(line,sizeof(line));pthread_mutex_unlock(&viewMutex);
+                            opennow_classic_note(line);
                         }
                     }
                     const char* why=ran?(*result.reason?result.reason:result.message):cloud.allocationError();

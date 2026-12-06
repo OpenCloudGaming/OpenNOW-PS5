@@ -18,14 +18,15 @@ public:
     static constexpr std::uint64_t periodUs=5000000;
     static constexpr unsigned maxSummaries=60;
     void reset() noexcept {*this=RumbleStats{};}
-    void message(const RumbleBatch& batch) noexcept {
-        bool any=false,nonzero=false;
-        for(const auto& r:batch)if(r) {
-            any=true;nonzero=nonzero||r->lowFrequency||r->highFrequency;
-            for(auto* p:{&window_,&total_}){p->low=std::max<unsigned>(p->low,r->lowFrequency);p->high=std::max<unsigned>(p->high,r->highFrequency);}
+    // One decoded 0x010b record, before the last-command-per-pad reduction; first starts a message.
+    void command(const Rumble& r,bool first) noexcept {
+        const bool nonzero=r.lowFrequency||r.highFrequency;
+        for(auto* p:{&window_,&total_}) {
+            if(first)++p->messages;
+            if(nonzero&&(first||!messageNonzero_))++p->nonzero;
+            p->low=std::max<unsigned>(p->low,r.lowFrequency);p->high=std::max<unsigned>(p->high,r.highFrequency);
         }
-        if(!any)return;
-        for(auto* p:{&window_,&total_}){++p->messages;if(nonzero)++p->nonzero;}
+        messageNonzero_=nonzero||(!first&&messageNonzero_);
     }
     void pad(const PS5_PadVibration& m) noexcept {
         for(auto* p:{&window_,&total_}){++p->writes;p->large=std::max<unsigned>(p->large,m.large_motor);p->small=std::max<unsigned>(p->small,m.small_motor);}
@@ -50,6 +51,7 @@ public:
 private:
     RumblePeaks window_,total_;
     std::uint64_t windowStart_=0;
+    bool messageNonzero_=false;
     unsigned summaries_=0;
 };
 }

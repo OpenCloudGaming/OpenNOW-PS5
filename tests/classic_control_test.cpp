@@ -98,6 +98,11 @@ int main() {
         assert(jsonString(p,json.size(),"messageRecipient")=="GFN_CLIENT_UI");
         assert(jsonString(p,json.size(),"dataType")=="application?json");
         assert(jsonString(p,json.size(),"missing").empty()&&jsonString(p,json.size(),"sizeInBytes").empty());
+        {
+            // A string value equal to the key name comes first: the real member is still found.
+            const std::string decoy=R"({"note":"messageType","messageType" : "NvExtendedCommandMessage"})";
+            assert(jsonString(reinterpret_cast<const std::uint8_t*>(decoy.data()),decoy.size(),"messageType")=="NvExtendedCommandMessage");
+        }
         assert(jsonString(p,20,"messageType")=="SESS"&&jsonString(nullptr,0,"messageType").empty());
         const std::string longValue=R"({"messageType":")"+std::string(100,'a')+R"("})";
         assert(jsonString(reinterpret_cast<const std::uint8_t*>(longValue.data()),longValue.size(),"messageType")==std::string(48,'a'));
