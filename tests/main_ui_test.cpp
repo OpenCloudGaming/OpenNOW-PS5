@@ -638,6 +638,22 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     http.cancelled=false;
     publishedCloud.state=CloudState::ready;
     assert(current()==Screen::connecting);
+    {
+        // Launch screen copy follows the lit step: setup step 1 without a position is a wait for a rig.
+        using opennow::ui::launchCopy;
+        opennow::CloudView v;v.state=CloudState::starting;
+        assert(launchCopy(v,false).active==0&&!std::strcmp(launchCopy(v,false).head,"Starting your session"));
+        v.state=CloudState::queued;v.queuePosition=4;v.setupStep=1;
+        assert(launchCopy(v,false).active==1&&std::strstr(launchCopy(v,false).head,"in line")&&std::strstr(launchCopy(v,false).text,"put the controller down"));
+        v.queuePosition=-1;
+        assert(launchCopy(v,false).active==1&&!std::strcmp(launchCopy(v,false).head,"Waiting for a rig")&&std::strstr(launchCopy(v,false).text,"finding a cloud rig"));
+        v.setupStep=3;
+        assert(launchCopy(v,false).active==2&&!std::strcmp(launchCopy(v,false).head,"Preparing your game")&&std::strstr(launchCopy(v,false).text,"getting the server ready"));
+        v.setupStep=-1;
+        assert(launchCopy(v,false).active==2&&!std::strcmp(launchCopy(v,false).head,"Almost ready"));
+        v.state=CloudState::ready;
+        assert(launchCopy(v,true).active==3&&!std::strcmp(launchCopy(v,true).head,"Connecting stream"));
+    }
     publishedCloud.state=CloudState::failed;
     assert(current()==Screen::cleanupFailed);
     press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_TRIANGLE);

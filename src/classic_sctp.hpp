@@ -72,6 +72,7 @@ private:
     void drainDiscard();
     void terminate(const std::string& event);
     void release(std::map<std::uint64_t,Fragment>::iterator);
+    void dropOrphan(std::uint64_t first); // a fragment chain whose BEGIN can never arrive
     std::uint64_t cumulative_=0;bool cumulativeKnown_=false;
     std::set<std::uint64_t> above_;
     std::map<std::uint64_t,Fragment> fragments_;

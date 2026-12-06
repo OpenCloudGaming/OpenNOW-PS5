@@ -174,6 +174,29 @@ int main() {
         assert(cumulative()==tsn-1&&client.retainedBytes()==0&&client.stats.discarded==37+8);
         whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
         assert(client.inbox.size()==3&&cumulative()==tsn-1);
+        // In-order DATA with no BEGIN (the TSN before is acknowledged and gone): never retained,
+        // acknowledged, and the rest of that message is dropped up to its END.
+        const auto discardedBefore=client.stats.discarded;
+        for(int i=0;i<300;++i) {
+            const auto p=dataChunk(tsn++,i==299?1:0,1000);out.clear();client.input(p.data(),p.size(),0,out);
+            assert(client.retainedBytes()==0&&cumulative()==tsn-1);
+        }
+        assert(client.stats.discarded==discardedBefore+300&&client.inbox.size()==3);
+        // The same chain arriving out of order first is dropped as a whole once the gap fills.
+        const std::uint32_t orphan=tsn;tsn+=4;
+        for(std::uint32_t t=orphan+1;t<tsn;++t){const auto p=dataChunk(t,t+1==tsn?1:0,1000);out.clear();client.input(p.data(),p.size(),0,out);}
+        assert(client.retainedBytes()==3000);
+        auto middle=dataChunk(orphan,0,1000);out.clear();client.input(middle.data(),middle.size(),0,out);
+        assert(client.retainedBytes()==0&&cumulative()==tsn-1&&client.stats.discarded==discardedBefore+304);
+        // A legitimate middle fragment that fills a gap is still reassembled.
+        const std::uint32_t begin=tsn;tsn+=3;
+        auto first=dataChunk(begin,2,1000),last=dataChunk(begin+2,1,1000);middle=dataChunk(begin+1,0,1000);
+        out.clear();client.input(first.data(),first.size(),0,out);out.clear();client.input(last.data(),last.size(),0,out);
+        assert(client.retainedBytes()==2000&&cumulative()==begin);
+        out.clear();client.input(middle.data(),middle.size(),0,out);
+        assert(client.inbox.size()==4&&client.inbox.back().data.size()==3000&&client.retainedBytes()==0&&cumulative()==tsn-1);
+        whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
+        assert(client.inbox.size()==5&&cumulative()==tsn-1);
     }
     std::puts("classic sctp tests passed");
 }

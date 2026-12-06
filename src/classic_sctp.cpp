@@ -219,6 +219,14 @@ void Association::drainDiscard() {
         if(end)discardNext_.reset();else ++*discardNext_;
     }
 }
+void Association::dropOrphan(std::uint64_t first) {
+    ++stats.malformed;
+    for(auto it=fragments_.find(first);it!=fragments_.end()&&it->first==first&&!(it->second.flags&flagBegin);it=fragments_.find(++first)) {
+        const bool end=it->second.flags&flagEnd;release(it);++stats.discarded;
+        if(end){discardNext_.reset();return;}
+    }
+    discardNext_=first;
+}
 void Association::advanceCumulative() {
     while(!above_.empty()&&*above_.begin()==cumulative_+1){++cumulative_;above_.erase(above_.begin());}
     while(!above_.empty()&&*above_.begin()<=cumulative_)above_.erase(above_.begin());
@@ -228,7 +236,12 @@ void Association::deliver(std::uint64_t at) {
     std::uint64_t first=at,last=at;const auto sid=it->second.sid;
     while(!(fragments_.find(first)->second.flags&flagBegin)) {
         const auto prev=fragments_.find(first-1);
-        if(prev==fragments_.end()||prev->second.sid!=sid||(prev->second.flags&flagEnd))return;
+        if(prev==fragments_.end()&&first-1>cumulative_)return; // a gap: the BEGIN may still arrive
+        if(prev==fragments_.end()||prev->second.sid!=sid||(prev->second.flags&flagEnd)) {
+            // No BEGIN can come any more (the TSN before is acknowledged and gone, or ends another
+            // message): drop this chain now and the rest of its message as it arrives.
+            dropOrphan(first);return;
+        }
         first=first-1;
     }
     while(!(fragments_.find(last)->second.flags&flagEnd)) {

@@ -40,6 +40,9 @@ struct Inputs {
     bool streaming, sessionOwned, streamFailed, searchOpen, detailOpen;
 };
 Screen screenFor(const Inputs&) noexcept;
+// Launch screen copy: the lit step (0 requested, 1 waiting for a rig, 2 setting up, 3 connecting) and its text.
+struct LaunchCopy {int active=0;const char* head="";const char* text="";};
+LaunchCopy launchCopy(const CloudView& session,bool connecting) noexcept;
 const CloudView& catalogFor(Section section,const CloudView& session,const CloudView& library) noexcept;
 unsigned settingsRows(SettingsPane pane) noexcept;
 

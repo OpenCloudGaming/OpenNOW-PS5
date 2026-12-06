@@ -1640,6 +1640,22 @@ void stageLine(Canvas& c, const Model& m, float cy, int number, const char* text
     label(c,Face::black,21,178,two?cy-10:cy,text,state==0?muted:face);
     if(two)label(c,Face::semibold,15,178,cy+15,sub,muted);
 }
+}
+LaunchCopy launchCopy(const CloudView& cv,bool connecting) noexcept {
+    const bool queued=cv.state==CloudState::queued;
+    const bool queue=queued&&cv.queuePosition>=0, setup=queued&&!queue&&cv.setupStep>=0;
+    // Setup step 1 is "waiting for an available rig" (Cloud::poll's own message) even without a position.
+    const bool waiting=queued&&!queue&&cv.setupStep==1;
+    LaunchCopy copy;
+    copy.active=connecting?3:queue||waiting?1:queued?2:0;
+    copy.head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":waiting?"Waiting for a rig":setup?"Preparing your game":queued?"Almost ready":"Starting your session";
+    copy.text=connecting?"Your cloud rig is ready. The picture appears as soon as the first video frame arrives.":
+        queue?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself, so you can put the controller down.":
+        waiting?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself.":
+        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":"Asking NVIDIA for a cloud session. This usually takes a few seconds.";
+    return copy;
+}
+namespace {
 void progress(Canvas& c, const Model& m) {
     const auto& cv=m.session;
     const bool connecting=m.screen==Screen::connecting, queued=cv.state==CloudState::queued;
@@ -1651,10 +1667,7 @@ void progress(Canvas& c, const Model& m) {
     const Color tone=queue?yellow:accent;
     statusPill(c,1800,93,connecting?"CONNECTING":queue?"IN QUEUE":queued?"PREPARING":"STARTING",tone);
     eyebrow(c,120,223,connecting?"Connecting your stream":"Starting your session",tone,16);
-    const char* head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":setup?"Preparing your game":queued?"Almost ready":"Starting your session";
-    const char* text=connecting?"Your cloud rig is ready. The picture appears as soon as the first video frame arrives.":
-        queue?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself, so you can put the controller down.":
-        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":"Asking NVIDIA for a cloud session. This usually takes a few seconds.";
+    const auto copy=launchCopy(cv,connecting);const char* head=copy.head;const char* text=copy.text;
     const bool dial=queue||setup;
     fitted(c,Face::black,80,120,293,head,dial?1060:1680,face,-0.02f);
     drawWrapped(c,Face::semibold,22,120,356,33,text,860,3,muted);
@@ -1664,8 +1677,7 @@ void progress(Canvas& c, const Model& m) {
             *m.network->server?m.network->server:*m.network->endpoint?m.network->endpoint:"Waiting for NVIDIA");
         fitted(c,Face::mono,16,120,485,server,1000,muted);
     }
-    // Setup step 1 is "waiting for an available rig" (Cloud::poll's own message) even without a position.
-    const int active=connecting?3:queue||(queued&&cv.setupStep==1)?1:queued?2:0;
+    const int active=copy.active;
     const float rail=follow(m,motionKey(railAnim),static_cast<float>(active),12,0.002f);
     for(int i=0;i<3;++i) {
         const float top=663+i*66.0f+22, length=66-44;
