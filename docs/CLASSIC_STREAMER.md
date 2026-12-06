@@ -175,7 +175,7 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | 3 | SETUP + ANNOUNCE + PLAY, video socket NAT-T STUN, count inbound SRTP datagrams — **implemented (level 3)** | ~600 | live: "first video packets" |
 | 4 | SRTP-GCM decrypt, NV packet + assembler, feed `Media`, SRTCP RR — **implemented** | ~1,200 | host vectors + live picture |
 | 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; DTLS-SRTP Opus audio, gamepad/keyboard/mouse input, rumble, quit — **implemented (level 4, section 7)** | ~700 | live: playable |
-| 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS, Cauchy Reed-Solomon FEC repair — **implemented**; NACK not yet | ~900 | live: loss resilience |
+| 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS, Cauchy Reed-Solomon FEC repair, NACK v2 (`0x0317`, section 10) — **implemented** | ~900 | live: loss resilience |
 | 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume / session.bin not yet | ~300 | host + live |
 
 Total ≈ 4.5k lines of C++; roughly 3–5 weeks of focused work with live access. Steps 3–4 are
@@ -442,7 +442,7 @@ activation sent; at 30 s `frames=2777 decoded=2775 presented=2758 decodeError=0`
 rtpLost=0 rfi=0 idr=0`, queue peak 1, `ctlIn=324 qos=578 acks=2777` (about 92 fps). The user
 saw the game in 4K. Audio, input and the open-ended session are section 7.
 
-Not done yet: FEC repair, NACK (`0x317`), frame pacing reports (`0x203`), cursor.
+Not done yet (then): FEC repair, NACK (`0x317`), frame pacing reports (`0x203`), cursor. FEC and NACK have since landed (sections 8 and 10).
 
 Code: `src/classic_probe.cpp` (allocation, logging, release), `src/classic_rtsp.cpp`
 (RTSP-over-WebSocket framing, endpoint selection, DESCRIBE redaction), `src/main.cpp`
@@ -579,7 +579,7 @@ lost 0 · FEC 3 · RFI 0 IDR 0 · 2ch · RTT n/a`.
 
 * **FEC**: lost data shards are rebuilt from the Cauchy Reed-Solomon parity (port of
   `nvst.rs reconstruct_nvst_cauchy_data`, GF(2^8) 0x11d, shard = decrypted packet padded to
-  packetSize + 16). What FEC cannot repair still goes through RFI / IDR recovery.
+  packetSize + 16). What FEC cannot repair is asked again with a NACK (section 10), then goes through RFI / IDR recovery.
 * **No video**: 20 s without video after PLAY (`no video arrived within 20 s of PLAY`) or 15 s
   without a video packet while playing (`no video packets for 15 s (connection lost)`) end the
   session, release the seat and return to the menu.
@@ -611,8 +611,8 @@ Lines to check in a live session:
 * HDR on classic works live (section 9); HDR static metadata (SEI) is logged but not forwarded to the PS5 scanout.
 * RTSP `TEARDOWN` after a played session often answers 400 (the seat has already closed the
   RTSP session); harmless, the CloudMatch `DELETE` answers 200 and releases the seat.
-* No NACK / retransmission requests; losses beyond FEC go through RFI / IDR.
-* RTT is not measured on classic (overlay shows `n/a`).
+* NACK (`0x0317`, section 10) is tried before RFI / IDR, but only for packets of a frame the assembler has seen; a frame with no packet at all still goes straight to RFI / IDR.
+* RTT is measured from STUN answers for the NACK timing (`CLASSIC-NACK` lines) but not shown on the overlay (`n/a`).
 * Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
   client is stereo only, so the server's surround packet layout on classic is unverified.
 * No classic resume: a classic seat is always released at the end (no `session.bin` entry),
@@ -707,3 +707,77 @@ the game's settings (the overlay says `SDR (enable HDR in game)`); if it stays S
 HDR on, compare `catalogHdr` and the `fields` lines with a WebRTC HDR session of the same game. A
 failure right after the HDR ANNOUNCE followed by the SDR retry means that seat rejects the
 dynamic-range override.
+
+## 10. Loss recovery and QoS against the official client
+
+Reference: the "NVST Client Teardown" of the official GFN PC client (streamsdk-client
+gs_04_91, `libBifrost2.so`), which compares it with upstream OpenNOW `dev`, plus upstream
+`nvst_control.rs` / `nvst.rs` (f9f59c83) for the wire formats the teardown does not spell out.
+
+### Mismatches
+
+| Area | Official client (teardown) | Classic before this change | Status |
+| --- | --- | --- | --- |
+| QoS `0x0207` layout | 52 bytes: +0 version 7, +4 stream index, +8 sequence, +12 last sender frame, +16 server clock (min transit), +20 queuing OWD µs, +24 u16 jitter µs, +26 u16 loss /10,000, +28 u8 utilisation %, +30 u16 max decode fps (1000 unknown), +32 u16 max render fps, +34 zero, +36 client 90 kHz clock, +40 lossy frames, +44 estimate kbps, +48 server clock (median transit) | Same offsets and sizes (stream index 0, decode/render fps 1000) | Matches; nothing to fix |
+| QoS cadence | Every 50 ms | Every 50 ms, batched with frame ACKs, ≤ 1,071 bytes on SID 6 | Matches |
+| QoS +48 median | Median over all transits | Median of the last 16 packets (upstream) | Open (teardown B1, method not given) |
+| Base OWD | Not crept unconditionally; timing reset exists | +0.5 ms every 60 frames, no reset (upstream) | Open (B1, rule not given) |
+| Frame ACK `0x0204` | Per frame; +56 receive duration ms, +64 queuing OWD ms, +68 sender gap ms filled; -1.0 for unknown stages; correct first-packet time at +12 | Per frame; +12 first packet ms, -1.0 at +20..+48, +94, +98; +56/+64/+68 = 0 | Open (B2): offsets known, value type not given |
+| Pacing `0x0203` | Runtime pacing feedback | Not sent (upstream sends a fixed 16,666 µs target with feedbackMode 1) | Open |
+| RFI `0x0301` | 2nd recovery step: u64 first, u64 last, u64 stream + frame freeze | u64 first, u64 last, u64 stream; no freeze | Freeze open |
+| IDR `0x0302` | Last resort | After the 250 ms RFI backstop, every 100 ms until a keyframe; on decoder refusal | Matches the ladder |
+| Recovery mode `0x0312` | Implemented | Not implemented | Open (no layout in the teardown) |
+| NACK `0x0317` | Step after FEC, before RFI; only once an RTT estimate exists | Not implemented | **Implemented** (below); unknown RTT uses upstream's 30 ms default instead of waiting |
+| Runtime bitrate `0x0318` | Changes above 100,000 kbps rejected | Never sent | n/a |
+| Bitrate ceiling | `vqos[0].bw.maximumBitrateKbps` clamped to ≤ 100,000 | ANNOUNCE took the profile value as is (settings cap 100,000, CloudMatch's accepted `maxBitrateKbps` was not capped) | **Fixed**: ANNOUNCE clamps initial, peak and maximum to 100,000 |
+| SCTP SID 6 | `control_channel_partially_reliable` ordered, maxRetransmits 2 | Unordered, 300 ms lifetime (upstream S10, deliberate) | Kept |
+| SCTP SID 8 | Unordered, maxRetransmits 1 | Unordered, reliable | Open |
+| Control framing | `[u16 code][u16 len][payload]`, ≤ 1,071 bytes, ~50 ms flush | Same | Matches |
+
+### NACK (`0x0317`)
+
+Wire format (upstream `nack_v2`, byte vectors reproduced in `tests/classic_control_test.cpp`):
+`17 03 <u16 len>` then `02` (version), the stream index (0), the record count, then per record
+the u16 LE base RTP sequence and a u64 LE bitmap where bit *i* asks for base + *i* + 1. A
+sequence more than 64 after the record base opens a new record; at most 64 sequences
+(`rtpNackMaxPacketCount:64` in our ANNOUNCE). It goes alone (not batched) on
+`control_channel_partially_reliable` (SID 6), as upstream's Mjolnir path does.
+
+Confidence: the official layout is not in the teardown. The format is upstream's, which ships it
+for exactly this (Mjolnir) video path and whose live sessions the teardown quotes recovering
+packets with it (5 NACKs, 27 packets). It is on by default; build with
+`-DOPENNOW_CLASSIC_NACK=0` to return to FEC → RFI → IDR.
+
+Behaviour (`FrameAssembler` in `src/classic_media.cpp`, `driveNack` in `src/classic_stream.cpp`):
+
+* Frames leave the assembler in frame order. When the oldest pending frame is incomplete after
+  FEC and a newer frame is complete, the newer ones are held (only while playing with SID 6
+  open) and the missing sequences are named: data shards of known blocks that FEC could not
+  rebuild (parity is never asked for), every sequence of a block or frame tail that never
+  arrived (bounded by the neighbouring frames' sequences), gaps of unsharded frames.
+* The request goes out at once and again every RTT + 4 ms, at most clamp(52 ms / RTT, 1, 3)
+  times. RTT comes from the STUN answers to our video NATT and bundle ICE requests (smoothed
+  7/8), else upstream's 30 ms default (one request).
+* A retransmission completes the frame: it and the held frames go to the decoder in order. After
+  52 ms (upstream `NACK_TRACKING_TIMEOUT`) the frame is dropped and the frame gap goes through
+  RFI then IDR as before. A frame whose missing packets cannot be named is dropped at once.
+* Not covered: a frame of which no packet arrived at all (no sequences to bound) goes straight to
+  RFI / IDR, and the SRTP receiver has no replay window (duplicates are harmless to the
+  assembler).
+
+### Log lines
+
+* `CLASSIC-NACK mode enabled=1 format=0x0317v2 sid=6 hold=52ms maxPackets=64 describedEnableRtpNack=..`
+  after ANNOUNCE; `CLASSIC-NACK rtt first sample=..ms (STUN)`.
+* `CLASSIC-NACK sent #n frame=.. packets=.. seqs=a..b attempt=i/n held=..ms rtt=..ms|default30ms sent=1`
+  (first 10, then every 100th).
+* `CLASSIC-NACK recovered frame=.. held=..ms requested=.. retransmitted=..` or `CLASSIC-NACK expired
+  frame=..` (first 10, then every 100th).
+* Every 5 s: `CLASSIC-NACK t=..s enabled=1 hold=52ms held=.. requests=.. packets=.. retransmitted=..
+  recovered=.. expired=.. unknown=.. sendFailed=.. lostFrames=.. rtt=.. rttSamples=..`; at the end
+  `CLASSIC-PROBE stream nack enabled=.. held=.. requests=.. ... rtt=..`.
+
+Reading them: `recovered` should follow `held` and `retransmitted` should be close to `packets`
+(each request is answered). `expired` growing with `retransmitted=0` means the seat ignores the
+format (then build with `OPENNOW_CLASSIC_NACK=0` and report it); `rfi=`/`gaps=` in the
+`CLASSIC-STREAM recovery` line should drop compared with a build without NACK on the same network.

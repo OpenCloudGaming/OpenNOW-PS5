@@ -89,5 +89,40 @@ int main() {
         assert(episode.admit(5,-1,true,false,2000)&&!episode.invalidating()&&!episode.keyframeNeeded()&&!episode.idrDue(3000));
         assert(!episode.admit(8,1,false,false,4000)&&episode.admit(9,-1,false,false,5000)&&episode.keyframeNeeded());
     }
-    std::puts("classic control tests passed");
+    {
+        // NACK v2 0x0317: upstream nvst_control.rs byte vectors.
+        assert(nack(0,{0x1234})==hex("17030d0002000134120000000000000000"));
+        assert(nack(7,{0x1234,0x1235,0x1274,0x1275})==hex("170317000207023412010000000000008075120000000000000000"));
+        assert(nack(0,{65534,65535,0,62,63})==hex("17031700020002feff03000000000000803f000000000000000000"));
+        assert(nack(0,{}).empty()&&nack(0,std::vector<std::uint16_t>(maxNackPackets+1,0)).empty());
+        std::vector<std::uint16_t> contiguous;for(std::uint16_t i=0;i<64;++i)contiguous.push_back(i);
+        assert(nack(0,contiguous)==hex("17030d000200010000ffffffffffffff7f"));
+        std::vector<std::uint16_t> sparse;for(std::uint16_t i=0;i<64;++i)sparse.push_back(static_cast<std::uint16_t>(i*65));
+        const auto wide=nack(0,sparse);
+        assert(wide.size()==4+643&&wide[0]==0x17&&wide[1]==3&&wide[2]==0x83&&wide[3]==2&&wide[4]==2&&wide[5]==0&&wide[6]==64);
+        for(std::size_t i=0;i<64;++i) {
+            const auto* record=wide.data()+7+i*10;
+            assert((record[0]|record[1]<<8)==sparse[i]);for(int k=2;k<10;++k)assert(record[k]==0);
+        }
+        // Round trip: the decoder gives back exactly the requested sequences (wrap included).
+        for(const std::uint16_t base:{std::uint16_t{0},std::uint16_t{1},std::uint16_t{32767},std::uint16_t{65534},std::uint16_t{65535}})
+            for(const std::uint16_t step:{std::uint16_t{1},std::uint16_t{2},std::uint16_t{64},std::uint16_t{65},std::uint16_t{4095}})
+                for(std::size_t count=1;count<=maxNackPackets;count+=7) {
+                    std::vector<std::uint16_t> missing;for(std::size_t i=0;i<count;++i)missing.push_back(static_cast<std::uint16_t>(base+i*step));
+                    const auto bytes=nack(3,missing);const auto back=parseNack(bytes.data(),bytes.size());
+                    assert(back&&back->version==2&&back->stream==3&&back->sequences==missing);
+                }
+        // Malformed records are refused.
+        auto bad=nack(0,{5,6});assert(parseNack(bad.data(),bad.size()));
+        assert(!parseNack(bad.data(),bad.size()-1));
+        bad[6]=2;assert(!parseNack(bad.data(),bad.size()));
+        const auto qos=QosReport{}.command();assert(!parseNack(qos.data(),qos.size()));
+        // Timing (upstream take_nack): unknown RTT = 30 ms -> one request; 10 ms -> 3 (clamped), 20 ms -> 2, every RTT + 4 ms.
+        auto t=nackTiming(std::nullopt);assert(t.retryUs==34000&&t.attempts==1);
+        t=nackTiming(10000);assert(t.retryUs==14000&&t.attempts==3);
+        t=nackTiming(20000);assert(t.retryUs==24000&&t.attempts==2);
+        t=nackTiming(100000);assert(t.retryUs==104000&&t.attempts==1);
+        t=nackTiming(0);assert(t.attempts==3);
+    }
+    std::puts("classic control tests passed (including NACK v2)");
 }

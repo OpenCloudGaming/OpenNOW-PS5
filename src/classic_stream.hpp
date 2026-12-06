@@ -9,7 +9,8 @@
 // the bundle as DTLS-SRTP Opus (classic_audio) and goes to the sink. Without Session hooks the
 // attempt is the bounded probe; with them it is a playable session that ends when the user
 // quits, the server ends it or the video stops. Lost video data shards are repaired from the
-// Cauchy Reed-Solomon parity (FrameAssembler); no NACK.
+// Cauchy Reed-Solomon parity (FrameAssembler); what FEC cannot rebuild is asked again with a
+// NACK v2 (0x0317) before RFI / IDR (docs/CLASSIC_STREAMER.md section 10).
 // Receiver reports go over SRTCP on the video socket, so the ANNOUNCE asks rtcpOnSctp:0
 // unless told to keep the server's value.
 #pragma once

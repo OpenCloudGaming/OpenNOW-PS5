@@ -39,6 +39,8 @@ QosOffers qosOffers(const std::string& sdp);
 // "x.y.z" or "1.2.3.4": IPv4 literal check; GFN dashed hostnames ("1-2-3-4.x") map to the IP.
 bool ipv4Literal(const std::string& host,std::string& ip);
 
+// Bitrate ceiling of the official client (vqos[0].bw.maximumBitrateKbps clamped to <= 100000).
+inline constexpr unsigned maxAnnounceBitrateKbps=100000;
 struct AnnounceParams {
     unsigned width=3840,height=2160,fps=120,bitrateKbps=100000;
     int bitStreamFormat=1; // 0 H264, 1 HEVC, 2 AV1
@@ -143,28 +145,59 @@ std::vector<Bytes> parity(const std::vector<Bytes>& data,std::size_t parityShard
 }
 
 // Collects data shards per frame and block, repairs missing data shards from FEC parity when
-// the raw packets are given (setShardLength), emits complete frames in arrival order of
-// completion, and gives up on frames that fall too far behind.
+// the raw packets are given (setShardLength), emits complete frames in frame order, and gives
+// up on frames that fall too far behind.
+// NACK (upstream nvst.rs reorder buffers + NACK v2): with setNackHold(us) > 0, an incomplete
+// oldest frame that FEC could not repair is not dropped as soon as a newer frame completes:
+// the newer frames are held, nackDue() names its missing RTP sequences (data shards FEC cannot
+// rebuild, wholly lost blocks, gaps of unsharded frames) for retransmission, and the frame is
+// dropped (the RFI / IDR path then takes over) only when the hold expires. With a hold of 0
+// (the default) the behaviour is the plain drop-on-newer one.
 class FrameAssembler {
 public:
     explicit FrameAssembler(bool hevc,std::size_t maxBytes=8*1024*1024):hevc_(hevc),max_(maxBytes){}
     // FEC shard length (announced packetSize + 16); 0 disables repair.
     void setShardLength(std::size_t length) {shardLength_=length;}
-    // Returns true and fills out when this packet completed a frame. raw/rawSize: the whole
-    // decrypted RTP packet with the payload at payloadOffset (needed for FEC, else nullptr).
+    // How long an incomplete frame may hold back newer complete ones (microseconds, 0 = never).
+    void setNackHold(std::uint64_t us) {hold_=us;}
+    std::uint64_t nackHold() const {return hold_;}
+    // Transport clock (microseconds) for the hold; call before push / poll.
+    void setNow(std::uint64_t us) {now_=us;}
+    // Returns true and fills out when a frame is ready. raw/rawSize: the whole decrypted RTP
+    // packet with the payload at payloadOffset (needed for FEC, else nullptr). More than one
+    // frame can become ready at once (a retransmission releases the held frames): drain next().
     bool push(const NvHeader&,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
               const std::uint8_t* raw=nullptr,std::size_t rawSize=0,std::size_t payloadOffset=0);
+    bool next(Frame& out);
+    // Applies the hold deadline at nowUs (frames may become ready: drain next()).
+    void poll(std::uint64_t nowUs);
+    // Missing extended RTP sequences of the held frame when a (re)request is due: at most
+    // maxPackets, at most attempts requests per frame, retryUs apart. Empty when none is due.
+    struct NackRequest {std::uint32_t frame=0;std::vector<std::uint64_t> sequences;unsigned attempt=0;std::uint64_t heldUs=0;};
+    NackRequest nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets=64);
+    // A frame left the hold: recovered (completed after a NACK) or expired (dropped at the deadline).
+    struct NackOutcome {std::uint32_t frame=0;bool recovered=false;std::uint64_t heldUs=0;unsigned requested=0,retransmitted=0;};
+    bool nackOutcome(NackOutcome& out);
     unsigned fecPackets=0,dropped=0,malformed=0,stale=0,completed=0;
     unsigned fecRepaired=0,fecBlocksRepaired=0,fecFailed=0;
+    // NACK: frames held, requests made, sequences asked, requested sequences that arrived, held
+    // frames that completed after a request / were dropped at the deadline, held frames whose
+    // missing packets could not be named (dropped at once).
+    unsigned nackHeld=0,nackRequests=0,nackPackets=0,nackRetransmitted=0,nackRecovered=0,nackExpired=0,nackUnknown=0;
 private:
     struct Block {
         std::vector<Bytes> shards;std::vector<bool> have;unsigned count=0;
         std::vector<std::optional<Bytes>> raw;unsigned rawCount=0,parity=0,triedAt=0;std::size_t payloadOffset=0;
+        std::optional<std::uint64_t> base; // RTP sequence of shard 0 (data shards, then parity)
     };
     struct Pending {
         std::map<unsigned,Block> blocks;std::map<std::uint64_t,Bytes> bySequence;
         bool start=false,end=false,sharded=false;std::uint8_t lastBlock=0;std::uint64_t first=0,last=0;
         std::size_t bytes=0;unsigned packets=0;
+        std::optional<std::uint64_t> low,high; // lowest / highest RTP sequence seen (data or parity)
+        // NACK hold of this frame (oldest incomplete frame behind a complete one).
+        std::optional<std::uint64_t> heldSince,lastNack;unsigned nackAttempts=0,requested=0,retransmitted=0;
+        std::vector<std::uint64_t> asked; // sorted, not yet arrived
     };
     bool complete(const Pending&) const;
     // Room for frameIndex in pending_ (at most maxPending frames): an existing frame always has
@@ -172,9 +205,15 @@ private:
     bool admitFrame(std::uint32_t frameIndex);
     static constexpr std::size_t maxPending=16;
     void repair(Pending& f,Block& block,unsigned blockIndex);
+    void seen(Pending& f,std::uint64_t sequence);
+    std::vector<std::uint64_t> missing(std::map<std::uint32_t,Pending>::iterator head,std::size_t maxPackets) const;
+    void drop(std::map<std::uint32_t,Pending>::iterator it,bool expired);
+    // Moves every frame that may go out (in frame order) to ready_; applies the hold.
+    void drain();
     bool emit(std::uint32_t frameIndex,Frame& out);
-    bool hevc_;std::size_t max_,shardLength_=0;
+    bool hevc_;std::size_t max_,shardLength_=0;std::uint64_t hold_=0,now_=0;
     std::map<std::uint32_t,Pending> pending_;
-    std::optional<std::uint32_t> newest_,lastEmitted_;
+    std::optional<std::uint32_t> newest_,lastEmitted_;std::optional<std::uint64_t> previousHigh_;
+    std::vector<Frame> ready_;std::size_t readyAt_=0;std::vector<NackOutcome> outcomes_;
 };
 }

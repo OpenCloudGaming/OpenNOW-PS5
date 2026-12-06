@@ -77,6 +77,9 @@ struct Net {
     bool sctpInit=false,versionSent=false;std::map<unsigned,unsigned> codes;std::map<unsigned,unsigned> codesBySid;media::Bytes rfi;
     bool play=false,audioSent=false,rumbleSent=false;std::vector<media::Bytes> opus; // level-4 seat extras
     bool closeAfterRumble=false,dtlsClosed=false; // the seat closes DTLS once the session is up
+    // NACK: once frame ACKs flow, frames 5 (seq 107 + 108, 108 held back) and 6 (seq 110) go out;
+    // 108 is sent only when a 0x0317 asks for it.
+    bool nackScenario=false,nackServed=false;int videoHandle=-1;media::Bytes nack;std::map<std::uint16_t,media::Bytes> heldBack;unsigned retransmitted=0;
 };
 // After PLAY and the client activation (window state 0x0320): the client is playing by then.
 bool playSent(const Net& n){return n.channel->sent.size()>=5&&n.channel->sent[4].rfind("PLAY ",0)==0&&n.codes.count(0x0320);}
@@ -95,6 +98,15 @@ void seatPump(Net& n,int h) {
                 if(at+4+len>m.data.size())break;
                 ++n.codes[code];++n.codesBySid[code<<8|m.sid];
                 if(code==0x0301&&n.rfi.empty())n.rfi.assign(m.data.begin()+static_cast<std::ptrdiff_t>(at),m.data.begin()+static_cast<std::ptrdiff_t>(at+4+len));
+                if(code==0x0317) {
+                    // Retransmit what was asked and is still held back (the seat's NACK queue).
+                    const auto request=classic::control::parseNack(m.data.data()+at,4+len);assert(request&&request->version==2&&request->stream==0);
+                    if(n.nack.empty())n.nack.assign(m.data.begin()+static_cast<std::ptrdiff_t>(at),m.data.begin()+static_cast<std::ptrdiff_t>(at+4+len));
+                    for(const auto s:request->sequences) {
+                        const auto it=n.heldBack.find(s);if(it==n.heldBack.end())continue;
+                        n.inbox[n.videoHandle].emplace_back(it->second);n.heldBack.erase(it);++n.retransmitted;
+                    }
+                }
                 at+=4+len;
             }
         }
@@ -169,9 +181,20 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
         n.inbox[h].push_back(response);n.nattAnswered=true;
     }
     // Video only flows once PLAY went out (which itself waits for DTLS).
-    if(n.served||n.channel->sent.size()<5||n.channel->sent[4].rfind("PLAY ",0)!=0)return true;
+    if(n.channel->sent.size()<5||n.channel->sent[4].rfind("PLAY ",0)!=0)return true;
+    if(n.served&&(!n.nackScenario||n.nackServed||n.codesBySid[0x0204<<8|6]<2))return true;
     std::uint8_t master[32];assert(media::hexBytes(media::attribute(announce,"runtime.encryptionKey").value(),master,32));
     media::SrtpKeys keys;assert(media::deriveKeys(master,static_cast<std::uint32_t>(std::stoul(media::attribute(announce,"runtime.encryptionKeyId").value())),8,keys));
+    if(n.served) {
+        // Frame 5: two data shards (FEC 20 %: parity 109 never sent), the second one lost on the way.
+        media::Bytes fifth={0x01,8,0,1,0,0,0,0};fifth.insert(fifth.end(),n.delta.begin(),n.delta.end());
+        const media::Bytes a(fifth.begin(),fifth.begin()+6),b(fifth.begin()+6,fifth.end());
+        n.videoHandle=h;
+        n.inbox[h].push_back(nvPacket(keys,107,5,0x05,0,2,a));
+        n.heldBack.emplace(108,nvPacket(keys,108,5,0x03,1,2,b));
+        n.inbox[h].push_back(nvPacket(keys,110,6,0x07,0,1,fifth));
+        n.nackServed=true;return true;
+    }
     // Keyframe: GFN v1 header + VPS/IDR, three data shards (one arrives last) and a parity shard.
     media::Bytes frame={0x01,8,0,1,0,0,0,0};frame.insert(frame.end(),n.keyframe.begin(),n.keyframe.end());
     const auto third=frame.size()/3;
@@ -229,7 +252,7 @@ std::uint64_t fakeClock(void* p){auto& t=*static_cast<std::uint64_t*>(p);t+=250;
 int main() {
     Channel channel;Net net;net.channel=&channel;Decoder decoder;std::uint64_t clock=0;
     classic::dtls::Endpoint seat;std::string seatFingerprint,seatError;assert(seat.init(false,seatFingerprint,seatError));
-    net.seat=&seat;net.clock=&clock;
+    net.seat=&seat;net.clock=&clock;net.nackScenario=true;
     classic::sctp::Association seatSctp(0x5ea75ea7,4242);classic::sctp::DataChannels seatChannels(seatSctp);
     net.sctp=&seatSctp;net.channels=&seatChannels;
     const auto describeSdp=describeFor(seatFingerprint);
@@ -265,7 +288,7 @@ int main() {
     assert(net.served&&net.natt>1&&net.bundleIce>0&&net.rr>=1);
     assert(decoder.started&&decoder.stopped&&decoder.hevc&&decoder.w==3840&&decoder.h==2160&&decoder.fps==120);
     assert(decoder.units.size()==2&&decoder.units[0]==net.keyframe&&decoder.keys[0]&&decoder.units[1]==net.delta&&!decoder.keys[1]);
-    assert(result.frames==3&&result.keyframes==1&&result.decoded==2);
+    assert(result.frames==5&&result.keyframes==1&&result.decoded==2);
     assert(logged("CLASSIC-PROBE stream ANNOUNCE status=200")&&logged("decrypt failed #1")&&logged("video peer answered STUN (success)"));
     assert(logged("CLASSIC-PROBE stream reserved selection=preferred video=49005 bundle=49006"));
     // DTLS: started (no inbound ICE from this fake seat, so after 3 s), connected before PLAY, both
@@ -285,7 +308,15 @@ int main() {
     // Recovery: frame 3 lost, 4 withheld, RFI 3..3 on SID 0 then the IDR backstop.
     assert(logged("CLASSIC-PROBE stream frame gap #1 before index=4")&&logged("CLASSIC-PROBE stream recovery RFI frames=3..3 sent=1"));
     assert(net.rfi==classic::control::frameInvalidation(3,3,0)&&net.codesBySid[0x0302<<8|0]>=1&&logged("CLASSIC-PROBE stream recovery IDR request #1 sent=1"));
-    assert(logged("withheld=1")&&logged("CLASSIC-PROBE stream AU #1 index=1 type=1 key=1")&&logged("nals=[32:"));
+    assert(logged("withheld=")&&logged("CLASSIC-PROBE stream AU #1 index=1 type=1 key=1")&&logged("nals=[32:"));
+    // NACK: frame 5 lost seq 108 (FEC cannot help), frame 6 held behind it, 0x0317 for 108 on
+    // SID 6, the seat retransmits, frame 5 then 6 complete; no new gap, no frame dropped.
+    assert(logged("CLASSIC-NACK mode enabled=1 format=0x0317v2 sid=6 hold=52ms maxPackets=64"));
+    assert(net.nackServed&&net.nack==classic::control::nack(0,{108})&&net.codesBySid[0x0317<<8|6]>=1&&net.retransmitted==1&&net.heldBack.empty());
+    assert(logged("CLASSIC-NACK sent #1 frame=5 packets=1 seqs=108..108 attempt=1/")&&logged("CLASSIC-NACK recovered frame=5"));
+    assert(logged("CLASSIC-PROBE stream nack enabled=1 held=1 ")&&logged("retransmitted=1 recovered=1 expired=0 unknown=0 sendFailed=0"));
+    assert(logged("CLASSIC-NACK rtt first sample=")&&logged("CLASSIC-NACK t=5s enabled=1"));
+    assert(!logged("CLASSIC-PROBE stream frame gap #2"));
     // Receive-path check against the public STUN server, from both sockets.
     assert(net.stunProbes==2&&logged("stun-probe s1.stun.gamestream.nvidia.com socket=video local=49005 mapped=203.0.x.x:50005 portPreserved=0"));
     assert(logged("stun-probe s1.stun.gamestream.nvidia.com socket=bundle local=49006 mapped=203.0.x.x:50006"));
@@ -293,7 +324,7 @@ int main() {
     // Datagrams keep their source: the bundle peer answers from :47999, the STUN server from :19308.
     assert(logged("CLASSIC-PROBE stream bundle peer port 47999 answered first")&&!logged("stun-probe stray datagram"));
     assert(logged("shape=type=0001 len=")&&logged("0024:4 802a:8 0025:0 0008:20 8028:4]"));
-    assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=3 key=1"));
+    assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=5 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
     const auto key=media::attribute(announce,"runtime.encryptionKey").value();
     const auto pwd=media::attribute(announce,"ice-pwd").value();

@@ -19,6 +19,11 @@
 #include <optional>
 #include <utility>
 #include <vector>
+// NACK v2 (0x0317) retransmission requests before RFI / IDR (docs/CLASSIC_STREAMER.md
+// section 10). Build with -DOPENNOW_CLASSIC_NACK=0 to go back to FEC -> RFI -> IDR only.
+#ifndef OPENNOW_CLASSIC_NACK
+#define OPENNOW_CLASSIC_NACK 1
+#endif
 namespace opennow::classic::stream {
 namespace m=opennow::classic::media;
 namespace sc=opennow::classic::sctp;
@@ -289,6 +294,8 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         out.announce=response.status;
         log("CLASSIC-PROBE stream ANNOUNCE status=%d body=%zu",response.status,response.body.size());
         if(response.status!=200)STOP("server refused ANNOUNCE with status %d",response.status);
+        log("CLASSIC-NACK mode enabled=%d format=0x0317v2 sid=6 hold=%llums maxPackets=%zu describedEnableRtpNack=%s",OPENNOW_CLASSIC_NACK!=0,
+            (unsigned long long)(ctl::nackHoldUs/1000),ctl::maxNackPackets,m::attribute(describe,"video[0].enableRtpNack").value_or("-").c_str());
     }
     bool sinkStarted=false;unsigned hdrSeiLogs=0;int lastHdr=-1;
     const bool hdrAnnounced=config.hdr&&config.hevc&&config.bitDepth==10;
@@ -321,6 +328,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     sc::Association association(sctpTag|1u,sctpTsn);sc::DataChannels channels(association);sc::addNvstChannels(channels);
     std::vector<sc::Bytes> sctpOut;std::uint64_t dtlsConnectedAt=0;bool sctpConnectTried=false,sctpWasEstablished=false;
     ctl::Recovery recovery;ctl::BandwidthEstimator bandwidth;
+    // NACK: missing packets FEC cannot rebuild are asked again (0x0317 on SID 6) while the
+    // assembler holds the newer frames, before the frame is given up to RFI / IDR.
+    const bool nackEnabled=OPENNOW_CLASSIC_NACK!=0;
+    unsigned long long nackSendFailed=0,nackOutcomeLogs=0;
+    // RTT from our STUN requests (video NATT, bundle NATT / ICE checks) and their success answers.
+    struct StunSent {std::uint8_t tid[12];std::uint64_t at=0;};
+    std::vector<StunSent> stunSent(16);std::size_t stunSentNext=0;
+    std::optional<std::uint64_t> rttUs;std::uint64_t rttAt=0;unsigned long long rttSamples=0;
     std::optional<std::uint16_t> inputVersion;bool activationSent=false;
     std::uint64_t lastControlKeepalive=0,lastQos=0,lastControlLog=0;ctl::Bytes reportBatch;std::uint32_t qosSequence=0;
     struct QosSnapshot{std::uint32_t ssrc=0;std::uint64_t base=0,highest=0,received=0;bool valid=false;} lastQosSnapshot;
@@ -341,8 +356,32 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     const bool useDtls=dtlsReady&&!unified;
     if(!useDtls)log("CLASSIC-PROBE stream bundle DTLS off (%s)",unified?"unified socket":"no local certificate");
     auto ms=[&](std::uint64_t from){return static_cast<unsigned long long>((now()-from)/1000);};
+    auto rememberStun=[&](const std::uint8_t (&tid)[12]) {
+        auto& slot=stunSent[stunSentNext];stunSentNext=(stunSentNext+1)%stunSent.size();
+        std::memcpy(slot.tid,tid,12);slot.at=now();
+    };
+    // A success answer to one of our requests: one RTT sample (smoothed 7/8 like RFC 6298 SRTT).
+    auto stunAnswered=[&](const std::uint8_t* d,std::size_t size) {
+        if(size<20)return;
+        const auto t=now();
+        for(auto& slot:stunSent) {
+            if(!slot.at||std::memcmp(slot.tid,d+8,12))continue;
+            const auto sample=t-slot.at;slot.at=0;
+            rttUs=rttUs?(*rttUs*7+sample)/8:sample;rttAt=t;
+            if(++rttSamples==1)log("CLASSIC-NACK rtt first sample=%.1fms (STUN)",double(sample)/1000.0);
+            return;
+        }
+    };
+    auto rttKnown=[&](std::uint64_t t){return rttUs&&t-rttAt<5000000;};
+    auto rttText=[&](std::uint64_t t){
+        char text[40];
+        if(rttKnown(t))std::snprintf(text,sizeof(text),"%.1fms",double(*rttUs)/1000.0);
+        else std::snprintf(text,sizeof(text),"default%llums",(unsigned long long)(ctl::nackDefaultRttUs/1000));
+        return std::string(text);
+    };
     auto sendStun=[&](int socket,const std::string& username,const std::string& key,std::uint32_t ip,std::uint16_t port) {
         std::uint8_t tid[12];if(!randomBytes(tid,sizeof(tid)))return false;
+        rememberStun(tid);
         const auto packet=m::stunRequest(username,key,tid);
         return c.udp.send(c.udp.context,socket,packet.data(),packet.size(),ip,port);
     };
@@ -533,6 +572,90 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         flushSctp();
     };
     // One pass over both sockets; false on a socket error.
+    // One assembled frame: frame ACK, loss recovery (RFI / IDR) and the decoder. Frames leave the
+    // assembler in frame order, possibly several at once after a NACK retransmission.
+    auto handleFrame=[&](m::Frame& frame,std::uint64_t arrived) {
+        ++out.frames;if(frame.keyframe)++out.keyframes;
+        if(!firstFrameAt)firstFrameAt=now();
+        lastFrameAt=now();
+        if(out.frames<=5||(frame.keyframe&&out.keyframes<=3))
+            trace("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
+                frame.keyframe,frame.frameType,frame.bytes.empty()?0:frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
+        if(frame.keyframe&&out.keyframes>1&&++keyframeLogs<=10)
+            log("CLASSIC-PROBE stream keyframe #%llu index=%u bytes=%zu type=%d (recovery requests=%llu idrSent=%llu)",out.keyframes,frame.index,frame.bytes.size(),frame.frameType,recovery.keyframeRequests,recovery.idrSent);
+        // Frame ACK record (upstream CompletedFrameFeedback): first packet time from the transport origin.
+        std::optional<double> firstMs;
+        if(const auto at=firstPacketAt.find(frame.index);at!=firstPacketAt.end())firstMs=double(at->second-armed)/1000.0;
+        for(auto it=firstPacketAt.begin();it!=firstPacketAt.end()&&static_cast<std::int32_t>(it->first-frame.index)<=0;)it=firstPacketAt.erase(it);
+        while(firstPacketAt.size()>64)firstPacketAt.erase(firstPacketAt.begin());
+        lastSenderFrame=frame.index;completedBytes+=frame.bytes.size();
+        if(playing&&channels.isOpen(sc::sidControlPartial)) {
+            const auto ack=ctl::frameAck(frame.index,firstMs,static_cast<std::uint32_t>(frame.bytes.size()));
+            if(reportBatch.size()+ack.size()>ctl::maxReportBytes)flushReports(arrived);
+            reportBatch.insert(reportBatch.end(),ack.begin(),ack.end());++acksSent;
+        }
+        // nvst_invalidation.rs: a frame-index gap or a loss inside the assembler withholds
+        // frames until an I / intra-refresh / RefPicI frame; RFI then IDR go out on SID 0.
+        const unsigned lossCount=assembler.dropped+assembler.malformed;
+        const bool lossBefore=lossCount!=lastLossCount||packetIndexJumps!=jumpsAtLastFrame;
+        const auto gapsBefore=recovery.gaps;
+        const bool admitted=recovery.admit(frame.index,frame.frameType,frame.keyframe,lossBefore,arrived);
+        if(recovery.gaps!=gapsBefore&&++gapLogs<=5)
+            log("CLASSIC-PROBE stream frame gap #%llu before index=%u lossBefore=%d packetIndexJumps=%llu rtpLost=%lld assemblerLost=%u",recovery.gaps,frame.index,lossBefore,packetIndexJumps,
+                reception.base?static_cast<long long>(reception.highest-*reception.base+1)-static_cast<long long>(reception.received):0LL,assembler.dropped);
+        lastLossCount=lossCount;jumpsAtLastFrame=packetIndexJumps;
+        if(!admitted){++withheld;return;}
+        if(sinkStarted&&auLogs<5){++auLogs;trace("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
+        if(config.hevc&&frame.keyframe&&hdrSeiLogs<2) {
+            // HDR static metadata the seat sends (the PS5 scanout takes none; logged only).
+            ++hdrSeiLogs;const auto sei=m::hdrSei(frame.bytes.data(),frame.bytes.size());
+            log("CLASSIC-HDR keyframe index=%u SEI masteringDisplay=%d contentLightLevel=%d",frame.index,sei.mastering,sei.contentLight);
+        }
+        if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe)) {
+            ++sinkRejected;
+            // The decoder waits for an IDR (decode error, queue overflow): ask for one now.
+            if(!recovery.keyframeNeeded()) {
+                recovery.requestKeyframe(arrived);
+                if(++sinkRejectLogs<=5) {
+                    SinkStats sink;if(c.sink.stats)c.sink.stats(c.sink.context,sink);
+                    log("CLASSIC-PROBE stream decoder refused AU index=%u type=%d bytes=%zu nals=[%s] decoded=%u error=%d queue=%u/%u queueDrops=%u resets=%u: requesting IDR",
+                        frame.index,frame.frameType,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str(),sink.decoded,sink.error,sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets);
+                }
+            }
+        }
+    };
+    // NACK (upstream send_pending_nack, private v2 dialect for Mjolnir video): while the seat can
+    // hear us on control_channel_partially_reliable, the assembler holds frames behind an
+    // incomplete one for ctl::nackHoldUs and the missing sequences go out as 0x0317, again
+    // every RTT + 4 ms (at most clamp(52 ms / RTT, 1, 3) times). Then the frame is dropped and
+    // the frame gap goes through RFI / IDR as before.
+    auto driveNack=[&](std::uint64_t t) {
+        const bool canNack=nackEnabled&&playing&&association.established()&&channels.isOpen(sc::sidControlPartial);
+        assembler.setNackHold(canNack?ctl::nackHoldUs:0);
+        assembler.poll(t);
+        m::Frame frame;
+        while(assembler.next(frame))handleFrame(frame,t);
+        if(canNack) {
+            const auto timing=ctl::nackTiming(rttKnown(t)?rttUs:std::nullopt);
+            const auto request=assembler.nackDue(t,timing.retryUs,timing.attempts,ctl::maxNackPackets);
+            if(!request.sequences.empty()) {
+                std::vector<std::uint16_t> sequences;sequences.reserve(request.sequences.size());
+                for(const auto s:request.sequences)sequences.push_back(static_cast<std::uint16_t>(s));
+                const bool ok=sendControl(sc::sidControlPartial,ctl::nack(0,sequences),t);
+                if(!ok)++nackSendFailed;
+                if(assembler.nackRequests<=10||assembler.nackRequests%100==0)
+                    log("CLASSIC-NACK sent #%u frame=%u packets=%zu seqs=%llu..%llu attempt=%u/%u held=%llums rtt=%s sent=%d",assembler.nackRequests,request.frame,
+                        request.sequences.size(),(unsigned long long)request.sequences.front(),(unsigned long long)request.sequences.back(),request.attempt,timing.attempts,
+                        (unsigned long long)(request.heldUs/1000),rttText(t).c_str(),ok);
+            }
+        }
+        m::FrameAssembler::NackOutcome outcome;
+        while(assembler.nackOutcome(outcome)) {
+            if(++nackOutcomeLogs<=10||nackOutcomeLogs%100==0)
+                log("CLASSIC-NACK %s frame=%u held=%llums requested=%u retransmitted=%u (recovered %u, expired %u)",outcome.recovered?"recovered":"expired",outcome.frame,
+                    (unsigned long long)(outcome.heldUs/1000),outcome.requested,outcome.retransmitted,assembler.nackRecovered,assembler.nackExpired);
+        }
+    };
     auto pump=[&]()->bool {
         const auto t=now();
         if(interactive&&!quit&&c.play.stopRequested&&c.play.stopRequested(c.play.context)){quit=true;log("CLASSIC-PROBE stream user quit after=%llums playing=%d",ms(armed),playing);}
@@ -561,6 +684,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 if(sendStun(sockets.bundle,nattUser,credentials.remotePassword,bundlePeer,target))++bundleNatt;
                 std::uint8_t tid[12];
                 if(controlling&&randomBytes(tid,sizeof(tid))) {
+                    rememberStun(tid);
                     const auto check=m::iceRequest(iceUser,credentials.remotePassword,tid,2130706431u,tiebreaker,true);
                     if(c.udp.send(c.udp.context,sockets.bundle,check.data(),check.size(),bundlePeer,target))++ice;
                     if(++controllingChecks<=2)trace("CLASSIC-STREAM bundle hole punch to %s:%u ice=%llu natt=%llu shape=%s",bundlePeerIp.c_str(),target,ice,bundleNatt,m::stunShape(check).c_str());
@@ -589,6 +713,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun!=m::Stun::notStun) {
                 if(stun==m::Stun::request&&!response.empty())c.udp.send(c.udp.context,videoSocket,response.data(),response.size(),ip,port);
+                if(stun==m::Stun::success)stunAnswered(d,size);
                 if(stun==m::Stun::invalid)++stunInvalid;
                 else{if(!videoPeerSeen)log("CLASSIC-STREAM video peer answered STUN (%s) after %llums",stun==m::Stun::success?"success":"request",ms(armed));videoPeerSeen=true;++out.stunOk;}
                 continue;
@@ -622,58 +747,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             const bool sharded=nv.dataShards&&nv.repairPercent;
             if(sharded){rawPacket.assign(d,d+header.payloadOffset);rawPacket.insert(rawPacket.end(),payload.begin(),payload.end());}
             const auto repairedBefore=assembler.fecRepaired;
+            assembler.setNow(arrived);
             const bool completed=assembler.push(nv,index,payload.data(),payload.size(),frame,sharded?rawPacket.data():nullptr,sharded?rawPacket.size():0,header.payloadOffset);
             if(assembler.fecRepaired!=repairedBefore&&assembler.fecBlocksRepaired<=5)
                 log("CLASSIC-STREAM fec repaired frame=%u block=%u shards=%u (total %u, failed %u)",nv.frameIndex,nv.block,assembler.fecRepaired-repairedBefore,assembler.fecRepaired,assembler.fecFailed);
-            if(!completed)continue;
-            ++out.frames;if(frame.keyframe)++out.keyframes;
-            if(!firstFrameAt)firstFrameAt=now();
-            lastFrameAt=now();
-            if(out.frames<=5||(frame.keyframe&&out.keyframes<=3))
-                trace("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
-                    frame.keyframe,frame.frameType,frame.bytes.empty()?0:frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
-            if(frame.keyframe&&out.keyframes>1&&++keyframeLogs<=10)
-                log("CLASSIC-PROBE stream keyframe #%llu index=%u bytes=%zu type=%d (recovery requests=%llu idrSent=%llu)",out.keyframes,frame.index,frame.bytes.size(),frame.frameType,recovery.keyframeRequests,recovery.idrSent);
-            // Frame ACK record (upstream CompletedFrameFeedback): first packet time from the transport origin.
-            std::optional<double> firstMs;
-            if(const auto at=firstPacketAt.find(frame.index);at!=firstPacketAt.end())firstMs=double(at->second-armed)/1000.0;
-            for(auto it=firstPacketAt.begin();it!=firstPacketAt.end()&&static_cast<std::int32_t>(it->first-frame.index)<=0;)it=firstPacketAt.erase(it);
-            while(firstPacketAt.size()>64)firstPacketAt.erase(firstPacketAt.begin());
-            lastSenderFrame=frame.index;completedBytes+=frame.bytes.size();
-            if(playing&&channels.isOpen(sc::sidControlPartial)) {
-                const auto ack=ctl::frameAck(frame.index,firstMs,static_cast<std::uint32_t>(frame.bytes.size()));
-                if(reportBatch.size()+ack.size()>ctl::maxReportBytes)flushReports(arrived);
-                reportBatch.insert(reportBatch.end(),ack.begin(),ack.end());++acksSent;
-            }
-            // nvst_invalidation.rs: a frame-index gap or a loss inside the assembler withholds
-            // frames until an I / intra-refresh / RefPicI frame; RFI then IDR go out on SID 0.
-            const unsigned lossCount=assembler.dropped+assembler.malformed;
-            const bool lossBefore=lossCount!=lastLossCount||packetIndexJumps!=jumpsAtLastFrame;
-            const auto gapsBefore=recovery.gaps;
-            const bool admitted=recovery.admit(frame.index,frame.frameType,frame.keyframe,lossBefore,arrived);
-            if(recovery.gaps!=gapsBefore&&++gapLogs<=5)
-                log("CLASSIC-PROBE stream frame gap #%llu before index=%u lossBefore=%d packetIndexJumps=%llu rtpLost=%lld assemblerLost=%u",recovery.gaps,frame.index,lossBefore,packetIndexJumps,
-                    reception.base?static_cast<long long>(reception.highest-*reception.base+1)-static_cast<long long>(reception.received):0LL,assembler.dropped);
-            lastLossCount=lossCount;jumpsAtLastFrame=packetIndexJumps;
-            if(!admitted){++withheld;continue;}
-            if(sinkStarted&&auLogs<5){++auLogs;trace("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
-            if(config.hevc&&frame.keyframe&&hdrSeiLogs<2) {
-                // HDR static metadata the seat sends (the PS5 scanout takes none; logged only).
-                ++hdrSeiLogs;const auto sei=m::hdrSei(frame.bytes.data(),frame.bytes.size());
-                log("CLASSIC-HDR keyframe index=%u SEI masteringDisplay=%d contentLightLevel=%d",frame.index,sei.mastering,sei.contentLight);
-            }
-            if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe)) {
-                ++sinkRejected;
-                // The decoder waits for an IDR (decode error, queue overflow): ask for one now.
-                if(!recovery.keyframeNeeded()) {
-                    recovery.requestKeyframe(arrived);
-                    if(++sinkRejectLogs<=5) {
-                        SinkStats sink;if(c.sink.stats)c.sink.stats(c.sink.context,sink);
-                        log("CLASSIC-PROBE stream decoder refused AU index=%u type=%d bytes=%zu nals=[%s] decoded=%u error=%d queue=%u/%u queueDrops=%u resets=%u: requesting IDR",
-                            frame.index,frame.frameType,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str(),sink.decoded,sink.error,sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets);
-                    }
-                }
-            }
+            if(completed)do handleFrame(frame,arrived);while(assembler.next(frame));
         }
         if(!unified)for(int burst=0;burst<64;++burst) {
             std::uint32_t ip=0;std::uint16_t port=0;
@@ -683,6 +761,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             ++bundleIn;const auto* d=datagram.data();const auto size=static_cast<std::size_t>(n);
             const auto stun=m::handleStun(d,size,credentials,ip,port,response);
             if(stun==m::Stun::request&&!response.empty())c.udp.send(c.udp.context,sockets.bundle,response.data(),response.size(),ip,port);
+            if(stun==m::Stun::success)stunAnswered(d,size);
             if(!bundleActive&&ip==bundlePeer&&std::find(bundlePorts.begin(),bundlePorts.end(),port)!=bundlePorts.end()) {
                 bundleActive=port;log("CLASSIC-PROBE stream bundle peer port %u answered first (after %llums)",port,ms(armed));
             }
@@ -707,6 +786,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(bundleIn<=6)trace("CLASSIC-STREAM bundle datagram #%llu from=%s:%u bytes=%ld first=%02x stun=%d",bundleIn,dotted(ip).c_str(),port,n,d[0],static_cast<int>(stun));
         }
         driveDtls(now());
+        driveNack(now());
         driveControl(now());
         const auto t2=now();
         // SrtcpSender::poll_receiver_report: once per second after the media SSRC is known.
@@ -755,6 +835,9 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 recovery.keyframeNeeded(),recovery.rfiSent,recovery.idrSent,recovery.recoveredI,recovery.recoveredIntraRefresh,recovery.recoveredRefPicI,
                 sink.queueDepth,sink.queuePeak,sink.queueDrops,sink.recoveryResets,sink.decodeCalls,association.established(),channels.isOpen(sc::sidControlReliable),
                 channels.isOpen(sc::sidControlPartial),controlIn,qosSent,acksSent);
+            log("CLASSIC-NACK t=%llus enabled=%d hold=%llums held=%u requests=%u packets=%u retransmitted=%u recovered=%u expired=%u unknown=%u sendFailed=%llu lostFrames=%u rtt=%s rttSamples=%llu",
+                (unsigned long long)((t2-armed)/1000000),nackEnabled,(unsigned long long)(assembler.nackHold()/1000),assembler.nackHeld,assembler.nackRequests,assembler.nackPackets,
+                assembler.nackRetransmitted,assembler.nackRecovered,assembler.nackExpired,assembler.nackUnknown,nackSendFailed,assembler.dropped,rttText(t2).c_str(),rttSamples);
             log("CLASSIC-STREAM audio t=%llus packets=%llu decryptFailed=%llu preKeys=%llu other=%llu rtcp=%llu started=%d decoderPackets=%u errors=%u samples=%u concealed=%u underruns=%u queue=%u channels=%u",
                 (unsigned long long)((t2-armed)/1000000),out.audioPackets,audioDecryptFailed,audioPreKeys,audioOther,bundleRtcp,audioStarted,
                 sink.audioPackets,sink.audioErrors,sink.audioSamples,sink.audioConcealed,sink.audioUnderruns,sink.audioQueue,sink.audioChannels);
@@ -857,6 +940,9 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     log("CLASSIC-PROBE stream end reason=\"%s\" after=%llums datagrams=%llu decrypted=%llu decryptFailed=%llu wrongSource=%llu stunOk=%llu stunInvalid=%llu rtcpIn=%llu noNv=%llu natt=%llu ice=%llu rr=%llu bundleIn=%llu bundleStun=%llu bundleDtls=%llu dtlsOut=%llu dtlsApp=%llu prePlay=%llu other=%llu",
         stopReason,(unsigned long long)(elapsed/1000),out.datagrams,out.decrypted,out.decryptFailed,wrongSource,out.stunOk,stunInvalid,rtcpIn,noNv,natt,ice,reports,bundleIn,bundleStun,bundleDtls,dtlsSent,bundleApp,prePlay,other);
     log("CLASSIC-PROBE stream fec packets=%u repaired=%u blocks=%u failed=%u",assembler.fecPackets,assembler.fecRepaired,assembler.fecBlocksRepaired,assembler.fecFailed);
+    log("CLASSIC-PROBE stream nack enabled=%d held=%u requests=%u packets=%u retransmitted=%u recovered=%u expired=%u unknown=%u sendFailed=%llu rtt=%s rttSamples=%llu",
+        nackEnabled,assembler.nackHeld,assembler.nackRequests,assembler.nackPackets,assembler.nackRetransmitted,assembler.nackRecovered,assembler.nackExpired,assembler.nackUnknown,
+        nackSendFailed,rttText(now()).c_str(),rttSamples);
     log("CLASSIC-PROBE stream frames=%llu keyframes=%llu fps=%.1f bytes=%llu fecPackets=%u lostFrames=%u malformed=%u stale=%u sinkRejected=%llu decoded=%u presented=%u decoderDropped=%u idr=%u decodeError=%d decoded=%dx%d",
         out.frames,out.keyframes,out.fps,out.bytes,assembler.fecPackets,assembler.dropped,assembler.malformed,assembler.stale,sinkRejected,
         out.sink.decoded,out.sink.presented,out.sink.dropped,out.sink.idr,out.sink.error,out.sink.width,out.sink.height);

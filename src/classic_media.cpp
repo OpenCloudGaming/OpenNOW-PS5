@@ -296,7 +296,8 @@ HdrSei hdrSei(const std::uint8_t* data,std::size_t size) noexcept {
     return out;
 }
 std::string buildAnnounce(const AnnounceParams& p) {
-    const unsigned minimum=std::min(p.bitrateKbps,1000u);
+    // The official client clamps vqos[0].bw.maximumBitrateKbps (and so the initial rates) to 100 Mb/s.
+    const unsigned bitrate=std::min(p.bitrateKbps,maxAnnounceBitrateKbps),minimum=std::min(bitrate,1000u);
     std::vector<std::string> l={
         "v=0","o=unknown 0 14 IN IPv4 127.0.0.1","s=NVIDIA Streaming Client",
         "a=x-nv-video[0].clientViewportWd:"+std::to_string(p.width),"a=x-nv-video[0].clientViewportHt:"+std::to_string(p.height),
@@ -309,12 +310,12 @@ std::string buildAnnounce(const AnnounceParams& p) {
         "a=x-nv-video[0].prefilterParams.prefilterMode:0","a=x-nv-video[0].prefilterParams.prefilterModel:4",
         "a=x-nv-video[0].prefilterParams.denoiseLevel:0","a=x-nv-video[0].prefilterParams.sharpnessLevel:0",
         "a=x-nv-video[0].encoderCscMode:2","a=x-nv-video[0].encoderHdrCscMode:4","a=x-nv-video[0].mapRtpTimestampsToFrames:0",
-        "a=x-nv-video[0].maxFPS:"+std::to_string(p.fps),"a=x-nv-video[0].initialBitrateKbps:"+std::to_string(p.bitrateKbps),
-        "a=x-nv-video[0].initialPeakBitrateKbps:"+std::to_string(p.bitrateKbps),"a=x-nv-vqos[0].bitStreamFormat:"+std::to_string(p.bitStreamFormat),
+        "a=x-nv-video[0].maxFPS:"+std::to_string(p.fps),"a=x-nv-video[0].initialBitrateKbps:"+std::to_string(bitrate),
+        "a=x-nv-video[0].initialPeakBitrateKbps:"+std::to_string(bitrate),"a=x-nv-vqos[0].bitStreamFormat:"+std::to_string(p.bitStreamFormat),
         "a=x-nv-vqos[0].fec.enable:1","a=x-nv-vqos[0].fec.rateDropWindow:10","a=x-nv-vqos[0].fec.minRequiredFecPackets:2",
         "a=x-nv-vqos[0].fec.repairPercent:20","a=x-nv-vqos[0].fec.repairMinPercent:20","a=x-nv-vqos[0].fec.repairMaxPercent:35",
         "a=x-nv-vqos[0].bllFec.enable:0","a=x-nv-vqos[0].drc.enable:0","a=x-nv-vqos[0].dfc.adjustResAndFps:0",
-        "a=x-nv-vqos[0].calculateAvgVideoStreamingBitrate:1","a=x-nv-vqos[0].bw.maximumBitrateKbps:"+std::to_string(p.bitrateKbps),
+        "a=x-nv-vqos[0].calculateAvgVideoStreamingBitrate:1","a=x-nv-vqos[0].bw.maximumBitrateKbps:"+std::to_string(bitrate),
         "a=x-nv-vqos[0].bw.minimumBitrateKbps:"+std::to_string(minimum),"a=x-nv-vqos[0].drc.bitrateIirFilterFactor:128",
         "a=x-nv-vqos[0].resControl.bitrateIirFilterFactor:128","a=x-nv-vqos[0].dynamicStreamingMode:0",
         "a=x-nv-packetPacing.version:3","a=x-nv-packetPacing.mode:1","a=x-nv-packetPacing.numGroups:5",
@@ -771,70 +772,177 @@ bool FrameAssembler::admitFrame(std::uint32_t frameIndex) {
     for(auto it=pending_.begin();it!=pending_.end();++it)
         if(static_cast<std::int32_t>(it->first-frameIndex)<static_cast<std::int32_t>(oldest->first-frameIndex))oldest=it;
     if(static_cast<std::int32_t>(oldest->first-frameIndex)>0)return false; // the newcomer is the oldest
-    pending_.erase(oldest);++dropped;return true;
+    drop(oldest,oldest->second.heldSince.has_value());return true;
+}
+void FrameAssembler::seen(Pending& f,std::uint64_t sequence) {
+    if(!f.low||sequence<*f.low)f.low=sequence;
+    if(!f.high||sequence>*f.high)f.high=sequence;
+    if(f.asked.empty())return;
+    const auto it=std::lower_bound(f.asked.begin(),f.asked.end(),sequence);
+    if(it!=f.asked.end()&&*it==sequence){f.asked.erase(it);++f.retransmitted;++nackRetransmitted;}
+}
+std::vector<std::uint64_t> FrameAssembler::missing(std::map<std::uint32_t,Pending>::iterator head,std::size_t maxPackets) const {
+    std::vector<std::uint64_t> out;
+    const auto& f=head->second;
+    if(!f.low||!f.high||!maxPackets)return out;
+    // A neighbour's sequence bounds the frame only when it is close (RTP sequences run in
+    // frame order: data then parity per block, block after block, frame after frame).
+    constexpr std::uint64_t reach=1024;
+    const auto next=std::next(head);
+    const std::optional<std::uint64_t> nextLow=next!=pending_.end()?next->second.low:std::nullopt;
+    std::uint64_t lo=*f.low,hi=*f.high;
+    if(!f.sharded&&f.start)lo=f.first;
+    else if(previousHigh_&&*previousHigh_<*f.low&&*f.low-*previousHigh_<=reach)lo=*previousHigh_+1;
+    if(!f.sharded&&f.end)hi=f.last;
+    else if(nextLow&&*nextLow>*f.high&&*nextLow-*f.high<=reach)hi=*nextLow-1;
+    if(hi<lo||hi-lo>4*reach)return out;
+    for(std::uint64_t s=lo;s<=hi&&out.size()<maxPackets;++s) {
+        if(!f.sharded){if(!f.bySequence.count(s))out.push_back(s);continue;}
+        bool known=false,wanted=true;
+        for(const auto& [index,block]:f.blocks) {
+            if(!block.base||s<*block.base)continue;
+            const auto offset=s-*block.base;const auto data=block.shards.size();
+            if(offset>=data+block.parity)continue;
+            known=true;
+            // Parity is not asked for: a retransmitted data shard is what completes the block.
+            wanted=offset<data&&!block.have[offset];
+            break;
+        }
+        if(!known||wanted)out.push_back(s);
+    }
+    return out;
+}
+void FrameAssembler::drop(std::map<std::uint32_t,Pending>::iterator it,bool expired) {
+    auto& f=it->second;
+    if(f.heldSince) {
+        if(expired)++nackExpired;
+        if(f.nackAttempts)outcomes_.push_back({it->first,false,now_-*f.heldSince,f.requested,f.retransmitted});
+    }
+    ++dropped;
+    if(f.high&&(!previousHigh_||*f.high>*previousHigh_))previousHigh_=f.high;
+    if(!lastEmitted_||static_cast<std::int32_t>(it->first-*lastEmitted_)>0)lastEmitted_=it->first;
+    pending_.erase(it);
+}
+void FrameAssembler::drain() {
+    while(!pending_.empty()) {
+        const auto head=pending_.begin();
+        auto& f=head->second;
+        if(complete(f)) {
+            if(f.heldSince&&f.nackAttempts) {
+                ++nackRecovered;
+                outcomes_.push_back({head->first,true,now_-*f.heldSince,f.requested,f.retransmitted});
+            }
+            Frame frame;
+            if(emit(head->first,frame))ready_.push_back(std::move(frame));
+            continue;
+        }
+        // An incomplete oldest frame waits for its packets until a newer frame is complete.
+        bool newerComplete=false;
+        for(auto it=std::next(head);it!=pending_.end()&&!newerComplete;++it)newerComplete=complete(it->second);
+        if(!newerComplete)break;
+        if(!hold_){drop(head,false);continue;}
+        if(!f.heldSince) {
+            if(missing(head,1).empty()){++nackUnknown;drop(head,false);continue;}
+            f.heldSince=now_;++nackHeld;
+        }
+        if(now_-*f.heldSince>=hold_){drop(head,true);continue;}
+        break;
+    }
+}
+void FrameAssembler::poll(std::uint64_t nowUs) {now_=nowUs;drain();}
+bool FrameAssembler::next(Frame& out) {
+    if(readyAt_>=ready_.size())return false;
+    out=std::move(ready_[readyAt_++]);
+    if(readyAt_==ready_.size()){ready_.clear();readyAt_=0;}
+    return true;
+}
+bool FrameAssembler::nackOutcome(NackOutcome& out) {
+    if(outcomes_.empty())return false;
+    out=outcomes_.front();outcomes_.erase(outcomes_.begin());return true;
+}
+FrameAssembler::NackRequest FrameAssembler::nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets) {
+    NackRequest request;
+    if(pending_.empty())return request;
+    const auto head=pending_.begin();auto& f=head->second;
+    if(!f.heldSince||complete(f)||f.nackAttempts>=attempts||(f.lastNack&&nowUs-*f.lastNack<retryUs))return request;
+    auto sequences=missing(head,maxPackets);
+    if(sequences.empty())return request;
+    ++f.nackAttempts;f.lastNack=nowUs;++nackRequests;nackPackets+=static_cast<unsigned>(sequences.size());
+    for(const auto s:sequences) {
+        const auto it=std::lower_bound(f.asked.begin(),f.asked.end(),s);
+        if(it==f.asked.end()||*it!=s){f.asked.insert(it,s);++f.requested;}
+    }
+    request.frame=head->first;request.sequences=std::move(sequences);request.attempt=f.nackAttempts;
+    request.heldUs=nowUs>*f.heldSince?nowUs-*f.heldSince:0;
+    return request;
 }
 bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
                           const std::uint8_t* raw,std::size_t rawSize,std::size_t payloadOffset) {
     if(h.fec)++fecPackets;
-    if(lastEmitted_&&static_cast<std::int32_t>(h.frameIndex-*lastEmitted_)<=0){if(!h.fec)++stale;return false;}
+    if(lastEmitted_&&static_cast<std::int32_t>(h.frameIndex-*lastEmitted_)<=0){if(!h.fec)++stale;return next(out);}
     const bool keepRaw=shardLength_&&raw&&rawSize&&payloadOffset<=rawSize&&h.dataShards&&h.repairPercent;
     if(h.fec) {
         // Parity: kept for repair only, never part of the frame bytes.
-        if(!keepRaw)return false;
-        if(!admitFrame(h.frameIndex)){++stale;return false;}
+        if(!keepRaw)return next(out);
+        if(!admitFrame(h.frameIndex)){++stale;return next(out);}
         auto& f=pending_[h.frameIndex];
         if(!f.packets)f.sharded=true; // parity only exists for sharded frames
         auto& block=f.blocks[h.block];
         if(block.shards.empty()){block.shards.resize(h.dataShards);block.have.assign(h.dataShards,false);}
         const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
-        if(block.shards.size()!=h.dataShards||!parity||h.shard>=h.dataShards+parity)return false;
+        if(block.shards.size()!=h.dataShards||!parity||h.shard>=h.dataShards+parity)return next(out);
         if(block.raw.empty()){block.raw.resize(h.dataShards+parity);block.parity=parity;}
-        if(block.parity!=parity)return false;
+        if(block.parity!=parity)return next(out);
+        if(!block.base&&sequence>=h.shard)block.base=sequence-h.shard;
+        seen(f,sequence);
         auto& slot=block.raw[h.shard];
         if(!slot){slot=Bytes(raw,raw+rawSize);++block.rawCount;block.payloadOffset=payloadOffset;}
         f.lastBlock=std::max(f.lastBlock,h.lastBlock);
         repair(f,block,h.block);
         // A frame can complete from parity alone (one data shard, recovered with its boundaries).
-        if(!complete(f))return false;
-        return emit(h.frameIndex,out);
+        drain();
+        return next(out);
     }
     if(!newest_||static_cast<std::int32_t>(h.frameIndex-*newest_)>0)newest_=h.frameIndex;
     // One rolling window for both insertion paths: frames that never complete cannot pile up.
-    if(!admitFrame(h.frameIndex)){++stale;return false;}
+    if(!admitFrame(h.frameIndex)){++stale;return next(out);}
     auto& f=pending_[h.frameIndex];
-    if(f.bytes+size>max_){++malformed;pending_.erase(h.frameIndex);return false;}
+    if(f.bytes+size>max_){++malformed;pending_.erase(h.frameIndex);drain();return next(out);}
     const bool sharded=h.dataShards&&h.repairPercent;
     if(!f.packets)f.sharded=sharded;
     ++f.packets;f.bytes+=size;f.lastBlock=std::max(f.lastBlock,h.lastBlock);
+    seen(f,sequence);
     if(h.startOfFrame()){f.start=true;f.first=sequence;}
     if(h.endOfFrame()){f.end=true;f.last=sequence;}
     if(f.sharded) {
-        if(!sharded||h.shard>=h.dataShards){++malformed;return false;}
+        if(!sharded||h.shard>=h.dataShards){++malformed;return next(out);}
         auto& block=f.blocks[h.block];
         if(block.shards.empty()){block.shards.resize(h.dataShards);block.have.assign(h.dataShards,false);}
-        if(block.shards.size()!=h.dataShards){++malformed;return false;}
+        if(block.shards.size()!=h.dataShards){++malformed;return next(out);}
+        const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
+        if(!block.base&&sequence>=h.shard)block.base=sequence-h.shard;
         if(!block.have[h.shard]){block.have[h.shard]=true;++block.count;block.shards[h.shard].assign(payload,payload+size);}
+        if(block.raw.empty()&&!block.parity)block.parity=parity; // span for NACK even without raw packets
         if(keepRaw) {
-            const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
             if(block.raw.empty()){block.raw.resize(h.dataShards+parity);block.parity=parity;}
             if(block.parity==parity&&h.shard<block.raw.size()&&!block.raw[h.shard]){block.raw[h.shard]=Bytes(raw,raw+rawSize);++block.rawCount;block.payloadOffset=payloadOffset;}
             repair(f,block,h.block);
         }
     } else f.bySequence[sequence].assign(payload,payload+size);
-    if(!complete(f))return false;
-    return emit(h.frameIndex,out);
+    drain();
+    return next(out);
 }
 bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
-    auto& f=pending_[frameIndex];
+    // Only ever the oldest pending frame (drain): nothing older is left behind.
+    const auto it=pending_.find(frameIndex);
+    if(it==pending_.end())return false;
+    auto& f=it->second;
     Frame frame;frame.index=frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
     if(f.sharded){for(auto& [index,block]:f.blocks)for(auto& shard:block.shards)frame.bytes.insert(frame.bytes.end(),shard.begin(),shard.end());}
-    else for(auto it=f.bySequence.lower_bound(f.first);it!=f.bySequence.end()&&it->first<=f.last;++it)frame.bytes.insert(frame.bytes.end(),it->second.begin(),it->second.end());
-    // Older frames still pending can no longer be presented in order: count them as lost.
-    for(auto it=pending_.begin();it!=pending_.end();) {
-        if(static_cast<std::int32_t>(it->first-frameIndex)<=0){if(it->first!=frameIndex)++dropped;it=pending_.erase(it);}else ++it;
-    }
+    else for(auto s=f.bySequence.lower_bound(f.first);s!=f.bySequence.end()&&s->first<=f.last;++s)frame.bytes.insert(frame.bytes.end(),s->second.begin(),s->second.end());
+    if(f.high&&(!previousHigh_||*f.high>*previousHigh_))previousHigh_=f.high;
+    pending_.erase(it);
     lastEmitted_=frameIndex;
-    while(pending_.size()>maxPending){pending_.erase(pending_.begin());++dropped;}
     if(!stripFrameHeader(frame.bytes,frame.frameType)){++malformed;return false;}
     // strip_trailing_access_unit_delimiter
     std::optional<std::pair<std::size_t,std::size_t>> last;std::size_t at=0;

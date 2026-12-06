@@ -241,6 +241,67 @@ int main() {
         Bytes picture=whole;picture.insert(picture.end(),{0,0,0,1,0x46,0x01,0x10});
         assert(assembler.push(parseNv(nv(3001,301,0x07,0,0,0,0,0)),3001,picture.data(),picture.size(),frame)&&frame.bytes==au);
     }
+    {   // NACK hold: frame 5 (two data shards 107/108 + parity 109, FEC 20 %) loses 108 and its parity;
+        // frame 6 (110, + parity 111) completes. With a hold, 6 waits and 108 is asked for.
+        const Bytes au={0,0,0,1,0x26,0x01,0xbb,0xcc};Bytes whole={0x01,8,0,1,0,0,0,0};whole.insert(whole.end(),au.begin(),au.end());
+        const Bytes h0(whole.begin(),whole.begin()+8),h1(whole.begin()+8,whole.end());
+        auto setup=[&](FrameAssembler& a,std::uint64_t hold){Frame f;a.setNackHold(hold);a.setNow(1000);
+            assert(!a.push(parseNv(nv(107,5,0x05,0,0,0,2,20)),107,h0.data(),h0.size(),f));
+            const bool out=a.push(parseNv(nv(110,6,0x07,0,0,0,1,20)),110,whole.data(),whole.size(),f);
+            assert(out==!hold);if(out)assert(f.index==6&&f.bytes==au);};
+        {   // Retransmission arrives: 5 then 6, in order; nothing dropped.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            assert(a.nackHeld==1&&a.dropped==0&&!a.next(f));
+            auto r=a.nackDue(2000,34000,2);
+            assert(r.frame==5&&r.sequences==std::vector<std::uint64_t>{108}&&r.attempt==1&&r.heldUs==1000&&a.nackRequests==1&&a.nackPackets==1);
+            assert(a.nackDue(3000,34000,2).sequences.empty());                       // not before RTT + 4 ms
+            assert(a.nackDue(36000,34000,2).sequences.size()==1);                   // second attempt
+            assert(a.nackDue(80000,34000,2).sequences.empty());                      // attempts used up
+            a.setNow(40000);
+            assert(a.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&f.index==5&&f.bytes==au);
+            assert(a.next(f)&&f.index==6&&!a.next(f));
+            FrameAssembler::NackOutcome o;
+            assert(a.nackOutcome(o)&&o.recovered&&o.frame==5&&o.heldUs==39000&&o.requested==1&&o.retransmitted==1&&!a.nackOutcome(o));
+            assert(a.nackRecovered==1&&a.nackRetransmitted==1&&a.nackExpired==0&&a.dropped==0&&a.completed==2);
+        }
+        {   // Nothing comes back: at the deadline 5 is dropped and 6 goes out; a late 108 is stale.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            assert(a.nackDue(1000,34000,1).sequences.size()==1);
+            a.poll(52999);assert(!a.next(f));
+            a.poll(53000);assert(a.next(f)&&f.index==6&&a.dropped==1&&a.nackExpired==1);
+            FrameAssembler::NackOutcome o;assert(a.nackOutcome(o)&&!o.recovered&&o.frame==5&&o.requested==1&&o.retransmitted==0);
+            assert(!a.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&a.stale==1);
+        }
+        {   // No hold (default, channel closed): the old drop-on-newer behaviour.
+            FrameAssembler a(true);setup(a,0);
+            assert(a.dropped==1&&a.nackHeld==0&&a.nackDue(5000,0,3).sequences.empty());
+        }
+        {   // Parity that FEC cannot use is not asked for; a wholly lost block is asked for whole.
+            // Frame 7: block 0 = 200,201 data + 202 parity (received 200 only), block 1 = 203..205 lost;
+            // frame 8 starts at 206.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(200,7,0x05,0,1,0,2,20)),200,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(206,8,0x07,0,0,0,1,20)),206,whole.data(),whole.size(),f));
+            const auto r=a.nackDue(0,0,3);
+            assert(r.frame==7&&r.sequences==(std::vector<std::uint64_t>{201,203,204,205}));
+            assert(a.nackDue(10,0,3,2).sequences==(std::vector<std::uint64_t>{201,203})); // packet cap
+        }
+        {   // Unsharded frame 9 (300 start .. 303 end) misses 301; frame 10 (304) completes.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(300,9,0x05,0,0,0,0,0)),300,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(302,9,0x01,0,0,0,0,0)),302,h0.data(),0,f));
+            assert(!a.push(parseNv(nv(303,9,0x03,0,0,0,0,0)),303,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(304,10,0x07,0,0,0,0,0)),304,whole.data(),whole.size(),f));
+            assert(a.nackDue(0,0,3).sequences==std::vector<std::uint64_t>{301});
+            assert(a.push(parseNv(nv(301,9,0x01,0,0,0,0,0)),301,h0.data(),0,f)&&f.index==9&&f.bytes==au&&a.next(f)&&f.index==10);
+        }
+        {   // Nothing to name (every shard there, start flag never seen): dropped at once, no hold.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(400,11,0x03,0,0,0,1,20)),400,whole.data(),whole.size(),f));
+            assert(a.push(parseNv(nv(402,12,0x07,0,0,0,1,20)),402,whole.data(),whole.size(),f)&&f.index==12);
+            assert(a.nackUnknown==1&&a.nackHeld==0&&a.dropped==1);
+        }
+    }
     Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
     assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
     std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation (HDR), HDR SEI and frame assembly passed");
