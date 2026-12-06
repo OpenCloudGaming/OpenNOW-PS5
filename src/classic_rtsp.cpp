@@ -124,10 +124,13 @@ std::string preview(const std::string& raw,std::size_t limit) {
         // Packed SDP ("a=x:1;;a=y:2", "a=x:1||a=y:2") is checked section by section.
         // "a=x-nv-...Key:value" and "Name: value" sections with credential-like names, and the RTSP
         // Session header, keep only the name.
-        std::string redacted;
-        for(std::size_t from=0;from<=line.size();) {
-            std::size_t cut=std::min(line.find(";;",from),line.find("||",from));
-            if(cut==std::string::npos)cut=line.size();
+        // One forward scan for either delimiter; stop once the preview budget is used (each byte
+        // prints as at least one character), redacting every section that is shown.
+        std::string redacted;const std::size_t budget=limit-out.size();
+        for(std::size_t from=0;from<=line.size()&&redacted.size()<budget;) {
+            std::size_t cut=from;
+            while(cut+1<line.size()&&!((line[cut]==';'&&line[cut+1]==';')||(line[cut]=='|'&&line[cut+1]=='|')))++cut;
+            if(cut+1>=line.size())cut=line.size();
             std::string section=line.substr(from,cut-from);
             const std::string name=section.rfind("a=",0)==0?section.substr(2):section;
             if(const auto colon=name.find(':');colon!=std::string::npos&&(sensitive(name.substr(0,colon))||lower(name.substr(0,colon))=="session"))

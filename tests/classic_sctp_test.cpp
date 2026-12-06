@@ -115,6 +115,12 @@ int main() {
         cd.openAll(5,cOut);assert(cd.isOpen(0)&&cd.isOpen(10)&&!cd.find(0)->ackPending);
         settle(client,server,cOut,sOut,5);
         sd.process(6,sOut,app,events);for(const auto sid:{0,2,4,6,8,10})assert(sd.isOpen(static_cast<std::uint16_t>(sid)));
+        // A duplicate OPEN whose ACK cannot be queued leaves an open channel open (ACK retried later).
+        for(int i=0;i<4097;++i)assert(client.send(1,ppidBinary,&one,1,false,7,backlog));
+        const Bytes reopen{0x03,0x00,0,0,0,0,0,0,0,0,0,0};assert(server.send(0,ppidControl,reopen.data(),reopen.size(),false,7,sOut));
+        settle(server,client,sOut,cOut,7);app.clear();cd.process(8,cOut,app,events);
+        assert(cd.isOpen(0)&&cd.find(0)->ackPending);
+        settle(client,server,backlog,sOut,9);cd.openAll(10,cOut);assert(cd.isOpen(0)&&!cd.find(0)->ackPending);
     }
     // 3. A raw seat INIT (port 5000, tag 0) is answered with INIT-ACK carrying its tag.
     {
@@ -140,20 +146,34 @@ int main() {
         assert(client.inbox.size()==1&&client.inbox.front().ppid==53&&client.inbox.front().data.size()==4);
         // The SACK acknowledges 45 cumulatively.
         assert(out.size()==1&&out[0][12]==3&&out[0][19]==45);
-        // A message that never ends: reassembly stays inside the 256 KiB window (oldest partial data
-        // dropped), the SACK window shrinks with what is held, and later messages still arrive.
+        // A message that never ends: acknowledged data is never evicted; once the in-order chain
+        // passes maxMessage it is dropped and the rest of that message is acknowledged, not kept.
         auto dataChunk=[&](std::uint32_t tsn,std::uint8_t flags,std::size_t size){
             Bytes p{0x13,0x88,0x13,0x88,0x66,0x66,0x66,0x66,0,0,0,0,0,flags,static_cast<std::uint8_t>((16+size)>>8),static_cast<std::uint8_t>(16+size)};
             for(int i=3;i>=0;--i)p.push_back(static_cast<std::uint8_t>(tsn>>(8*i)));
             p.insert(p.end(),{0,1,0,0,0,0,0,53});p.insert(p.end(),size,0x5a);while(p.size()%4)p.push_back(0);seal(p);return p;
         };
+        auto window=[&]{return static_cast<std::uint32_t>(out.back()[20])<<24|out.back()[21]<<16|out.back()[22]<<8|out.back()[23];};
+        auto cumulative=[&]{return static_cast<std::uint32_t>(out.back()[16])<<24|out.back()[17]<<16|out.back()[18]<<8|out.back()[19];};
         std::uint32_t tsn=46;
-        for(int i=0;i<300;++i){const auto p=dataChunk(tsn++,i?0:2,1000);out.clear();client.input(p.data(),p.size(),0,out);}
-        assert(client.retainedBytes()<=256*1024&&client.retainedBytes()==262*1000&&client.stats.reassemblyDropped==38);
-        const std::uint32_t rwnd=static_cast<std::uint32_t>(out.back()[20])<<24|out.back()[21]<<16|out.back()[22]<<8|out.back()[23];
-        assert(out.back()[12]==3&&rwnd==256*1024-client.retainedBytes());
-        const auto whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
-        assert(client.inbox.size()==2&&client.inbox.back().data==Bytes(8,0x5a));
+        for(int i=0;i<300;++i) {
+            const auto p=dataChunk(tsn++,i?0:2,1000);out.clear();client.input(p.data(),p.size(),0,out);
+            if(i==261)assert(client.retainedBytes()==262*1000&&window()==256*1024-262*1000);
+        }
+        assert(client.retainedBytes()==0&&client.stats.discarded==37&&cumulative()==345&&window()==256*1024&&client.stats.reassemblyRefused==0);
+        auto whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
+        assert(client.inbox.size()==2&&client.inbox.back().data==Bytes(8,0x5a)&&cumulative()==346);
+        // Out-of-order data past the window is not acknowledged (the peer retransmits it); the
+        // missing in-order TSN is still taken, so reassembly never stalls.
+        const std::uint32_t hole=tsn++;
+        for(int i=0;i<270;++i){const auto p=dataChunk(tsn++,0,1000);out.clear();client.input(p.data(),p.size(),0,out);}
+        assert(client.stats.reassemblyRefused==8&&client.retainedBytes()==262*1000&&cumulative()==346);
+        const auto head=dataChunk(hole,2,1000);out.clear();client.input(head.data(),head.size(),0,out);
+        assert(cumulative()==hole+262&&client.retainedBytes()==0); // 263 kB chain: past maxMessage, dropped
+        for(std::uint32_t t=hole+263;t<tsn;++t){const auto p=dataChunk(t,t+1==tsn?1:0,1000);out.clear();client.input(p.data(),p.size(),0,out);}
+        assert(cumulative()==tsn-1&&client.retainedBytes()==0&&client.stats.discarded==37+8);
+        whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
+        assert(client.inbox.size()==3&&cumulative()==tsn-1);
     }
     std::puts("classic sctp tests passed");
 }

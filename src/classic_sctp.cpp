@@ -88,7 +88,7 @@ void Association::peerInit(const std::uint8_t* c,std::size_t size,bool ack) {
     const std::uint16_t outbound=be16(c+12),inbound=be16(c+14);const std::uint32_t tsn=be32(c+16);
     const bool restart=peerInitSeen_&&tag!=peerTag_;
     peerTag_=tag;peerInbound_=inbound;
-    if(!peerInitSeen_||restart){cumulative_=static_cast<std::uint64_t>(tsn)+(1ull<<32)-1;cumulativeKnown_=true;above_.clear();fragments_.clear();retained_=0;}
+    if(!peerInitSeen_||restart){cumulative_=static_cast<std::uint64_t>(tsn)+(1ull<<32)-1;cumulativeKnown_=true;above_.clear();fragments_.clear();retained_=0;discardNext_.reset();}
     peerInitSeen_=true;
     std::string params;char t[48];
     for(std::size_t at=20;at+4<=size;) {
@@ -188,15 +188,36 @@ void Association::data(const std::uint8_t* c,std::size_t len) {
     const std::uint64_t tsn=extendPeer(be32(c+4));
     if(tsn<=cumulative_||above_.count(tsn)){++stats.duplicates;return;}
     if(tsn-cumulative_>65536){++stats.malformed;return;}
-    // Receive budget: incomplete messages never hold more than the advertised window. Past it the
-    // oldest partial data goes first (a message beyond maxMessage cannot complete anyway).
-    const std::size_t size=len-16;
-    while(!fragments_.empty()&&retained_+size>receiveWindow){release(fragments_.begin());++stats.reassemblyDropped;}
+    const std::size_t size=len-16;const std::uint8_t flags=c[1];
     if(size>receiveWindow){++stats.malformed;return;}
-    Fragment f;f.flags=c[1];f.sid=be16(c+8);f.ssn=be16(c+10);f.ppid=be32(c+12);f.data.assign(c+16,c+len);
+    if(discardNext_&&tsn==*discardNext_) {
+        if(flags&flagBegin)discardNext_.reset(); // a new message: the dropped one is over
+        else {
+            // Rest of an over-limit message: acknowledged, not kept.
+            above_.insert(tsn);advanceCumulative();++stats.discarded;
+            if(flags&flagEnd)discardNext_.reset();else ++*discardNext_;
+            drainDiscard();return;
+        }
+    }
+    // Receive budget: acknowledged data is never evicted. Out-of-order DATA past the window is
+    // not recorded (no SACK, the peer retransmits it); the next in-order TSN is always taken so
+    // reassembly cannot stall behind a full window (a chain past maxMessage is dropped in deliver).
+    if(tsn!=cumulative_+1&&retained_+size>receiveWindow){++stats.reassemblyRefused;return;}
+    Fragment f;f.flags=flags;f.sid=be16(c+8);f.ssn=be16(c+10);f.ppid=be32(c+12);f.data.assign(c+16,c+len);
     above_.insert(tsn);retained_+=size;fragments_[tsn]=std::move(f);
     advanceCumulative();
     deliver(tsn);
+    drainDiscard();
+}
+void Association::drainDiscard() {
+    // Fragments of the dropped message that arrived early (already acknowledged) go too.
+    while(discardNext_) {
+        const auto it=fragments_.find(*discardNext_);
+        if(it==fragments_.end())break;
+        if(it->second.flags&flagBegin){discardNext_.reset();break;}
+        const bool end=it->second.flags&flagEnd;release(it);++stats.discarded;
+        if(end)discardNext_.reset();else ++*discardNext_;
+    }
 }
 void Association::advanceCumulative() {
     while(!above_.empty()&&*above_.begin()==cumulative_+1){++cumulative_;above_.erase(above_.begin());}
@@ -212,7 +233,13 @@ void Association::deliver(std::uint64_t at) {
     }
     while(!(fragments_.find(last)->second.flags&flagEnd)) {
         const auto next=fragments_.find(last+1);
-        if(next==fragments_.end()||next->second.sid!=sid||(next->second.flags&flagBegin))return;
+        if(next==fragments_.end()||next->second.sid!=sid||(next->second.flags&flagBegin)) {
+            // Still incomplete: a chain already past maxMessage can never be delivered; drop it
+            // and the rest of that message as it arrives.
+            std::size_t held=0;for(auto t=first;t<=last;++t)held+=fragments_.find(t)->second.data.size();
+            if(held>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));discardNext_=last+1;}
+            return;
+        }
         last=last+1;
     }
     Message m;m.sid=sid;m.ppid=fragments_.find(first)->second.ppid;
@@ -229,6 +256,7 @@ void Association::forwardTsn(const std::uint8_t* c,std::size_t len) {
     if(target<=cumulative_)return;
     cumulative_=target;
     while(!fragments_.empty()&&fragments_.begin()->first<=cumulative_)release(fragments_.begin());
+    if(discardNext_&&*discardNext_<=cumulative_)discardNext_.reset(); // the abandoned message is skipped
     advanceCumulative();
 }
 Bytes Association::sackChunk() const {
@@ -316,7 +344,8 @@ void DataChannels::process(std::uint64_t nowMs,std::vector<Bytes>& out,std::vect
             if(!existing){Channel c;c.sid=m.sid;c.label=label;c.type=m.data[1];c.ordered=!(m.data[1]&0x80);c.parameter=be32(m.data.data()+4);c.remote=true;channels_.push_back(c);existing=&channels_.back();}
             // Open only once our DCEP ACK is queued; openAll() retries one the association refused.
             const std::uint8_t ack=0x02;const bool queued=association_.send(m.sid,ppidControl,&ack,1,false,nowMs,out);
-            existing->open=queued;existing->ackPending=!queued;
+            // A channel that is already open stays open while its duplicate ACK waits for a retry.
+            existing->open=existing->open||queued;existing->ackPending=!queued;
             std::snprintf(t,sizeof(t),"server opened channel sid=%u label=%.80s type=0x%02x%s",m.sid,label.c_str(),m.data[1],queued?"":" (ACK pending)");events.emplace_back(t);
             continue;
         }

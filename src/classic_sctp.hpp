@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ struct Message {std::uint16_t sid=0;std::uint32_t ppid=0;Bytes data;};
 struct Stats {
     unsigned long long packetsIn=0,packetsOut=0,badChecksum=0,badTag=0,malformed=0,dataIn=0,duplicates=0,messagesIn=0,
                        messagesOut=0,sacksIn=0,sacksOut=0,retransmits=0,forwardTsn=0,heartbeats=0,unknownChunks=0,initsIn=0,
-                       dataAfterClose=0,reassemblyDropped=0;
+                       dataAfterClose=0,reassemblyRefused=0,discarded=0;
 };
 class Association {
 public:
@@ -65,6 +66,10 @@ private:
     std::uint16_t peerInbound_=0;
     bool peerInitSeen_=false,terminated_=false;
     std::size_t retained_=0;
+    // Remainder of a message dropped for exceeding maxMessage: its next TSN; those fragments are
+    // acknowledged but not kept, until its end fragment (or a new message) arrives.
+    std::optional<std::uint64_t> discardNext_;
+    void drainDiscard();
     void terminate(const std::string& event);
     void release(std::map<std::uint64_t,Fragment>::iterator);
     std::uint64_t cumulative_=0;bool cumulativeKnown_=false;

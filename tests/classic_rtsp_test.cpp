@@ -76,6 +76,11 @@ int main() {
     const auto packed=rtsp::preview("Session: ABC123;timeout=60\r\nCSeq: 4\r\na=control:track;;a=x-nv-general.icePasswordV2:secret1||a=x-nv-general.dtlsFingerprint:AB:CD;;a=rtpmap:96 H265/90000\r\n",400);
     assert(packed.find("ABC123")==std::string::npos&&packed.find("secret1")==std::string::npos&&packed.find("AB:CD")==std::string::npos);
     assert(packed.find("Session:<redacted>\\r\\nCSeq: 4\\r\\n")==0&&packed.find("a=control:track;;a=x-nv-general.icePasswordV2:<redacted>||a=x-nv-general.dtlsFingerprint:<redacted>;;a=rtpmap:96 H265/90000\\r\\n")!=std::string::npos);
+    {   // A long packed line: bounded output, sections redacted up to the cut.
+        std::string longLine;for(int i=0;i<20000;++i)longLine+="a=x-nv-general.icePasswordV2:pw"+std::to_string(i)+";;a=k"+std::to_string(i)+":v;;";
+        const auto cut=rtsp::preview(longLine,300);
+        assert(cut.size()==303&&cut.find("a=x-nv-general.icePasswordV2:<redacted>;;a=k0:v;;")==0&&cut.find(":pw")==std::string::npos);
+    }
     buffer="RTSP/1.0 200 OK\r\nContent-Length: 99999999999\r\n\r\n";assert(rtsp::take(buffer,response)==-1);
 
     // DESCRIBE summary keeps transport flags, hides credentials and keys.

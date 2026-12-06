@@ -194,7 +194,8 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
 }
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
 struct Decoder {bool started=false,stopped=false,hevc=false,hdr=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
-               std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;};
+               std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;
+               const std::uint64_t* clock=nullptr;bool latePicture=false;std::uint64_t hiddenUntil=0;}; // latePicture: first presented 1 ms before the startup deadline
 bool sinkAudioStart(void* p,int payload,int red,unsigned channels){assert(payload==111&&red==63&&channels==2);static_cast<Decoder*>(p)->audioStarted=true;return true;}
 void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
 // The PS5 side of the playable session: one burst of input, quit once audio and rumble arrived.
@@ -219,9 +220,9 @@ void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vecto
     out.push_back(wire::mouseButton(true,1,3,stamp));out.push_back({0x63,0,0,0}); // the last one is rejected
 }
 void playerControl(void* p,const std::uint8_t* data,std::size_t size){static_cast<Player*>(p)->controls.emplace_back(data,data+size);}
-bool sinkStart(void* p,bool hevc,bool hdr,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.hdr=hdr;d.w=w;d.h=h;d.fps=fps;return true;}
+bool sinkStart(void* p,bool hevc,bool hdr,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);if(d.latePicture)d.hiddenUntil=*d.clock+20000000-1000;d.started=true;d.hevc=hevc;d.hdr=hdr;d.w=w;d.h=h;d.fps=fps;return true;}
 bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
-void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
+void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=d.clock&&*d.clock<d.hiddenUntil?0u:static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
 void sinkStop(void* p){static_cast<Decoder*>(p)->stopped=true;}
 std::uint64_t fakeClock(void* p){auto& t=*static_cast<std::uint64_t*>(p);t+=250;return t;}
 }
@@ -359,14 +360,16 @@ int main() {
     // Playable failures: 1 the seat closes DTLS mid-session (dead input must end the stream),
     // 2 the seat certificate does not match DESCRIBE (nothing from the bundle is used, no PLAY),
     // 3 the user quits while PLAY is pending and the seat never answers it.
-    for(int variant=1;variant<=3;++variant) {
+    // 4 the first picture is presented 1 ms before the startup deadline: the session must go on.
+    for(int variant=1;variant<=4;++variant) {
         notes.clear();methods.clear();
         Channel playChannel;Net playNet;playNet.channel=&playChannel;playNet.play=true;Decoder playDecoder;Player player;player.decoder=&playDecoder;
         classic::dtls::Endpoint playSeat,stranger;std::string fp,other,err;assert(playSeat.init(false,fp,err)&&stranger.init(false,other,err));
         playNet.seat=&playSeat;playNet.clock=&clock;
         classic::sctp::Association sctp(0x5ea75ea9,78);classic::sctp::DataChannels seatCh(sctp);playNet.sctp=&sctp;playNet.channels=&seatCh;
         playNet.keyframe=net.keyframe;playNet.delta=net.delta;
-        playNet.closeAfterRumble=variant==1;player.stays=variant==1;
+        playNet.closeAfterRumble=variant==1;player.stays=variant==1||variant==4;
+        playDecoder.clock=&clock;playDecoder.latePicture=variant==4;
         if(variant==3){playChannel.silentPlay=true;player.quitDuringPlay=&playChannel;}
         const auto sdp=describeFor(variant==2?other:fp);
         const std::string reply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(sdp.size())+"\r\n\r\n"+sdp;
@@ -393,8 +396,10 @@ int main() {
             for(const auto& sent:playChannel.sent)assert(sent.rfind("PLAY ",0)!=0);
             assert(logged("(seat certificate does not match DESCRIBE)")&&!logged("audio keys")&&!logged("sctp established"));
             assert(std::string(r.reason)=="the control connection did not come up (DTLS certificate mismatch)"&&player.readyOn==0);
-        } else {
+        } else if(variant==3) {
             assert(r.userQuit&&!r.pictureShown()&&logged("CLASSIC-PROBE stream stop: user quit during PLAY")&&!logged("PLAY got no answer"));
+        } else {
+            assert(r.userQuit&&r.pictureShown()&&!logged("no picture within")&&logged("reason=\"user quit\""));
         }
     }
     std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback, bundle DTLS before PLAY, playable session (audio, input, rumble, quit) and release passed");

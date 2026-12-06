@@ -819,11 +819,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         }
         // Playable: the startup deadline holds until a picture is on screen (packets that never
         // complete a frame do not count); the probe only needs authenticated video.
-        if(interactive&&!pictureShown&&sinkStarted&&c.sink.stats&&t-lastPictureCheck>=250000) {
+        const bool deadlinePassed=t-started>=std::uint64_t(config.startupMs)*1000;
+        // Refreshed every 250 ms, and once more right before the deadline is applied: a picture
+        // shown since the last refresh must not end the session.
+        if(interactive&&!pictureShown&&sinkStarted&&c.sink.stats&&(deadlinePassed||t-lastPictureCheck>=250000)) {
             lastPictureCheck=t;SinkStats sink;c.sink.stats(c.sink.context,sink);pictureShown=sink.presented>0;
         }
         const bool startedOk=interactive&&sinkStarted&&c.sink.stats?pictureShown:out.decrypted>0;
-        if(!startedOk&&t-started>=std::uint64_t(config.startupMs)*1000){
+        if(!startedOk&&deadlinePassed){
             std::snprintf(endReason,sizeof(endReason),out.decrypted?"no picture within %u s of PLAY":"no video arrived within %u s of PLAY",config.startupMs/1000);stopReason=endReason;break;
         }
         // Playable: losing the bundle (DTLS close/alert, SCTP ABORT/SHUTDOWN) leaves dead input.
