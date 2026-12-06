@@ -8,9 +8,9 @@ namespace opennow::ui {
 enum class StreamRow : unsigned { preset, decoding, codec, resolution, fps, bitrate, hdr, engine, reset, count };
 constexpr unsigned rowBit(StreamRow row) {return 1U<<static_cast<unsigned>(row);}
 constexpr unsigned audioBit=1U<<31;
-constexpr unsigned controllerBit=1U<<30,mouseBit=1U<<29,persistenceBit=1U<<28,buttonSwapBit=1U<<27;
+constexpr unsigned controllerBit=1U<<30,mouseBit=1U<<29,persistenceBit=1U<<28,buttonSwapBit=1U<<27,touchpadBit=1U<<26;
 struct StreamCaps { bool h264Hardware=false, hevcSdr=false, hevcHdr=false; };
-enum class ControllerRow : unsigned { leftDeadzone, rightDeadzone, vibration, mouseSensitivity, persistGameSettings, swapCrossCircle, testVibration, count };
+enum class ControllerRow : unsigned { leftDeadzone, rightDeadzone, vibration, mouseSensitivity, persistGameSettings, swapCrossCircle, touchpadSelect, testVibration, count };
 struct ControllerRange { int min, max, step; };
 constexpr ControllerRange controllerRanges[]={{0,50,1},{0,50,1},{0,100,10},{10,300,10}};
 inline int* controllerValue(StreamSettings& s,ControllerRow row) noexcept {
@@ -25,6 +25,7 @@ inline int* controllerValue(StreamSettings& s,ControllerRow row) noexcept {
 inline StreamSettings stepController(StreamSettings s,ControllerRow row,int direction) noexcept {
     if(row==ControllerRow::persistGameSettings){if(direction)s.persist_game_settings=direction>0;return s;}
     if(row==ControllerRow::swapCrossCircle){if(direction)s.swap_cross_circle=direction>0;return s;}
+    if(row==ControllerRow::touchpadSelect){if(direction)s.touchpad_select=direction>0;return s;}
     int* value=controllerValue(s,row);
     if(!value)return s;
     const auto& range=controllerRanges[static_cast<unsigned>(row)];
@@ -51,6 +52,7 @@ inline unsigned changedRows(const StreamSettings& a,const StreamSettings& b) noe
     if(a.mouse_sensitivity!=b.mouse_sensitivity)rows|=mouseBit;
     if(a.persist_game_settings!=b.persist_game_settings)rows|=persistenceBit;
     if(a.swap_cross_circle!=b.swap_cross_circle)rows|=buttonSwapBit;
+    if(a.touchpad_select!=b.touchpad_select)rows|=touchpadBit;
     return rows;
 }
 inline unsigned rowCount(unsigned rows) noexcept {unsigned n=0;for(;rows;rows&=rows-1)++n;return n;}
@@ -85,7 +87,8 @@ inline StreamSettings presetFor(StreamProfile profile,const StreamSettings& keep
     auto s=settingsFor(profile);s.audio_mode=keep.audio_mode;
     s.controller_left_deadzone=keep.controller_left_deadzone;s.controller_right_deadzone=keep.controller_right_deadzone;
     s.vibration_intensity=keep.vibration_intensity;s.mouse_sensitivity=keep.mouse_sensitivity;
-    s.persist_game_settings=keep.persist_game_settings;s.swap_cross_circle=keep.swap_cross_circle;s.engine=keep.engine;return s;
+    s.persist_game_settings=keep.persist_game_settings;s.swap_cross_circle=keep.swap_cross_circle;
+    s.touchpad_select=keep.touchpad_select;s.engine=keep.engine;return s;
 }
 inline StreamSettings stepEngine(StreamSettings s,int direction) noexcept {
     const int next=std::clamp(static_cast<int>(s.engine)+direction,0,static_cast<int>(StreamEngine::webrtc));

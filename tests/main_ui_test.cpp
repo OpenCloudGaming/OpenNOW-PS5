@@ -401,6 +401,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mouse_sensitivity==10);
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::touchpadSelect));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
         {
@@ -415,6 +416,13 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
             testNow+=500000;testButtons=0;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
             assert(command.load()==0&&draft==before&&testVibrationMode==3&&testVibrationModeCalls==1);
         }
+        press(PS5_PAD_BUTTON_UP);assert(settingsRow==static_cast<unsigned>(ControllerRow::touchpadSelect));
+        assert(draft.touchpad_select);
+        press(PS5_PAD_BUTTON_CROSS);assert(!draft.touchpad_select);
+        assert(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::touchpadBit);
+        press(PS5_PAD_BUTTON_RIGHT);assert(draft.touchpad_select);
+        press(PS5_PAD_BUTTON_LEFT);assert(!draft.touchpad_select);
+        press(PS5_PAD_BUTTON_CROSS);assert(draft.touchpad_select);
         press(PS5_PAD_BUTTON_UP);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
         assert(!draft.swap_cross_circle);
         press(PS5_PAD_BUTTON_CROSS);assert(draft.swap_cross_circle);
@@ -747,9 +755,53 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         testTouch.fingers=1;testTouch.touch[0]={300,300,4,{}};
         testButtons=PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
         testTouch.touch[0]={400,300,4,{}};draw(canvas);
-        assert(!inputQueue.size()&&publishedPad.buttons==0);
+        // No pointer before the input channel opens; the Select click is a gamepad button like the others.
+        assert(!inputQueue.size()&&publishedPad.buttons==PS5_PAD_BUTTON_TOUCH_PAD);
         testTouch={};testButtons=0;draw(canvas);
         publishedInputReady=true;draw(canvas);
+        {
+            // Select mode, the default: a click is the gamepad Back button while held, never a mouse
+            // button, and the finger still moves the pointer.
+            assert(touchpadSelect);
+            testTouch.fingers=1;testTouch.touch[0]={300,300,4,{}};
+            testButtons=PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
+            assert(publishedPad.buttons==PS5_PAD_BUTTON_TOUCH_PAD&&!inputQueue.size());
+            testTouch.touch[0]={360,280,4,{}};draw(canvas);
+            assert(publishedPad.buttons==PS5_PAD_BUTTON_TOUCH_PAD);
+            assert(inputQueue.take(e,false)&&e.kind==InputEvent::Kind::move&&e.dx==60&&e.dy==-20&&!inputQueue.size());
+            testButtons=0;draw(canvas);
+            assert(publishedPad.buttons==0&&!inputQueue.size());
+            testTouch={};draw(canvas);
+            // Options + touchpad still ends the session, without a Back press.
+            testButtons=PS5_PAD_BUTTON_OPTIONS;draw(canvas);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
+            assert(take()==2&&http.cancelled&&publishedPad.buttons==PS5_PAD_BUTTON_OPTIONS&&!inputQueue.size());
+            http.cancelled=false;
+            testButtons=PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);assert(publishedPad.buttons==0);
+            testButtons=0;draw(canvas);
+            // A touchpad click pressed with Circle to close the keyboard is suppressed: no Back.
+            testButtons=PS5_PAD_BUTTON_OPTIONS;draw(canvas);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TRIANGLE;draw(canvas);
+            testButtons=0;draw(canvas);assert(keyboard.open);
+            testButtons=PS5_PAD_BUTTON_CIRCLE|PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
+            assert(!keyboard.open&&publishedPad.buttons==0);
+            draw(canvas);assert(publishedPad.buttons==0);
+            testButtons=0;draw(canvas);drain();
+            // Options + L3 switches to the mouse click for this stream and shows a notice; neither
+            // button reaches the game. A second press switches back.
+            testButtons=PS5_PAD_BUTTON_OPTIONS;draw(canvas);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_L3;draw(canvas);
+            assert(!touchpadSelect&&touchpadNoticeUntil>testNow&&publishedPad.buttons==0&&!inputQueue.size()&&command.load()==0);
+            testButtons=0;draw(canvas);assert(publishedPad.buttons==0);
+            press(PS5_PAD_BUTTON_OPTIONS);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_L3;draw(canvas);assert(touchpadSelect);
+            testButtons=0;draw(canvas);
+            press(PS5_PAD_BUTTON_OPTIONS);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_L3;draw(canvas);assert(!touchpadSelect);
+            testButtons=0;draw(canvas);
+            testNow+=touchpadNoticeUs;draw(canvas);
+            assert(publishedPad.buttons==0&&!inputQueue.size());
+        }
         testButtons=PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
         assert(publishedPad.connected&&publishedPad.buttons==PS5_PAD_BUTTON_CROSS);
         assert(inputQueue.take(e,false)&&e.kind==InputEvent::Kind::button&&e.button==1&&e.down&&!inputQueue.size());
