@@ -25,10 +25,11 @@ const char* describeSdp=
 // Scripted RTSP server for the probe's channel.
 struct Server {
     std::string url,session;std::vector<std::string> sent;std::deque<std::string> replies;bool opened=false,closed=false,refuse=false;
+    unsigned hold=0; // receives that return nothing before the next reply
 };
 bool open(void* p,const char* url,const char* session,char* error,std::size_t size){auto& s=*static_cast<Server*>(p);s.url=url;s.session=session;if(s.refuse){std::snprintf(error,size,"%s","TLS hostname mismatch");return false;}s.opened=true;return true;}
 bool send(void* p,const std::string& text){static_cast<Server*>(p)->sent.push_back(text);return true;}
-bool receive(void* p,std::string& buffer,unsigned){auto& s=*static_cast<Server*>(p);if(s.replies.empty())return true;buffer+=s.replies.front();s.replies.pop_front();return true;}
+bool receive(void* p,std::string& buffer,unsigned){auto& s=*static_cast<Server*>(p);if(s.hold){--s.hold;return true;}if(s.replies.empty())return true;buffer+=s.replies.front();s.replies.pop_front();return true;}
 void close(void* p){static_cast<Server*>(p)->closed=true;}
 Response reply(const char* body){return {200,const_cast<char*>(body),std::strlen(body),nullptr};}
 const char* seat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
@@ -71,6 +72,10 @@ int main() {
     assert(shown.find("RTSP/1.0 200 OK\\r\\n")==0&&shown.find("x-nv-sessionid:<redacted>")!=std::string::npos&&shown.find("\\x01")!=std::string::npos);
     assert(shown.find("seat-secret")==std::string::npos&&shown.find("pw123")==std::string::npos&&shown.find("49005")==std::string::npos);
     assert(rtsp::preview(std::string(1000,'a'),50).size()==53);
+    // Packed SDP sections and the RTSP Session header are redacted one by one.
+    const auto packed=rtsp::preview("Session: ABC123;timeout=60\r\nCSeq: 4\r\na=control:track;;a=x-nv-general.icePasswordV2:secret1||a=x-nv-general.dtlsFingerprint:AB:CD;;a=rtpmap:96 H265/90000\r\n",400);
+    assert(packed.find("ABC123")==std::string::npos&&packed.find("secret1")==std::string::npos&&packed.find("AB:CD")==std::string::npos);
+    assert(packed.find("Session:<redacted>\\r\\nCSeq: 4\\r\\n")==0&&packed.find("a=control:track;;a=x-nv-general.icePasswordV2:<redacted>||a=x-nv-general.dtlsFingerprint:<redacted>;;a=rtpmap:96 H265/90000\\r\\n")!=std::string::npos);
     buffer="RTSP/1.0 200 OK\r\nContent-Length: 99999999999\r\n\r\n";assert(rtsp::take(buffer,response)==-1);
 
     // DESCRIBE summary keeps transport flags, hides credentials and keys.
@@ -103,6 +108,15 @@ int main() {
         // Production logs keep the DESCRIBE size line, not the attribute dump.
         notes.clear();rtsp::summarize(describeSdp,note,nullptr,false);
         assert(notes.size()==1&&logged("CLASSIC-RTSP describe bytes=")&&!logged("general.nativeRtcOnBundlePort=1"));
+    }
+    // A reply that lands in the last receive slice (the tenth 100 ms slice of 1 s) is still taken.
+    {
+        Server server;server.hold=9;
+        server.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n","RTSP/1.0 404 Not Found\r\nCSeq: 2\r\n\r\n"};
+        classic::Environment env;env.request=cloud;env.note=note;env.maxPolls=1;env.rtspTimeoutMs=1000;env.rtsp={&server,open,send,receive,close};
+        notes.clear();Game game;std::snprintf(game.id,sizeof(game.id),"%s","42");
+        const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+        assert(result.rtspOptions==200&&result.rtspDescribe==404&&!logged("OPTIONS timed out"));
     }
     // Unexpected leading bytes: logged raw, then the parser resynchronises on the response.
     {

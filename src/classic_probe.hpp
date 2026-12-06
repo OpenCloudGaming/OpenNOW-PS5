@@ -31,6 +31,9 @@ struct ProbeTarget {
     bool play=false;     // playable session (marker word "play"): stream until the user quits, with audio and input
     unsigned audioChannels=2; // 6/8: surroundAudioInfo + requestedAudioFormat as the WebRTC request asks
     HdrRequest hdrRequest=HdrRequest::upstream; // createBody shape when hdr; run() always sends capabilities
+    // enablePersistingInGameSettings: as the WebRTC request, the user's "keep game settings"
+    // combined with the title's support (the launcher sets it; probes keep upstream's true).
+    bool persistGameSettings=true;
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
@@ -66,8 +69,13 @@ struct Result {
     int hdrPresented=-1;     // last presented picture: 1 HDR10, 0 SDR, -1 none
     // Short, user-readable cause when the session did not start or ended (empty on user quit).
     char reason[128]{};
-    // True once a video frame was assembled: a classic failure before it may fall back to WebRTC.
+    // True once a video frame was assembled (probe diagnostics).
     bool firstFrame() const noexcept {return frames>0;}
+    // True once the decoder presented a picture: launch routing (HDR retry, WebRTC fallback,
+    // "stream ended") goes by what the user saw, not by assembled frames.
+    bool pictureShown() const noexcept {return presented>0;}
+    // The seat may still be held: no replacement session may start (it would conflict).
+    bool seatHeld() const noexcept {return allocated&&!released;}
 };
 // Production launch: the classic target for the chosen stream settings. False (with a short
 // reason) when the classic engine cannot honour them, so Auto goes straight to WebRTC.

@@ -91,7 +91,8 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
         std::snprintf(line,sizeof(line),"CLASSIC-PROBE echo clientPlatformName=%.24s streamerVersion=%d secureRTSPSupported=%d sdkVersion=%.8s sdrHdrMode=%d gsStreamerTypeWebRTC=%d requested=%dx%d@%d",
             str(r,"clientPlatformName"),field(r,"streamerVersion"),field(r,"secureRTSPSupported"),str(r,"sdkVersion"),field(r,"sdrHdrMode"),webrtc?1:0,
             field(mon,"widthInPixels"),field(mon,"heightInPixels"),field(mon,"framesPerSecond"));emit();
-        if(field(mon,"sdrHdrMode")==1&&field(r,"sdrHdrMode")==0){std::snprintf(line,sizeof(line),"CLASSIC-PROBE note: server echoes sdrHdrMode=0 for an HDR request (HDR refused for this title/seat)");emit();}
+        // Not a refusal: live, the create echo says SDR and the seat streams HDR10 once the game enables HDR.
+        if(field(mon,"sdrHdrMode")==1&&field(r,"sdrHdrMode")==0){std::snprintf(line,sizeof(line),"CLASSIC-PROBE note: server echoes sdrHdrMode=0 for an HDR request (echo only; the stream's SPS decides)");emit();}
     }
     if(*str(session,"signalingUrl")) {
         char resource[256];sanitizedResource(str(session,"signalingUrl"),resource,sizeof(resource));
@@ -153,14 +154,16 @@ void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& co
 void capture(const cJSON* session,Result& result) {
     result.status=field(session,"status");
     // bundle_endpoint / media_connection_info inputs (nvst_rtsp.rs, cloudmatch.rs).
-    const cJSON* item;bool media=false;
+    // Rule for usage 17 and 2/17: the first usable entry of a response wins, and a later response
+    // (poll, ready) that lists one replaces the earlier choice, for the bundle as for the media.
+    const cJSON* item;bool media=false,bundle=false;
     cJSON_ArrayForEach(item,obj(session,"connectionInfo")) {
         const int usage=field(item,"usage"),port=field(item,"port");
         const auto* ip=obj(item,"ip");if(cJSON_IsArray(ip))ip=cJSON_GetArrayItem(ip,0);
         const char* host=cJSON_IsString(ip)?ip->valuestring:"";
         unsigned a,b,c,d;char tail;
-        if(usage==17&&port>0&&port<65536&&std::sscanf(host,"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)==4&&!result.bundlePort) {
-            std::snprintf(result.bundleIp,sizeof(result.bundleIp),"%s",host);result.bundlePort=port;
+        if(usage==17&&port>0&&port<65536&&std::sscanf(host,"%u.%u.%u.%u%c",&a,&b,&c,&d,&tail)==4&&!bundle) {
+            std::snprintf(result.bundleIp,sizeof(result.bundleIp),"%s",host);result.bundlePort=port;bundle=true;
         }
         if((usage==2||usage==17)&&!media&&*host&&port>0&&port<65536) {
             std::snprintf(result.mediaIp,sizeof(result.mediaIp),"%s",host);result.mediaPort=port;media=true;
@@ -204,8 +207,10 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     context.clock=env.clock?env.clock:steadyMicros;context.clockContext=env.clockContext;
     context.note=env.note;context.noteContext=env.noteContext;context.verbose=env.verbose;
     stream::Config config;
-    config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
-    config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
+    // The seat's geometry when it reports one, else the profile that was asked for.
+    config.width=static_cast<unsigned>(result.width>0?result.width:probe.width>0?probe.width:3840);
+    config.height=static_cast<unsigned>(result.height>0?result.height:probe.height>0?probe.height:2160);
+    config.fps=static_cast<unsigned>(result.fps>0?result.fps:probe.fps>0?probe.fps:120);
     config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
     // HDR follows the request, as upstream's accepted mode (it reads the echoed client monitor): the
     // CloudMatch echo alone has not been reliable, the SPS the seat then sends decides.
@@ -243,7 +248,7 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
         if(!channel.send(channel.context,rtsp::request(method,uri,cseq,headers,body))){note(env,"CLASSIC-RTSP %s send failed",method);return false;}
         const bool verbose=std::strcmp(method,"OPTIONS")&&std::strcmp(method,"DESCRIBE");
         unsigned waited=0;bool previewed=false;
-        while(waited<timeoutMs) {
+        for(;;) {
             // Stray CRLF padding (a SETUP reply carried one extra) is not a reply: drop it before looking.
             const auto start=buffer.find_first_not_of("\r\n");
             buffer.erase(0,start==std::string::npos?buffer.size():start);
@@ -273,6 +278,8 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
                 }
                 note(env,"CLASSIC-RTSP %s skipped response status=%d cseq=%u (expected %u)",method,response.status,response.cseq,cseq);
             }
+            // What arrived in the last slice was parsed above before the deadline is checked.
+            if(waited>=timeoutMs)break;
             const unsigned slice=idle?5:100;
             if(!channel.receive(channel.context,buffer,slice)){note(env,"CLASSIC-RTSP %s channel closed",method);return false;}
             if(idle)idle();
@@ -400,7 +407,7 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     cJSON_AddBoolToObject(r,"secureRTSPSupported",true);
     cJSON_AddNullToObject(r,"partnerCustomData");
     cJSON_AddBoolToObject(r,"accountLinked",accountLinked);
-    cJSON_AddBoolToObject(r,"enablePersistingInGameSettings",true);
+    cJSON_AddBoolToObject(r,"enablePersistingInGameSettings",target.persistGameSettings);
     cJSON_AddNumberToObject(r,"requestedAudioFormat",surround?(target.audioChannels==8?3:2):0);
     cJSON_AddNumberToObject(r,"userAge",25);
     auto* f=cJSON_AddObjectToObject(r,"requestedStreamingFeatures");

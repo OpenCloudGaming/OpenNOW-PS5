@@ -119,12 +119,25 @@ std::string preview(const std::string& raw,std::size_t limit) {
     while(at<raw.size()&&out.size()<limit) {
         auto end=raw.find('\n',at);if(end==std::string::npos)end=raw.size();else ++end;
         std::string line=raw.substr(at,end-at);at=end;
-        // "a=x-nv-...Key:value" and "Name: value" lines with credential-like names keep only the name.
-        std::string name=line.rfind("a=",0)==0?line.substr(2):line;
-        if(const auto colon=name.find(':');colon!=std::string::npos&&sensitive(name.substr(0,colon))) {
-            const auto cut=line.find(':');line=line.substr(0,cut+1)+"<redacted>"+(line.back()=='\n'?(line.size()>1&&line[line.size()-2]=='\r'?"\r\n":"\n"):"");
+        std::string eol;
+        while(!line.empty()&&(line.back()=='\n'||line.back()=='\r')){eol.insert(eol.begin(),line.back());line.pop_back();}
+        // Packed SDP ("a=x:1;;a=y:2", "a=x:1||a=y:2") is checked section by section.
+        // "a=x-nv-...Key:value" and "Name: value" sections with credential-like names, and the RTSP
+        // Session header, keep only the name.
+        std::string redacted;
+        for(std::size_t from=0;from<=line.size();) {
+            std::size_t cut=std::min(line.find(";;",from),line.find("||",from));
+            if(cut==std::string::npos)cut=line.size();
+            std::string section=line.substr(from,cut-from);
+            const std::string name=section.rfind("a=",0)==0?section.substr(2):section;
+            if(const auto colon=name.find(':');colon!=std::string::npos&&(sensitive(name.substr(0,colon))||lower(name.substr(0,colon))=="session"))
+                section=section.substr(0,section.find(':')+1)+"<redacted>";
+            if(section.rfind("a=candidate",0)==0)section="a=candidate:<redacted>";
+            redacted+=section;
+            if(cut>=line.size())break;
+            redacted+=line.substr(cut,2);from=cut+2;
         }
-        if(line.rfind("a=candidate",0)==0)line="a=candidate:<redacted>\r\n";
+        line=redacted+eol;
         for(const char c:line) {
             if(out.size()>=limit)break;
             const auto u=static_cast<unsigned char>(c);

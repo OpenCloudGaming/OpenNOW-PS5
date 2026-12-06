@@ -113,6 +113,7 @@ int main() {
         assert(!std::strcmp(item(r,"clientPlatformName")->valuestring,"Windows")&&!std::strcmp(item(r,"sdkVersion")->valuestring,"2.0"));
         assert(!std::strcmp(item(r,"clientIdentification")->valuestring,"GFN-PC")&&!std::strcmp(item(r,"clientVersion")->valuestring,"30.0"));
         assert(cJSON_IsTrue(item(r,"secureRTSPSupported"))&&cJSON_IsTrue(item(r,"useOps"))&&cJSON_IsTrue(item(r,"accountLinked")));
+        assert(cJSON_IsTrue(item(r,"enablePersistingInGameSettings")));
         assert(item(r,"enhancedStreamMode")->valueint==0&&item(r,"remoteControllersBitmap")->valueint==0&&item(r,"requestedAudioFormat")->valueint==0);
         assert(item(r,"sdrHdrMode")->valueint==1&&item(r,"appId")->valueint==42&&cJSON_IsNull(item(r,"transport")));
         const auto* m=cJSON_GetArrayItem(item(r,"clientRequestMonitorSettings"),0);
@@ -131,6 +132,11 @@ int main() {
         root=cJSON_Parse(classic::createBody(sdr,42,"x",false,"d","s").c_str());r=item(root,"sessionRequestData");
         assert(item(r,"sdrHdrMode")->valueint==0&&cJSON_IsNull(item(cJSON_GetArrayItem(item(r,"clientRequestMonitorSettings"),0),"displayData")));
         assert(item(item(r,"requestedStreamingFeatures"),"bitDepth")->valueint==0&&cJSON_IsFalse(item(item(r,"requestedStreamingFeatures"),"reflex")));
+        cJSON_Delete(root);
+        // "Keep game settings" off (or a title without persistence): the same false as WebRTC.
+        sdr.persistGameSettings=false;
+        root=cJSON_Parse(classic::createBody(sdr,42,"x",false,"d","s").c_str());r=item(root,"sessionRequestData");
+        assert(cJSON_IsFalse(item(r,"enablePersistingInGameSettings")));
         cJSON_Delete(root);
     }
 
