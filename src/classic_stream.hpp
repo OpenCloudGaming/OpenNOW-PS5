@@ -37,11 +37,13 @@ struct Udp {
 struct SinkStats {
     unsigned decoded=0,presented=0,dropped=0,idr=0,queueDepth=0,queuePeak=0,queueDrops=0,recoveryResets=0,decodeCalls=0;int error=0,width=0,height=0;
     unsigned audioPackets=0,audioErrors=0,audioSamples=0,audioUnderruns=0,audioConcealed=0,audioChannels=0,audioQueue=0;
+    int hdr=-1; // last presented picture: 1 HDR10 (PQ BT.2020), 0 SDR, -1 none yet
 };
 // Decoder/presenter for assembled Annex-B access units (the PS5 build wires Media).
 struct Sink {
     void* context=nullptr;
-    bool (*start)(void*,bool hevc,unsigned width,unsigned height,unsigned fps)=nullptr;
+    // hdr: an HDR10 stream was announced; the decoder must then also take an SDR SPS (the seat decides).
+    bool (*start)(void*,bool hevc,bool hdr,unsigned width,unsigned height,unsigned fps)=nullptr;
     bool (*frame)(void*,const std::uint8_t*,std::size_t,bool keyframe)=nullptr;
     void (*stats)(void*,SinkStats&)=nullptr;
     void (*stop)(void*)=nullptr;
@@ -75,6 +77,7 @@ struct Session {
 struct Config {
     unsigned width=3840,height=2160,fps=120,bitrateKbps=100000,bitDepth=10,audioChannels=2;
     bool hevc=true;
+    bool hdr=false; // ANNOUNCE x-nv-video[0].dynamicRangeMode:1 (HEVC 10-bit only)
     bool keepServerRtcpOnSctp=false; // announce the DESCRIBE value (needs the SCTP bundle for RR)
     unsigned streamMs=75000,startupMs=20000,stallMs=5000; // streamMs 0: until the session ends
     std::string bundleIp;std::uint16_t bundlePort=0; // CloudMatch usage 17 (IP literal)

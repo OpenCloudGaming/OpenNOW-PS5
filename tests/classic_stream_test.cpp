@@ -178,7 +178,7 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
     const auto d=q.front();q.pop_front();assert(d.size()<=size);std::memcpy(out,d.data(),d.size());ip=peer;port=47998;return static_cast<long>(d.size());
 }
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
-struct Decoder {bool started=false,stopped=false,hevc=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
+struct Decoder {bool started=false,stopped=false,hevc=false,hdr=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
                std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;};
 bool sinkAudioStart(void* p,int payload,int red,unsigned channels){assert(payload==111&&red==63&&channels==2);static_cast<Decoder*>(p)->audioStarted=true;return true;}
 void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
@@ -197,7 +197,7 @@ void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vecto
     out.push_back(wire::mouseButton(true,1,3,stamp));out.push_back({0x63,0,0,0}); // the last one is rejected
 }
 void playerControl(void* p,const std::uint8_t* data,std::size_t size){static_cast<Player*>(p)->controls.emplace_back(data,data+size);}
-bool sinkStart(void* p,bool hevc,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.w=w;d.h=h;d.fps=fps;return true;}
+bool sinkStart(void* p,bool hevc,bool hdr,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);d.started=true;d.hevc=hevc;d.hdr=hdr;d.w=w;d.h=h;d.fps=fps;return true;}
 bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
 void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
 void sinkStop(void* p){static_cast<Decoder*>(p)->stopped=true;}

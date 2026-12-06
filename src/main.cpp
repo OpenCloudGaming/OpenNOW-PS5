@@ -419,16 +419,18 @@ void classicUdpClose(void*,int fd) {
     ps5_socket_close(fd);
 }
 std::uint64_t classicClock(void*) {return sceKernelGetProcessTime();}
-bool classicSinkStart(void*,bool hevc,unsigned width,unsigned height,unsigned fps) {
+bool classicSinkStart(void*,bool hevc,bool hdr,unsigned width,unsigned height,unsigned fps) {
     using opennow::VideoMode;
+    // HDR: the WebRTC HDR path (Media in HEVC Main10 HDR mode takes an HDR10 or an SDR SPS and the
+    // presenter switches the scanout per picture), so a seat that stays SDR still plays.
     const opennow::StreamSettings settings{static_cast<int>(width),static_cast<int>(height),static_cast<int>(fps),100000,
-        hevc?VideoMode::hevcMain10SdrHardware:VideoMode::h264Hardware,opennow::QualityMode::original,opennow::NetworkPolicy::fixed};
+        hevc?(hdr?VideoMode::hevcMain10HdrHardware:VideoMode::hevcMain10SdrHardware):VideoMode::h264Hardware,opennow::QualityMode::original,opennow::NetworkPolicy::fixed};
     const bool qualified=acceptSettings(settings);
     // Decoder notes (NATIVE decode rc/error, HEVC SPS, VIDEO units) also go to classic-stream.log.
     opennow_media_mirror_classic(1);
     const bool started=qualified&&media.start(settings,2);
     char line[160];std::snprintf(line,sizeof(line),"CLASSIC-PROBE stream decoder qualified=%d started=%d mode=%s %ux%u@%u",
-        qualified,started,hevc?"hevc-main10-sdr":"h264",width,height,fps);opennow_classic_note(line);
+        qualified,started,hevc?(hdr?"hevc-main10-hdr":"hevc-main10-sdr"):"h264",width,height,fps);opennow_classic_note(line);
     if(!started)return false;
     // The render loop draws Media while publishedStream is set; nothing else streams meanwhile.
     pthread_mutex_lock(&viewMutex);publishedStream=true;publishedInputReady=false;pthread_mutex_unlock(&viewMutex);
@@ -459,6 +461,7 @@ void classicSinkStats(void*,opennow::classic::stream::SinkStats& stats) {
     stats.audioPackets=media.audioPackets.load();stats.audioErrors=media.audioErrors.load();stats.audioSamples=media.audioSamples.load();
     stats.audioUnderruns=media.audioUnderruns.load();stats.audioConcealed=media.audioConcealed.load();stats.audioChannels=media.audioChannels.load();
     stats.audioQueue=media.audioQueueFrames.load();
+    stats.hdr=media.presented.load()?(media.actualHdr.load()?1:0):-1;
 }
 // Playable classic session (level 4): the render thread's pad state and input queue become
 // classic input, rumble goes back to the pad, and the usual quit (Options + touchpad) or app

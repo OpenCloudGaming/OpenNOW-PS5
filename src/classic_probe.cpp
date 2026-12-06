@@ -207,6 +207,9 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     config.width=result.width>0?static_cast<unsigned>(result.width):3840;config.height=result.height>0?static_cast<unsigned>(result.height):2160;
     config.fps=result.fps>0?static_cast<unsigned>(result.fps):120;
     config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
+    // HDR follows the request, as upstream's accepted mode (it reads the echoed client monitor): the
+    // CloudMatch echo alone has not been reliable, the SPS the seat then sends decides.
+    config.hdr=probe.hdr&&config.hevc&&config.bitDepth==10;result.hdrAnnounced=config.hdr;
     config.bitrateKbps=probe.bitrateKbps>0?static_cast<unsigned>(probe.bitrateKbps):100000;
     config.audioChannels=probe.audioChannels==6||probe.audioChannels==8?probe.audioChannels:2;
     config.keepServerRtcpOnSctp=probe.rtcpOnSctp;config.streamMs=env.streamMs;config.stallMs=env.stallMs;
@@ -217,7 +220,7 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     const auto outcome=stream::run(context,describe,config);
     result.rtspSetup=outcome.setup;result.rtspAnnounce=outcome.announce;result.rtspPlay=outcome.play;
     result.frames=outcome.frames;result.keyframes=outcome.keyframes;result.streamFps=outcome.fps;
-    result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;result.userQuit=outcome.userQuit;
+    result.decoded=outcome.sink.decoded;result.presented=outcome.sink.presented;result.userQuit=outcome.userQuit;result.hdrPresented=outcome.sink.hdr;
     result.serverEnded=outcome.serverEnded;
     if(!outcome.userQuit)std::snprintf(result.reason,sizeof(result.reason),"%s",outcome.reason);
     note(env,"CLASSIC-PROBE stream result %s",outcome.message);

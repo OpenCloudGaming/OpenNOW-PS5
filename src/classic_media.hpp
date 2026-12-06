@@ -50,6 +50,10 @@ struct AnnounceParams {
     bool rtcpOnSctp=false,microphone=false,qosTimingsV5=false,unifiedSocket=false;
 };
 std::string buildAnnounce(const AnnounceParams&);
+// HDR static metadata in one HEVC Annex-B access unit: prefix SEI (NAL 39) payload types 137
+// (mastering display colour volume) and 144 (content light level).
+struct HdrSei {bool mastering=false,contentLight=false;};
+HdrSei hdrSei(const std::uint8_t* data,std::size_t size) noexcept;
 // negotiated_announce + forward_server_features (FEC/pacing/bitrate limits from DESCRIBE).
 std::string negotiatedAnnounce(const std::string& announce,const std::string& describe);
 // omit_server_announce_attributes: drop server-negotiated keys whose value equals DESCRIBE.

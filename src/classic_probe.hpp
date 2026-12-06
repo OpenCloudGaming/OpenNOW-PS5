@@ -62,6 +62,8 @@ struct Result {
     // HDR: asked for, the request shape the kept seat was created with, and the seat's answer
     // (seatHdr of the create response and of the last poll).
     bool hdrRequested=false;HdrRequest hdrShape=HdrRequest::upstream;int hdrEcho=-1;
+    bool hdrAnnounced=false; // ANNOUNCE carried dynamicRangeMode:1
+    int hdrPresented=-1;     // last presented picture: 1 HDR10, 0 SDR, -1 none
     // Short, user-readable cause when the session did not start or ended (empty on user quit).
     char reason[128]{};
     // True once a video frame was assembled: a classic failure before it may fall back to WebRTC.

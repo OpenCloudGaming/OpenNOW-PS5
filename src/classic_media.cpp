@@ -268,6 +268,25 @@ bool ipv4Literal(const std::string& host,std::string& ip) {
     if(dot!=std::string::npos&&valid(host.substr(0,dot),'-')){ip=host.substr(0,dot);std::replace(ip.begin(),ip.end(),'-','.');return true;}
     return false;
 }
+HdrSei hdrSei(const std::uint8_t* data,std::size_t size) noexcept {
+    HdrSei out;
+    for(std::size_t i=0;i+3<size;++i) {
+        if(data[i]||data[i+1]||data[i+2]!=1)continue;
+        std::size_t at=i+3;if(at+2>size||((data[at]>>1)&0x3f)!=39){i+=2;continue;}
+        at+=2;
+        // sei_message(): type and size as runs of 0xFF plus a final byte; payload bytes skipped.
+        while(at<size&&data[at]!=0x80) {
+            unsigned type=0,length=0;
+            while(at<size&&data[at]==0xff){type+=255;++at;}if(at>=size)break;type+=data[at++];
+            while(at<size&&data[at]==0xff){length+=255;++at;}if(at>=size)break;length+=data[at++];
+            if(type==137)out.mastering=true;else if(type==144)out.contentLight=true;
+            if(at+length>size)break;at+=length;
+            if(at+2<size&&!data[at]&&!data[at+1])break; // next start code
+        }
+        i=at>i?at-1:i;
+    }
+    return out;
+}
 std::string buildAnnounce(const AnnounceParams& p) {
     const unsigned minimum=std::min(p.bitrateKbps,1000u);
     std::vector<std::string> l={

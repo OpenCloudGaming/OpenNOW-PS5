@@ -268,6 +268,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     m::AnnounceParams params;
     params.width=config.width;params.height=config.height;params.fps=config.fps;params.bitrateKbps=config.bitrateKbps;
     params.bitStreamFormat=config.hevc?1:0;params.bitDepth=config.hevc?config.bitDepth:8;
+    params.hdr=config.hdr&&config.hevc&&params.bitDepth==10;
     params.keyHex=keyHex;params.keyId=keyId;params.bundlePort=bundlePort;params.videoPort=videoPeerPort;params.localAddress=localAddress;
     params.ufrag=credentials.localUfrag;params.password=credentials.localPassword;params.fingerprint=fingerprint;
     params.rtcpOnSctp=config.keepServerRtcpOnSctp&&describedRtcpOnSctp;params.qosTimingsV5=qos.v5();params.unifiedSocket=unified;
@@ -282,7 +283,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         log("CLASSIC-PROBE stream ANNOUNCE status=%d body=%zu",response.status,response.body.size());
         if(response.status!=200)STOP("server refused ANNOUNCE with status %d",response.status);
     }
-    bool sinkStarted=false;
+    bool sinkStarted=false;unsigned hdrSeiLogs=0;
     // Upstream arms the Mjolnir receiver and the ICE/DTLS bundle right after ANNOUNCE, waits up
     // to 20 s for DTLS (wait_authenticated_transport) and only then sends PLAY; the receivers
     // keep running while PLAY is in flight. Everything below shares one pump.
@@ -647,6 +648,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             lastLossCount=lossCount;jumpsAtLastFrame=packetIndexJumps;
             if(!admitted){++withheld;continue;}
             if(sinkStarted&&auLogs<5){++auLogs;trace("CLASSIC-PROBE stream AU #%llu index=%u type=%d key=%d bytes=%zu nals=[%s]",auLogs,frame.index,frame.frameType,frame.keyframe,frame.bytes.size(),nalSummary(frame.bytes,config.hevc).c_str());}
+            if(config.hevc&&frame.keyframe&&hdrSeiLogs<2) {
+                // HDR static metadata the seat sends (the PS5 scanout takes none; logged only).
+                ++hdrSeiLogs;const auto sei=m::hdrSei(frame.bytes.data(),frame.bytes.size());
+                log("CLASSIC-HDR keyframe index=%u SEI masteringDisplay=%d contentLightLevel=%d",frame.index,sei.mastering,sei.contentLight);
+            }
             if(sinkStarted&&!c.sink.frame(c.sink.context,frame.bytes.data(),frame.bytes.size(),frame.keyframe)) {
                 ++sinkRejected;
                 // The decoder waits for an IDR (decode error, queue overflow): ask for one now.
@@ -770,8 +776,9 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         if(response.status!=200)STOP("PLAY failed with status %d",response.status);
     } else {out.play=0;log("CLASSIC-PROBE stream PLAY skipped (disablePlay=1)");}
 
-    sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,config.width,config.height,config.fps);
-    log("CLASSIC-PROBE stream decoder %s codec=%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",config.width,config.height,config.fps);
+    const bool hdrAnnounced=config.hdr&&config.hevc&&config.bitDepth==10;
+    sinkStarted=c.sink.start&&c.sink.start(c.sink.context,config.hevc,hdrAnnounced,config.width,config.height,config.fps);
+    log("CLASSIC-PROBE stream decoder %s codec=%s%s %ux%u@%u",sinkStarted?"started":"unavailable (counting frames only)",config.hevc?"HEVC":"H264",hdrAnnounced?" HDR10":"",config.width,config.height,config.fps);
     if(sinkStarted&&c.sink.audioStart&&c.sink.audio) {
         audioStarted=c.sink.audioStart(c.sink.context,audio::opusPayload,audio::redPayload,config.audioChannels);
         log("CLASSIC-PROBE stream audio decoder %s (opus pt=%u red=%u channels=%u 48 kHz, keys=%d)",audioStarted?"started":"unavailable",audio::opusPayload,audio::redPayload,
