@@ -106,6 +106,28 @@ int main() {
     assert(has(built,"a=x-nv-video[0].framePacing.mode:2\r\n")&&has(built,"a=x-nv-packetPacing.maxDelayUs:4000\r\n")&&has(built,"a=x-nv-general.rtcpOnSctp:0\r\n"));
     assert(has(built,"a=x-nv-video[0].bitDepth:10\r\na=x-nv-video[0].chromaFormat:0\r\nt=0 0\r\nm=video 47998\r\nc=IN IP4 0.0.0.0\r\ni=DeviceString, DeviceName\r\n"));
     assert(has(built,"a=candidate:1 1 udp 2122260223 192.168.1.20 49006 typ host\r\n")&&!has(built,"dynamicRangeMode"));
+    {
+        // HDR: dynamicRangeMode:1 after the colour lines, as upstream's announce_color_lines.
+        auto hdr=params;hdr.hdr=true;const auto text=buildAnnounce(hdr);
+        assert(has(text,"a=x-nv-video[0].bitDepth:10\r\na=x-nv-video[0].chromaFormat:0\r\na=x-nv-video[0].dynamicRangeMode:1\r\nt=0 0\r\n"));
+        assert(has(text,"a=x-nv-video[0].encoderHdrCscMode:4\r\n")&&has(omitServerAnnounce(negotiatedAnnounce(text,describe),describe),"dynamicRangeMode:1\r\n"));
+    }
+    {
+        // HDR SEI: mastering display (137) and content light level (144) in a prefix SEI NAL.
+        const std::vector<std::uint8_t> vps{0,0,0,1,0x40,0x01,0x0c};
+        std::vector<std::uint8_t> au=vps;
+        const std::uint8_t sei[]={0,0,1,0x4e,0x01,137,24,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,144,4,0,1,0,2,0x80};
+        au.insert(au.end(),std::begin(sei),std::end(sei));
+        const std::uint8_t idr[]={0,0,0,1,0x26,0x01,0xaf};au.insert(au.end(),std::begin(idr),std::end(idr));
+        auto both=hdrSei(au.data(),au.size());assert(both.mastering&&both.contentLight);
+        const std::uint8_t cllOnly[]={0,0,0,1,0x4e,0x01,144,4,0,1,0,2,0x80};
+        auto cll=hdrSei(cllOnly,sizeof(cllOnly));assert(!cll.mastering&&cll.contentLight);
+        // Suffix SEI (NAL 40) and SDR access units carry nothing; truncated input is safe.
+        const std::uint8_t suffix[]={0,0,1,0x50,0x01,137,2,0,0,0x80};
+        auto none=hdrSei(suffix,sizeof(suffix));assert(!none.mastering&&!none.contentLight);
+        none=hdrSei(vps.data(),vps.size());assert(!none.mastering&&!none.contentLight);
+        const std::uint8_t cut[]={0,0,1,0x4e,0x01,0xff,0xff};none=hdrSei(cut,sizeof(cut));assert(!none.mastering);
+    }
     const auto negotiated=negotiatedAnnounce(built,describe);
     assert(has(negotiated,"a=x-nv-vqos[0].fec.repairMaxPercent:40\r\n")&&has(negotiated,"a=x-nv-vqos[0].fec.repairPercent:40\r\n"));
     assert(has(negotiated,"a=x-nv-packetPacing.numGroups:7\r\n")&&has(negotiated,"a=x-nv-video[0].initialBitrateKbps:100000\r\n"));
@@ -179,5 +201,5 @@ int main() {
     }
     Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
     assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
-    std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation and frame assembly passed");
+    std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation (HDR), HDR SEI and frame assembly passed");
 }

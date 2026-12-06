@@ -522,16 +522,16 @@ the scripted seat (DTLS-SRTP audio, input on SIDs 0/6/10, rumble, quit, release)
 Settings -> Streaming -> **Streaming engine** (saved in `settings.bin`, record version 7, engine
 at offset 200; older records load as Auto):
 
-* **Auto** (default): every launch of a *hardware, SDR* profile tries classic first. If classic
+* **Auto** (default): every launch of a *hardware* profile (SDR or HDR, section 9) tries classic first. If classic
   fails before the first video frame (CloudMatch refusal or no seat, RTSP, ICE/DTLS, PLAY, no
   video within 20 s), the seat is released (RTSP `TEARDOWN`, CloudMatch `DELETE`) and the same
   game starts on WebRTC; the launch card reads `WebRTC fallback (classic: <reason>) | ...` until
-  WebRTC streams. HDR profiles and software decoding go straight to WebRTC (log:
-  `CLASSIC-STREAM not used: HDR stays on WebRTC for now (WebRTC)`). An account that is not
+  WebRTC streams. Software decoding goes straight to WebRTC (log:
+  `CLASSIC-STREAM not used: classic streaming needs hardware decoding (WebRTC)`). An account that is not
   Ultimate is refused by CloudMatch for the native identity and falls back the same way (there
   is no tier check in the client).
 * **Classic**: classic only. Software decoding is refused with `Classic engine: classic streaming
-  needs hardware decoding`; an HDR profile streams as SDR Main10; a failure shows the reason on
+  needs hardware decoding`; an HDR profile asks for HDR (section 9); a failure shows the reason on
   the failed-launch card.
 * **WebRTC**: the previous behaviour, classic never runs.
 
@@ -594,7 +594,9 @@ Lines to check in a live session:
 
 ### Known limits
 
-* HDR is not carried on classic (Auto keeps HDR profiles on WebRTC).
+* HDR on classic is requested and displayed (section 9) but not yet confirmed live.
+* RTSP `TEARDOWN` after a played session often answers 400 (the seat has already closed the
+  RTSP session); harmless, the CloudMatch `DELETE` answers 200 and releases the seat.
 * No NACK / retransmission requests; losses beyond FEC go through RFI / IDR.
 * RTT is not measured on classic (overlay shows `n/a`).
 * Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
@@ -603,3 +605,83 @@ Lines to check in a live session:
   so a crash leaves a seat for the existing recovery to stop.
 * No client-side Ultimate check: a refused CloudMatch request costs one round trip before
   the WebRTC fallback.
+
+## 9. HDR on classic
+
+**Status:** built, host-tested, not yet confirmed live. Earlier probes (section 5) always got
+`sdrHdrMode=0` back from CloudMatch for an HDR request, and the live SPS was BT.709 (`colors=1/1/1`).
+
+### Why the seat answered SDR (findings)
+
+* Our CloudMatch body is upstream's `build_create_body` field for field. Upstream sends the same
+  HDR fields (`sdrHdrMode` 1 in the request and the monitor, `displayData` 1000/0/400,
+  `clientDisplayHdrCapabilities` null, `trueHdr` false) and has no extra HDR field on the RTSP side
+  beyond `a=x-nv-video[0].dynamicRangeMode:1` (`nvst_rtsp_color.rs`).
+* Upstream's accepted HDR mode (`accepted_hdr_mode`, `cm:2541`) reads the session's `sdrHdrMode`,
+  then the **echoed client monitor** (`sessionRequestData.clientRequestMonitorSettings[0]`), then
+  `sessionRequestData.sdrHdrMode`. On our seats the echoed client monitor says 1 while the server's
+  own `monitorSettings[0]` and `sessionRequestData.sdrHdrMode` say 0, so upstream would still announce
+  HDR. The PS5 WebRTC path reads the same echo and gets real HDR10 (SPS `colors=9/16/9`, 4K120) on the
+  same account: there the encoder's dynamic range follows the SDP `dynamicRangeMode`, not the
+  CloudMatch echo. The classic DESCRIBE carries `video[0].dynamicRangeMode=0` as a default that the
+  ANNOUNCE can override, exactly like `bitDepth` (DESCRIBE 8, ANNOUNCE 10, stream 10-bit).
+* The Electron client (OpenNOW stable) sends HDR with `clientDisplayHdrCapabilities`
+  `{version:1, hdrEdrSupportedFlagsInUint32:1, staticMetadataDescriptorId:0}` and
+  `hdrColorSpace:4` / `sdrColorSpace:2`; the WebRTC request also sends `enhancedStreamMode:1` and
+  `codec:2`. Upstream's catalog check downgrades HDR only when the launched variant's catalog
+  `features` lack `hdr`.
+* Conclusion until a live test says otherwise: the CloudMatch echo is not a reliable refusal, the
+  stream's SPS is. The previous classic attempts never sent `dynamicRangeMode:1` (HDR was off on the
+  classic path), so the seat was never asked for HDR at the RTSP level.
+
+### What the build does
+
+1. **CloudMatch** (`classic_probe.cpp`): an HDR profile asks with the shapes in order
+   `capabilities` (upstream body + the capability object + `hdrColorSpace` 4 / `sdrColorSpace` 2),
+   then `enhanced` (+ `enhancedStreamMode` 1 + `codec` 2), then `capabilities` again. A seat whose
+   create answer explicitly says SDR (`seatHdr`: session `sdrHdrMode`, `negotiatedStreamProfile.enableHdr`,
+   `monitorSettings[0].sdrHdrMode`, `sessionRequestData.sdrHdrMode`; the echoed client monitor is
+   ignored) is released at once and the next shape is asked (a session-limit answer right after a
+   release is retried 5 times, 2 s apart). The last seat is kept whatever it says.
+2. **RTSP**: the ANNOUNCE carries `a=x-nv-video[0].dynamicRangeMode:1` whenever HDR was requested
+   (HEVC 10-bit), as upstream would on these seats.
+3. **Decode and output**: the decoder starts in the WebRTC path's `hevcMain10HdrHardware` mode. Media
+   accepts an HDR10 SPS (9/16/9, HDR scanout) or an SDR SPS (BT.709, SDR scanout) and the presenter
+   switches the PS5 scanout per picture, so a seat that stays SDR still plays. Mastering display /
+   content light level SEI are detected and logged on the first keyframes; the PS5 scanout API takes
+   no static metadata, so they are not forwarded.
+4. **Engines**: Auto and Classic keep HDR profiles on classic. HDR is asked only when the HEVC Main10
+   HDR path is qualified on this console (else SDR 10-bit, logged). If the HDR attempt ends before
+   the first frame (for example the seat rejects the HDR ANNOUNCE), classic is retried once in SDR
+   10-bit before any WebRTC fallback. The overlay (Options + R3) shows `HDR`, `SDR` or
+   `SDR (HDR refused)` after the bit depth.
+
+### Live test
+
+Profile: a 4K HDR preset (Settings -> Streaming, e.g. `4K120 HDR / HEVC`), HDR enabled on the
+PS5 and the TV; engine **Auto** (or Classic). Game: one whose store version supports HDR (the user's
+test title is Indiana Jones and the Great Circle; enable HDR in the game's video settings once the
+stream shows `HDR`).
+
+Lines in `classic-stream.log`:
+
+* `CLASSIC-STREAM session start engine=auto target=3840x2160@120 hevc-main10 hdr bitrate=...`
+* `CLASSIC-HDR game appId=... title="..." store=... catalogFeatures=N catalogHdr=-1|0|1 [key=...] hdrRequested=1`
+* `CLASSIC-HDR request 1/3 shape=capabilities sdrHdrMode=1 monitor.sdrHdrMode=1 displayData=1000/0/400 displayCaps=1 ...`
+* `CLASSIC-HDR echo create shape=... session.sdrHdrMode=.. monitorSettings.sdrHdrMode=.. request.sdrHdrMode=.. ... -> seat HDR|SDR|unreported`
+  and `CLASSIC-HDR fields create: <every HDR-named field of the answer>`; the same at `ready`.
+* when a shape is refused: `CLASSIC-HDR shape capabilities: the seat answered SDR, releasing it and asking with shape enhanced`
+* `CLASSIC-PROBE stream ANNOUNCE 3840x2160@120 format=1 bitDepth=10 dynamicRangeMode=1 ...`
+* `CLASSIC-PROBE stream decoder qualified=1 started=1 mode=hevc-main10-hdr ...`
+* `MEDIA HEVC SPS valid=1 3840x2160 profile=2 ... depth=10 colors=9/16/9` (HDR10) or `colors=1/1/1` (SDR)
+* `CLASSIC-HDR keyframe index=.. SEI masteringDisplay=0|1 contentLightLevel=0|1`
+* `MEDIA GPU scanout hdr=1 ...` and `CLASSIC-HDR on screen t=..s: HDR10 (PQ BT.2020, HDR scanout)` (or `SDR (BT.709, SDR scanout)`)
+* `CLASSIC-HDR result requested=1 shape=... cloudmatch=HDR|SDR|unreported announced=1 presented=1|0 -> HDR on screen | SDR on screen ...`
+* if the HDR attempt failed before a frame: `CLASSIC-HDR attempt ended before the first frame (...): retrying classic in SDR 10-bit`
+
+Reading the result: `presented=1` with `colors=9/16/9` is HDR working. `cloudmatch=SDR` with
+`presented=1` confirms the echo is not authoritative. `presented=0` (SDR SPS although
+`dynamicRangeMode=1`) with every shape answered SDR means the seat really refuses HDR for this
+account or title: compare `catalogHdr` and the `fields` lines with a WebRTC HDR session of the same
+game. A failure right after the HDR ANNOUNCE followed by the SDR retry means the seat rejects the
+dynamic-range override when CloudMatch said SDR.

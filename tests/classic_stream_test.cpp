@@ -234,6 +234,9 @@ int main() {
     assert(announce.find("a=x-nv-general.clientBundlePort:49006\r\n")!=std::string::npos&&announce.find("m=video 47998\r\n")!=std::string::npos);
     assert(announce.find("a=x-nv-general.rtcpOnSctp:0\r\n")!=std::string::npos&&announce.find("a=x-nv-vqos[0].bitStreamFormat:1\r\n")!=std::string::npos);
     assert(announce.find("a=x-nv-video[0].bitDepth:10\r\n")!=std::string::npos&&announce.find("clientPorts.localAddress:192.168.1.20\r\n")!=std::string::npos);
+    // The default target asks for HDR: HDR10 ANNOUNCE and an HDR-capable decoder start.
+    assert(announce.find("a=x-nv-video[0].dynamicRangeMode:1\r\n")!=std::string::npos&&decoder.hdr&&result.hdrAnnounced&&result.hdrRequested);
+    assert(logged("dynamicRangeMode=1")&&logged("CLASSIC-HDR keyframe index=")&&logged("SEI masteringDisplay=0 contentLightLevel=0"));
     assert(channel.sent[4].rfind("PLAY ",0)==0&&channel.sent[5].rfind("TEARDOWN ",0)==0&&channel.closed&&channel.pings>0);
     // Media: NATT answered, two frames assembled in order, the forged packet rejected, RR sent.
     assert(net.served&&net.natt>1&&net.bundleIce>0&&net.rr>=1);
