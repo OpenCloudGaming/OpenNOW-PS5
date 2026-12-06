@@ -458,7 +458,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(message.sid==sc::sidControlReliable||message.sid==sc::sidControlPartial) {
                 for(std::size_t at=0;data.size()-at>=4;) {
                     const unsigned code=data[at]|data[at+1]<<8;const std::size_t len=data[at+2]|data[at+3]<<8;if(at+4+len>data.size())break;
-                    if(code==0x010b){++out.rumble;if(++rumbleLogs<=5)log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu",out.rumble,message.sid,len);}
+                    if(code==0x010b){
+                        ++out.rumble;
+                        // Motor values only (no identifiers): the raw record shows what the decoder saw.
+                        if(++rumbleLogs<=8){char hex[3*24+1]={};for(std::size_t i=0;i<len&&i<24;++i)std::snprintf(hex+3*i,4,"%02x ",data[at+4+i]);
+                            log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu raw=%s",out.rumble,message.sid,len,hex);}
+                    }
                     if((code==0x0104||code==0x0105)&&len>=4) {
                         idleSeconds=static_cast<std::uint32_t>(data[at+4]|data[at+5]<<8|data[at+6]<<16|static_cast<std::uint32_t>(data[at+7])<<24);
                         idleWarnedAt=now();

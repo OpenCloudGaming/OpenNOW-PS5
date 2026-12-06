@@ -96,6 +96,7 @@ bool publishedInputReady=false;
 bool publishedSession=false;
 bool publishedStreamFailure=false;
 opennow::RumbleNotice publishedRumble{};
+int padVibrationModeResult=-1; // render thread only
 std::uint64_t publishedStreamGeneration=0;
 opennow::StreamSettings publishedDefaults{};
 opennow::StreamSettings publishedLaunch{};
@@ -487,8 +488,17 @@ void classicCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std:
     PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
     play.source.collect(pad,inputQueue,play.settings,sceKernelGetProcessTime(),stamp,packets);
 }
+std::atomic<unsigned> classicRumbleLogs{0};
 void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     const auto rumble=opennow::wire::decodeRumble(data,size);
+    bool any=false;for(const auto& r:rumble)any=any||r.has_value();
+    if(any&&classicRumbleLogs.fetch_add(1)<8) {
+        char line[200];int n=std::snprintf(line,sizeof(line),"CLASSIC-STREAM rumble decoded");
+        for(const auto& r:rumble)if(r&&n>0&&n<static_cast<int>(sizeof(line)))
+            n+=std::snprintf(line+n,sizeof(line)-n," [pad=%u low=%u high=%u ms=%u]",r->controllerId,r->lowFrequency,r->highFrequency,r->durationMs);
+        if(!rumble[0]&&n>0&&n<static_cast<int>(sizeof(line)))std::snprintf(line+n,sizeof(line)-n," (no pad 0 record: not played)");
+        opennow_classic_note(line);
+    }
     if(!rumble[0])return;
     const auto now=sceKernelGetProcessTime();
     pthread_mutex_lock(&viewMutex);
@@ -833,7 +843,7 @@ void* worker(void*) {
                     // Keep game settings: the same effective value as the WebRTC create request.
                     probeTarget.persistGameSettings=chosen->persist_game_settings&&rejectedGame.supportsPersistence;
                     const bool play=probeTarget.play;
-                    opennow_classic_log_begin();
+                    opennow_classic_log_begin();classicRumbleLogs=0;
                     {
                         char line[200];
                         std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch%s",
@@ -1117,6 +1127,11 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if (pad<0) {
         int user=-1;
         if (sceUserServiceGetInitialUser(&user)==0) pad=scePadOpen(user,0,0,nullptr);
+        if (pad>=0) {
+            // The DualSense ignores scePadSetVibration unless its compatible (DualShock 4 style)
+            // vibration mode is on; the default mode is audio-driven haptics.
+            padVibrationModeResult=scePadSetVibrationMode(pad,1);
+        }
     }
     PS5_PadData data{};
     unsigned pressed=0;
@@ -1215,7 +1230,17 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         streaming&&inputReady&&data.connected&&!keyboard.open&&!launcher.active&&command.load()==0,
         launch.vibration_intensity,now);
     if(pad>=0&&(motors.large_motor!=previousMotors.large_motor||motors.small_motor!=previousMotors.small_motor)) {
-        if(scePadSetVibration(pad,&motors)>=0)previousMotors=motors;
+        const int rc=scePadSetVibration(pad,&motors);
+        if(rc>=0)previousMotors=motors;
+        // First writes of each stream: what reached the pad (logged in classic-stream.log).
+        static bool wasStreaming=false;static unsigned vibrationLogs=0;
+        if(streaming&&!wasStreaming)vibrationLogs=0;
+        wasStreaming=streaming;
+        if(vibrationLogs++<8) {
+            char line[160];std::snprintf(line,sizeof(line),"PAD vibration large=%u small=%u rc=0x%08x mode=1 rc=0x%08x intensity=%d",
+                motors.large_motor,motors.small_motor,static_cast<unsigned>(rc),static_cast<unsigned>(padVibrationModeResult),launch.vibration_intensity);
+            opennow_classic_note(line);
+        }
     }
     const bool pointerInput=streaming&&inputReady&&!keyboard.open;
     const auto motion=touchMouse.update(data,pointerInput);
