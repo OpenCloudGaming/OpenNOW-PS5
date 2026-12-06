@@ -81,6 +81,14 @@ void storeChecks() {
     const auto tunedPreset=opennow::ui::presetFor(StreamProfile::smooth,tuned);
     assert(tunedPreset.controller_left_deadzone==12&&tunedPreset.controller_right_deadzone==17&&
         tunedPreset.vibration_intensity==35&&tunedPreset.mouse_sensitivity==180&&!tunedPreset.persist_game_settings);
+    {   // Classic needs hardware decoding: refused before Save; Auto/WebRTC software and hardware Classic stay valid.
+        auto software=opennow::settingsFor(StreamProfile::smooth);software.engine=opennow::StreamEngine::classic;
+        assert(!software.hardware()&&!std::strcmp(opennow::ui::settingsProblem(software,true),"Classic engine needs hardware decoding"));
+        software.engine=opennow::StreamEngine::automatic;assert(!opennow::ui::settingsProblem(software,true));
+        software.engine=opennow::StreamEngine::webrtc;assert(!opennow::ui::settingsProblem(software,true));
+        auto hardware=opennow::settingsFor(StreamProfile::native_4k120);hardware.engine=opennow::StreamEngine::classic;
+        assert(!opennow::ui::settingsProblem(hardware,true));
+    }
     const char* path="build/host-tests/ui-store-settings.bin";
     std::remove(path);
     const auto available=opennow::gpu::settingsAvailable;
@@ -517,7 +525,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mode==opennow::VideoMode::h264Software&&adjusted==2);
         draft=opennow::settingsFor(StreamProfile::native_4k120);
         press(PS5_PAD_BUTTON_RIGHT);
-        assert(draft.mode==opennow::VideoMode::h264Software&&draft.width==1920&&draft.height==1080&&draft.fps==60&&adjusted==2);
+        assert(draft.mode==opennow::VideoMode::h264Software&&draft.width==1920&&draft.height==1080&&draft.fps==60&&adjusted==3);
         assert(publishedDefaults==smooth&&command.load()==0);
         draft=opennow::settingsFor(StreamProfile::native_hdr120);
         press(PS5_PAD_BUTTON_OPTIONS);assert(command.load()==0);
@@ -630,6 +638,22 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     http.cancelled=false;
     publishedCloud.state=CloudState::ready;
     assert(current()==Screen::connecting);
+    {
+        // Launch screen copy follows the lit step: setup step 1 without a position is a wait for a rig.
+        using opennow::ui::launchCopy;
+        opennow::CloudView v;v.state=CloudState::starting;
+        assert(launchCopy(v,false).active==0&&!std::strcmp(launchCopy(v,false).head,"Starting your session"));
+        v.state=CloudState::queued;v.queuePosition=4;v.setupStep=1;
+        assert(launchCopy(v,false).active==1&&std::strstr(launchCopy(v,false).head,"in line")&&std::strstr(launchCopy(v,false).text,"put the controller down"));
+        v.queuePosition=-1;
+        assert(launchCopy(v,false).active==1&&!std::strcmp(launchCopy(v,false).head,"Waiting for a rig")&&std::strstr(launchCopy(v,false).text,"finding a cloud rig"));
+        v.setupStep=3;
+        assert(launchCopy(v,false).active==2&&!std::strcmp(launchCopy(v,false).head,"Preparing your game")&&std::strstr(launchCopy(v,false).text,"getting the server ready"));
+        v.setupStep=-1;
+        assert(launchCopy(v,false).active==2&&!std::strcmp(launchCopy(v,false).head,"Almost ready"));
+        v.state=CloudState::ready;
+        assert(launchCopy(v,true).active==3&&!std::strcmp(launchCopy(v,true).head,"Connecting stream"));
+    }
     publishedCloud.state=CloudState::failed;
     assert(current()==Screen::cleanupFailed);
     press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_TRIANGLE);

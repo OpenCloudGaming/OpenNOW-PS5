@@ -22,13 +22,56 @@ void opennow_network_result(const char* operation,int result,int error) {
     opennow_network_note(line);
 }
 
+void opennow_classic_note(const char* message);
+// Classic stream: decoder notes are mirrored into classic-stream.log ("MEDIA ..."), with their
+// own budget, so the stream log alone explains a decoder failure.
+static int media_mirror;
+static unsigned media_mirrored;
+void opennow_media_mirror_classic(int enabled) {__atomic_store_n(&media_mirror,enabled,__ATOMIC_RELAXED);}
+
 // Whitelisted media counters/SDP codec lines only, never ICE credentials or payloads.
 void opennow_media_note(const char* message) {
     static unsigned count;
+    if (message&&__atomic_load_n(&media_mirror,__ATOMIC_RELAXED)&&__atomic_fetch_add(&media_mirrored,1,__ATOMIC_RELAXED)<40) {
+        char line[400];snprintf(line,sizeof(line),"MEDIA %.390s",message);opennow_classic_note(line);
+    }
     if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=160) return;
     int fd=sceKernelOpen(opennow_storage_file("media.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
     if(fd<0)return;
     sceKernelWrite(fd,message,strnlen(message,384));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);
+}
+
+// Classic stream log (classic-stream.log, one session per file): granted profile, status codes,
+// server connection descriptors, 5 s statistics and key events. Never session IDs, tokens,
+// keys, ICE credentials, request bodies or query strings (classic_probe.cpp filters them).
+// Detail lines share a 400-line budget and "CLASSIC-PROBE" stage lines a 200-line one; the end
+// lines (stream end, result, release, quit, fallback) have their own budget, so a long session
+// can never hide how it ended.
+static unsigned classic_count,classic_priority,classic_final;
+static int classic_final_line(const char* m) {
+    static const char* const prefixes[]={"CLASSIC-PROBE result","CLASSIC-PROBE release","CLASSIC-PROBE stream end","CLASSIC-PROBE stream result",
+        "CLASSIC-PROBE stream stop","CLASSIC-PROBE stream user quit","CLASSIC-PROBE stream server ended","CLASSIC-PROBE stream input released",
+        "CLASSIC-PROBE stream frames=","CLASSIC-PROBE stream fec","CLASSIC-PROBE stream recovery gaps","CLASSIC-PROBE stream audio packets=",
+        "CLASSIC-PROBE stream input ready=","CLASSIC-PROBE stream control sctp","CLASSIC-STREAM session","CLASSIC-STREAM fallback",
+        "CLASSIC-STREAM udp closed","CLASSIC-PROBE cancelled","CLASSIC-HDR result","CLASSIC-HDR on screen","CLASSIC-HDR attempt"};
+    for(unsigned i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);++i)if(!strncmp(m,prefixes[i],strlen(prefixes[i])))return 1;
+    return 0;
+}
+// A new classic launch starts a fresh log (the previous one is replaced) with fresh budgets.
+void opennow_classic_log_begin(void) {
+    __atomic_store_n(&classic_count,0,__ATOMIC_RELAXED);__atomic_store_n(&classic_priority,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&classic_final,0,__ATOMIC_RELAXED);__atomic_store_n(&media_mirrored,0,__ATOMIC_RELAXED);
+    int fd=sceKernelOpen(opennow_storage_file("classic-stream.log"),O_WRONLY|O_CREAT|O_TRUNC,0644);
+    if(fd>=0)sceKernelClose(fd);
+}
+void opennow_classic_note(const char* message) {
+    if(!message)return;
+    if(classic_final_line(message)){if(__atomic_fetch_add(&classic_final,1,__ATOMIC_RELAXED)>=64)return;}
+    else if(!strncmp(message,"CLASSIC-PROBE",13)){if(__atomic_fetch_add(&classic_priority,1,__ATOMIC_RELAXED)>=200)return;}
+    else if(__atomic_fetch_add(&classic_count,1,__ATOMIC_RELAXED)>=400) return;
+    int fd=sceKernelOpen(opennow_storage_file("classic-stream.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
+    if(fd<0)return;
+    sceKernelWrite(fd,message,strnlen(message,512));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);
 }
 
 // SPS contains codec configuration, dimensions and color metadata only.

@@ -40,6 +40,9 @@ struct Inputs {
     bool streaming, sessionOwned, streamFailed, searchOpen, detailOpen;
 };
 Screen screenFor(const Inputs&) noexcept;
+// Launch screen copy: the lit step (0 requested, 1 waiting for a rig, 2 setting up, 3 connecting) and its text.
+struct LaunchCopy {int active=0;const char* head="";const char* text="";};
+LaunchCopy launchCopy(const CloudView& session,bool connecting) noexcept;
 const CloudView& catalogFor(Section section,const CloudView& session,const CloudView& library) noexcept;
 unsigned settingsRows(SettingsPane pane) noexcept;
 
@@ -105,6 +108,6 @@ struct Model {
     const NetworkView* network=nullptr;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
-struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; };
+struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats=""; };
 void renderOverlay(ps5::demo::Canvas& canvas, const Overlay& overlay) noexcept;
 }

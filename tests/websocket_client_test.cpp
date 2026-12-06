@@ -19,6 +19,31 @@ int main(int argc, char** argv) {
     WebSocketClient client(argv[1]);
     client.set_custom_headers({"Origin: https://play.geforcenow.com",
         "Sec-WebSocket-Protocol: x-nv-sessionid.fixture-session"});
+    const bool large = !std::strcmp(argv[2], "large");
+    const bool tooLarge = !std::strcmp(argv[2], "too-large");
+    if (large)
+        client.set_max_incoming_message(1024 * 1024);
+    if (large || tooLarge) {
+        assert(client.connect());
+        std::vector<std::string> messages;
+        client.set_on_message([&](const std::string& message) { messages.push_back(message); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (messages.size() < 2 && client.is_connected() && std::chrono::steady_clock::now() < deadline) {
+            client.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (tooLarge) {
+            // Default limit unchanged for WebRTC signaling.
+            assert(messages.empty() && !client.is_connected());
+            assert(client.get_last_error() == "Incoming WebSocket frame is too large");
+            return 0;
+        }
+        assert(messages.size() == 2);
+        assert(messages[0] == std::string(200000, 'd'));
+        assert(messages[1] == std::string(50000, 'a') + std::string(50000, 'b') + std::string(50000, 'c'));
+        client.disconnect();
+        return 0;
+    }
     if (std::strcmp(argv[2], "success")) {
         assert(!client.connect());
         assert(client.get_last_error() == argv[2]);

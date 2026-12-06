@@ -205,7 +205,8 @@ bool initializeRuntime() noexcept {
  glViewport(0,0,width,height);ready=true;glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);swap();
  if(load==0){
   preflight(0,settingsFor(StreamProfile::native_1080),"1080-check.h264");
-  preflight(1,settingsFor(StreamProfile::native_4k120),"4k-check.h264");
+  auto h264=settingsFor(StreamProfile::native_4k120);h264.mode=VideoMode::h264Hardware;
+  preflight(1,h264,"4k-check.h264");
   auto sdr=settingsFor(StreamProfile::native_hdr120);sdr.mode=VideoMode::hevcMain10SdrHardware;
   preflight(2,sdr,"sdr-main10-check.hevc");
   preflight(3,settingsFor(StreamProfile::native_hdr120),"hdr-check.hevc");

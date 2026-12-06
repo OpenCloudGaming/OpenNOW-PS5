@@ -64,11 +64,12 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
         auto* next = curl_slist_append(headers,h);
         if (next) headers=next; else headersOk=false;
     };
-    append("Origin: https://play.geforcenow.com");
-    append("Referer: https://play.geforcenow.com/");
-    append("Accept: application/json, text/plain, */*");
     const auto* path=std::strchr(url+8,'/');
     const bool cloudmatch=cloud&&path&&std::strncmp(path,"/v2/",4)==0;
+    // Upstream's native client (reqwest) sends neither Origin nor Referer to CloudMatch.
+    const bool native=cloudmatch&&self.nativeIdentity_;
+    if(!native){append("Origin: https://play.geforcenow.com");append("Referer: https://play.geforcenow.com/");}
+    append(native?"Accept: */*":"Accept: application/json, text/plain, */*");
     const bool nettest=cloudmatch&&std::strncmp(path,"/v2/nettestsession",18)==0;
     append(cloudmatch&&!nettest?"Content-Type: text/plain":cloud?"Content-Type: application/json":"Content-Type: application/x-www-form-urlencoded; charset=UTF-8");
     char authorization[16512]{};
@@ -78,10 +79,10 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     if (cloud) {
         // Since 2026-10-27 CloudMatch only assigns a WebRTC streamer (and sends an SDP offer) to a browser identity.
         append("nv-client-id: ec7e38d4-03af-4b58-b131-cfb0495903ab");
-        if(cloudmatch){append("nv-client-type: BROWSER");append("nv-client-streamer: WEBRTC");append("nv-client-version: 2.0.89.154");append("nv-browser-type: CHROME");}
+        if(cloudmatch&&!native){append("nv-client-type: BROWSER");append("nv-client-streamer: WEBRTC");append("nv-client-version: 2.0.89.154");append("nv-browser-type: CHROME");}
         else {append("nv-client-type: NATIVE");append("nv-client-streamer: NVIDIA-CLASSIC");append("nv-client-version: 2.0.87.131");}
         append("nv-device-os: WINDOWS");append("nv-device-type: DESKTOP");append("nv-device-make: UNKNOWN");append("nv-device-model: UNKNOWN");
-        if(!cloudmatch){char identity[128];std::snprintf(identity,sizeof(identity),"x-nv-client-identity: %s",nativeAgent);append(identity);}
+        if(!cloudmatch||native){char identity[128];std::snprintf(identity,sizeof(identity),"x-nv-client-identity: %s",nativeAgent);append(identity);}
         if(device){char id[256];std::snprintf(id,sizeof(id),"x-device-id: %s",device);append(id);}
     }
     if (device && !cloud) {
@@ -94,7 +95,7 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     }
     curl_easy_setopt(easy,CURLOPT_ERRORBUFFER,self.error_);
     curl_easy_setopt(easy,CURLOPT_URL,url);
-    curl_easy_setopt(easy,CURLOPT_USERAGENT,cloudmatch?browserAgent:cloud?nativeAgent:"Mozilla/5.0 (X11; Linux x86_64; Steam Deck) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
+    curl_easy_setopt(easy,CURLOPT_USERAGENT,cloudmatch&&!native?browserAgent:cloud?nativeAgent:"Mozilla/5.0 (X11; Linux x86_64; Steam Deck) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
     curl_easy_setopt(easy,CURLOPT_HTTPHEADER,headers);
     curl_easy_setopt(easy,CURLOPT_FOLLOWLOCATION,0L);
     curl_easy_setopt(easy,CURLOPT_PROXY,"");
@@ -141,5 +142,12 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     for (auto* h=headers; h; h=h->next) if (h->data) secureErase(h->data,std::strlen(h->data));
     curl_slist_free_all(headers); secureErase(authorization,sizeof(authorization));
     return {status,self.buffer_,self.size_,result == CURLE_OK ? nullptr : (self.error_[0] ? self.error_ : curl_easy_strerror(result)),roundTripMs};
+}
+Response Http::requestNative(void* ptr,const char* method,const char* url,const char* body,const char* bearer,const char* device) noexcept {
+    auto& self=*static_cast<Http*>(ptr);
+    self.nativeIdentity_=true;
+    const auto response=request(ptr,method,url,body,bearer,device);
+    self.nativeIdentity_=false;
+    return response;
 }
 }

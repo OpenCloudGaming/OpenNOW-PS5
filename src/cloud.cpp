@@ -61,6 +61,27 @@ bool hasPersistence(const cJSON* features) {
     const cJSON* feature;cJSON_ArrayForEach(feature,features)if(featureEnabled(feature))return true;
     return false;
 }
+bool containsInsensitive(const char* text,const char* needle); // needle upper case
+bool truthy(const cJSON* value) {
+    if(cJSON_IsBool(value))return cJSON_IsTrue(value);
+    if(cJSON_IsNumber(value))return value->valuedouble!=0;
+    if(cJSON_IsArray(value))return cJSON_GetArraySize(value)>0;
+    const char* text=cJSON_IsString(value)?value->valuestring:"";
+    return *text&&!containsInsensitive(text,"FALSE")&&std::strcmp(text,"0")&&!containsInsensitive(text,"DISABLED")&&!containsInsensitive(text,"NONE");
+}
+// Diagnostics only: does the catalog variant advertise anything HDR (key containing "HDR")?
+void catalogHdr(const cJSON* features,Game& game) {
+    const cJSON* list=features;
+    const auto visit=[&](const cJSON* feature){
+        if(game.catalogFeatures<255)++game.catalogFeatures;
+        const char* key=str(feature,"key");
+        if(game.catalogHdr>=0||!containsInsensitive(key,"HDR"))return;
+        game.catalogHdr=truthy(obj(feature,"value"))||truthy(obj(feature,"values"))?1:0;
+        std::snprintf(game.catalogHdrKey,sizeof(game.catalogHdrKey),"%s",key);
+    };
+    if(cJSON_IsObject(list))visit(list);
+    else if(cJSON_IsArray(list)){const cJSON* feature;cJSON_ArrayForEach(feature,list)visit(feature);}
+}
 bool newSubSession(char (&out)[37]) {
     unsigned char bytes[16];if(!randomBytes(bytes,sizeof(bytes)))return false;
     bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
@@ -313,7 +334,7 @@ bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capa
             auto& game=parsed.games[parsed.count];
             if(!safeId(str(variant,"id"))||!copy(game.id,str(variant,"id"))||!copy(game.title,str(app,"title"))||!copy(game.store,str(variant,"appStore")))return false;
             if(!*game.title||!*game.store){game=Game{};continue;}
-            copy(game.art,art);copy(game.hero,hero);game.owned=owned;game.supportsPersistence=hasPersistence(obj(obj(variant,"gfn"),"features"));
+            copy(game.art,art);copy(game.hero,hero);game.owned=owned;game.supportsPersistence=hasPersistence(obj(obj(variant,"gfn"),"features"));catalogHdr(obj(obj(variant,"gfn"),"features"),game);
             ++parsed.count;
         }
     }
@@ -610,6 +631,21 @@ void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint6
     view_.state=CloudState::starting;
     auto r=request_(context_,"POST",url,body,jwt,device);cJSON_free(body);parseSession(r);nextPoll_=now+3;
     if(!*session_.id&&(r.error||(r.status>=200&&r.status<300)||r.status==408||r.status==425||r.status==429||r.status>=500))recoveryBlocked_=true;
+}
+bool Cloud::allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept {
+    allocationError_[0]=0;
+    if(!out||!capacity){copy(allocationError_,"No room for the allocation origin");return false;}
+    *out=0;
+    // Discovery and region resolution write their failure into the view they are given: keep the
+    // catalog view intact so the WebRTC fallback (launchEntry) can still start from it.
+    const CloudState state=view_.state;char message[sizeof(view_.message)];std::memcpy(message,view_.message,sizeof(message));
+    if(!allocationEndpoint(jwt,device,view_)) {
+        copy(allocationError_,view_.message);
+        view_.state=state;std::memcpy(view_.message,message,sizeof(message));
+        return false;
+    }
+    if(!put(out,capacity,allocationBase_)){*out=0;copy(allocationError_,"Allocation origin too long");return false;}
+    return true;
 }
 bool Cloud::controlEndpoint(const cJSON* session,char* out,std::size_t capacity) noexcept {
     char learned[512];if(!controlOrigin(session,learned,sizeof(learned)))return true;

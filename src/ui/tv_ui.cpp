@@ -946,7 +946,7 @@ void streamPane(Canvas& c, const Model& m) {
     char text[96],name[48];
     for(unsigned i=0;i<static_cast<unsigned>(StreamRow::count);++i) {
         const auto row=static_cast<StreamRow>(i);
-        const float h=80, y=rowsTop+i*(h+4), cy=y+h/2, rx=rowsX+rowsW-22;
+        const float h=74, y=rowsTop+i*(h+4), cy=y+h/2, rx=rowsX+rowsW-22;
         const bool focused=m.settingsContent&&m.settingsRow==i;
         rowFrame(c,m,rowsX,y,rowsW,h,focused);
         const char* head="";const char* sub="";Color subColor=muted;
@@ -1005,6 +1005,14 @@ void streamPane(Canvas& c, const Model& m) {
             if(d.tenBit()&&!m.caps.hevcHdr)subColor=yellow;
             const Option o[]={{"Off",!d.hdr(),d.tenBit()&&!m.caps.hevcSdr},{"On",d.hdr(),!d.tenBit()||!m.caps.hevcHdr}};
             segments(c,m,2,rx,cy,o,2);
+            break;
+        }
+        case StreamRow::engine: {
+            head="Streaming engine";
+            sub=d.engine==StreamEngine::classic?"Classic NVST only (HEVC up to 4K120)":
+                d.engine==StreamEngine::webrtc?"Browser-style WebRTC only":"Classic first, WebRTC if it can\xE2\x80\x99t start";
+            const Option o[]={{"Auto",d.engine==StreamEngine::automatic,false},{"Classic",d.engine==StreamEngine::classic,false},{"WebRTC",d.engine==StreamEngine::webrtc,false}};
+            segments(c,m,3,rx,cy,o,3);
             break;
         }
         case StreamRow::reset:
@@ -1632,6 +1640,22 @@ void stageLine(Canvas& c, const Model& m, float cy, int number, const char* text
     label(c,Face::black,21,178,two?cy-10:cy,text,state==0?muted:face);
     if(two)label(c,Face::semibold,15,178,cy+15,sub,muted);
 }
+}
+LaunchCopy launchCopy(const CloudView& cv,bool connecting) noexcept {
+    const bool queued=cv.state==CloudState::queued;
+    const bool queue=queued&&cv.queuePosition>=0, setup=queued&&!queue&&cv.setupStep>=0;
+    // Setup step 1 is "waiting for an available rig" (Cloud::poll's own message) even without a position.
+    const bool waiting=queued&&!queue&&cv.setupStep==1;
+    LaunchCopy copy;
+    copy.active=connecting?3:queue||waiting?1:queued?2:0;
+    copy.head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":waiting?"Waiting for a rig":setup?"Preparing your game":queued?"Almost ready":"Starting your session";
+    copy.text=connecting?"Your cloud rig is ready. The picture appears as soon as the first video frame arrives.":
+        queue?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself, so you can put the controller down.":
+        waiting?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself.":
+        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":"Asking NVIDIA for a cloud session. This usually takes a few seconds.";
+    return copy;
+}
+namespace {
 void progress(Canvas& c, const Model& m) {
     const auto& cv=m.session;
     const bool connecting=m.screen==Screen::connecting, queued=cv.state==CloudState::queued;
@@ -1643,10 +1667,7 @@ void progress(Canvas& c, const Model& m) {
     const Color tone=queue?yellow:accent;
     statusPill(c,1800,93,connecting?"CONNECTING":queue?"IN QUEUE":queued?"PREPARING":"STARTING",tone);
     eyebrow(c,120,223,connecting?"Connecting your stream":"Starting your session",tone,16);
-    const char* head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":setup?"Preparing your game":queued?"Almost ready":"Starting your session";
-    const char* text=connecting?"Your cloud rig is ready. The picture appears as soon as the first video frame arrives.":
-        queue?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself, so you can put the controller down.":
-        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":"Asking NVIDIA for a cloud session. This usually takes a few seconds.";
+    const auto copy=launchCopy(cv,connecting);const char* head=copy.head;const char* text=copy.text;
     const bool dial=queue||setup;
     fitted(c,Face::black,80,120,293,head,dial?1060:1680,face,-0.02f);
     drawWrapped(c,Face::semibold,22,120,356,33,text,860,3,muted);
@@ -1656,7 +1677,7 @@ void progress(Canvas& c, const Model& m) {
             *m.network->server?m.network->server:*m.network->endpoint?m.network->endpoint:"Waiting for NVIDIA");
         fitted(c,Face::mono,16,120,485,server,1000,muted);
     }
-    const int active=connecting?3:queue?1:queued?2:0;
+    const int active=copy.active;
     const float rail=follow(m,motionKey(railAnim),static_cast<float>(active),12,0.002f);
     for(int i=0;i<3;++i) {
         const float top=663+i*66.0f+22, length=66-44;
@@ -1816,10 +1837,17 @@ void renderOverlay(Canvas& c, const Overlay& o) noexcept {
     } else items[count++]={Glyph::circle,o.launcher?"Back to mouse":"Close"};
     items[count++]=o.launcher?Hint{Glyph::options,"Exit",Glyph::r3}:Hint{Glyph::options,"Close",Glyph::triangle};
     hintRow(c,items,count,x+w-28-hintRowWidth(items,count),cy);
+    float below=y+h+12;
     if(o.server&&*o.server) {
-        c.roundRect(x,y+h+12,680,44,22,shell);
+        c.roundRect(x,below,680,44,22,shell);
         char text[192];std::snprintf(text,sizeof(text),"Server: %s",o.server);
-        fitted(c,Face::mono,15,x+22,y+h+34,text,636,muted);
+        fitted(c,Face::mono,15,x+22,below+22,text,636,muted);
+        below+=56;
+    }
+    // Stream statistics (resolution, codec, received/decoded/shown fps, bitrate, losses).
+    if(o.stats&&*o.stats&&!k.open) {
+        c.roundRect(x,below,w,44,22,shell);
+        fitted(c,Face::mono,15,x+22,below+22,o.stats,w-44,muted);
     }
     if(!k.open)return;
     const float ph=500, py=1080-40-ph;

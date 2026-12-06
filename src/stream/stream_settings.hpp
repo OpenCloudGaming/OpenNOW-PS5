@@ -11,6 +11,9 @@ enum class VideoCodec { h264, hevc };
 enum class VideoMode { h264Software, h264Hardware, hevcMain10SdrHardware, hevcMain10HdrHardware };
 enum class QualityMode { original, adaptive, clarity };
 enum class NetworkPolicy { adaptive, fixed };
+// Transport. automatic: the classic NVST streamer first (native identity, HEVC Main10 up to
+// 4K120), WebRTC when it fails before the first frame. classic / webrtc: that one only.
+enum class StreamEngine { automatic, classic, webrtc };
 struct StreamSettings {
  int width=1920,height=1080,fps=30,bitrate_kbps=25000;
  VideoMode mode=VideoMode::h264Software;
@@ -22,6 +25,7 @@ struct StreamSettings {
  bool persist_game_settings=true;
  // Swaps Cross and Circle in games only; menus keep their bindings. Applied live from the saved defaults.
  bool swap_cross_circle=false;
+ StreamEngine engine=StreamEngine::automatic;
  VideoCodec codec() const noexcept {return tenBit()?VideoCodec::hevc:VideoCodec::h264;}
  bool hardware() const noexcept {return mode!=VideoMode::h264Software;}
  bool hdr() const noexcept {return mode==VideoMode::hevcMain10HdrHardware;}
@@ -29,7 +33,7 @@ struct StreamSettings {
  bool operator==(const StreamSettings&) const = default;
 };
 static_assert(std::is_trivially_copyable_v<StreamSettings> && std::is_standard_layout_v<StreamSettings>);
-enum class SettingsError { none, mode, quality, network, dimensions, fps, bitrate, audio, controller, mouse };
+enum class SettingsError { none, mode, quality, network, dimensions, fps, bitrate, audio, controller, mouse, engine };
 inline SettingsError validateSettings(const StreamSettings& settings) noexcept {
  if(settings.mode<VideoMode::h264Software||settings.mode>VideoMode::hevcMain10HdrHardware)return SettingsError::mode;
  if(settings.quality<QualityMode::original||settings.quality>QualityMode::clarity)return SettingsError::quality;
@@ -44,6 +48,7 @@ inline SettingsError validateSettings(const StreamSettings& settings) noexcept {
     settings.controller_right_deadzone<0||settings.controller_right_deadzone>50||
     settings.vibration_intensity<0||settings.vibration_intensity>100)return SettingsError::controller;
  if(settings.mouse_sensitivity<10||settings.mouse_sensitivity>300)return SettingsError::mouse;
+ if(settings.engine<StreamEngine::automatic||settings.engine>StreamEngine::webrtc)return SettingsError::engine;
  return SettingsError::none;
 }
 inline StreamSettings settingsFor(StreamProfile profile) {
@@ -51,8 +56,8 @@ inline StreamSettings settingsFor(StreamProfile profile) {
  case StreamProfile::native_hdr120: return {3840,2160,120,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_hdr90: return {3840,2160,90,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_hdr60: return {3840,2160,60,100000,VideoMode::hevcMain10HdrHardware,QualityMode::original,NetworkPolicy::fixed};
- case StreamProfile::native_4k120: return {3840,2160,120,100000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
- case StreamProfile::native_4k90: return {3840,2160,90,100000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
+ case StreamProfile::native_4k120: return {3840,2160,120,100000,VideoMode::hevcMain10SdrHardware,QualityMode::original,NetworkPolicy::fixed};
+ case StreamProfile::native_4k90: return {3840,2160,90,100000,VideoMode::hevcMain10SdrHardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::native_1080: return {1920,1080,60,75000,VideoMode::h264Hardware,QualityMode::original,NetworkPolicy::fixed};
  case StreamProfile::smooth: return {1280,720,60,20000};
  case StreamProfile::experimental: return {1920,1080,60,75000};
@@ -79,8 +84,8 @@ inline const char* profileLabel(StreamProfile profile) {
  case StreamProfile::native_hdr120: return "4K120 HDR / HEVC / 100 MBPS";
  case StreamProfile::native_hdr90: return "4K90 HDR / HEVC / 100 MBPS";
  case StreamProfile::native_hdr60: return "4K60 HDR / HEVC / 100 MBPS";
- case StreamProfile::native_4k120: return "4K120 SDR / HARDWARE / 100 MBPS";
- case StreamProfile::native_4k90: return "4K90 SDR / HARDWARE / 100 MBPS";
+ case StreamProfile::native_4k120: return "4K120 SDR / HEVC / 100 MBPS";
+ case StreamProfile::native_4k90: return "4K90 SDR / HEVC / 100 MBPS";
  case StreamProfile::native_1080: return "1080P60 SDR / HARDWARE / 75 MBPS";
  case StreamProfile::smooth: return "SMOOTH 720P60 SDR / 20 MBPS";
  case StreamProfile::experimental: return "EXPERIMENTAL 1080P60 SDR / 75 MBPS";

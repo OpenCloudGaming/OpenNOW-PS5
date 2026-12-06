@@ -96,11 +96,20 @@ Bytes version5(const settingsFile::Saved& saved) {
     return bytes;
 }
 
-Bytes current(const settingsFile::Saved& saved) {
+Bytes version6(const settingsFile::Saved& saved) {
     auto bytes=version5(saved);
     bytes.resize(68+regionNameSize);
     set32(bytes,4,6);
     append32(bytes,saved.settings.swap_cross_circle?1U:0U);
+    append32(bytes,0);sign(bytes);
+    return bytes;
+}
+
+Bytes current(const settingsFile::Saved& saved) {
+    auto bytes=version6(saved);
+    bytes.resize(200);
+    set32(bytes,4,7);
+    append32(bytes,static_cast<std::uint32_t>(saved.settings.engine));
     append32(bytes,0);sign(bytes);
     return bytes;
 }
@@ -124,7 +133,7 @@ void assertRoundtrip(const std::string& path,const settingsFile::Saved& expected
     assert(saved.hasSettings==expected.hasSettings&&saved.settings==expected.settings&&saved.artworkCache==expected.artworkCache);
     assert(!std::strcmp(saved.region,expected.region));
     struct stat info{};
-    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==204);
+    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==208);
     assert(::lstat((path+".tmp").c_str(),&info)==-1&&errno==ENOENT);
 }
 }
@@ -167,7 +176,11 @@ int main() {
         writeRaw(path,bytes);
         saved.settings.audio_mode=audio::Mode::surround71;
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
-        assert(saved.hasSettings&&saved.settings==settingsFor(static_cast<StreamProfile>(profile))&&saved.artworkCache);
+        auto expected=settingsFor(static_cast<StreamProfile>(profile));
+        // v1 4K SDR presets keep the codec they had when saved (H.264 hardware), new selections are HEVC.
+        const bool legacy4k=profile==static_cast<std::uint32_t>(StreamProfile::native_4k120)||profile==static_cast<std::uint32_t>(StreamProfile::native_4k90);
+        if(legacy4k){assert(expected.mode==VideoMode::hevcMain10SdrHardware);expected.mode=VideoMode::h264Hardware;}
+        assert(saved.hasSettings&&saved.settings==expected&&saved.artworkCache);
         assert(saved.settings.audio_mode==audio::Mode::stereo);
         assert(readRaw(path)==bytes);
         assertRoundtrip(path,saved);
@@ -227,8 +240,9 @@ int main() {
     const auto v3=version3(custom);
     const auto v4=version4(custom);
     const auto v5=version5(custom);
-    const auto v6=current(custom);
-    for(const auto& bytes:{v2,v3,v4,v5}) {
+    const auto v6=version6(custom);
+    const auto v7=current(custom);
+    for(const auto& bytes:{v2,v3,v4,v5,v6}) {
         writeRaw(path,bytes);
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
         assert(saved.settings==custom.settings);
@@ -249,14 +263,23 @@ int main() {
                     {48,0xffffffffU},{52,0xffffffffU},{56,0xffffffffU},{60,0xffffffffU},{64,0xffffffffU}}) {
         auto bytes=v4;set32(bytes,field.first,field.second);sign(bytes);assertCorrupt(path,bytes);
     }
-    for(std::uint32_t swap:{2U,0xffffffffU}){auto bytes=v6;set32(bytes,196,swap);sign(bytes);assertCorrupt(path,bytes);}
+    for(std::uint32_t swap:{2U,0xffffffffU}){auto bytes=v7;set32(bytes,196,swap);sign(bytes);assertCorrupt(path,bytes);}
+    for(auto engine:{StreamEngine::automatic,StreamEngine::classic,StreamEngine::webrtc}){auto tuned=custom;tuned.settings.engine=engine;assertRoundtrip(path,tuned);}
+    for(std::uint32_t engine:{3U,0xffffffffU}){auto bytes=v7;set32(bytes,200,engine);sign(bytes);assertCorrupt(path,bytes);}
     {
-        // Older records never swap; a v6 record keeps the choice.
+        // Records before v7 have no engine: Auto.
+        auto webrtc=custom;webrtc.settings.engine=StreamEngine::webrtc;
+        writeRaw(path,version6(webrtc));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.engine==StreamEngine::automatic);
+        writeRaw(path,current(webrtc));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.engine==StreamEngine::webrtc);
+    }
+    {
+        // Older records never swap; v6 and later keep the choice.
         auto swapped=custom;swapped.settings.swap_cross_circle=true;
         writeRaw(path,version5(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&!saved.settings.swap_cross_circle);
+        writeRaw(path,version6(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
         writeRaw(path,current(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
     }
-    for(const auto& valid:{v1,v2,v3,v4,v5,v6}) {
+    for(const auto& valid:{v1,v2,v3,v4,v5,v6,v7}) {
 #ifdef __linux__
         drainNotifications();
 #endif
@@ -276,13 +299,13 @@ int main() {
         bytes[0]='X';
         sign(bytes);
         assertCorrupt(path,bytes);
-        for(auto version:{0U,7U,0xffffffffU}) {
+        for(auto version:{0U,8U,0xffffffffU}) {
             bytes=valid;
             set32(bytes,4,version);
             sign(bytes);
             assertCorrupt(path,bytes);
         }
-        for(auto version:{1U,2U,3U,4U,5U,6U}) {
+        for(auto version:{1U,2U,3U,4U,5U,6U,7U}) {
             if(version==valid[4])continue;
             bytes=valid;
             set32(bytes,4,version);
