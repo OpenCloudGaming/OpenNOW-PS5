@@ -793,6 +793,8 @@ std::vector<std::uint64_t> FrameAssembler::missing(std::map<std::uint32_t,Pendin
     std::uint64_t lo=*f.low,hi=*f.high;
     if(!f.sharded&&f.start)lo=f.first;
     else if(previousHigh_&&*previousHigh_<*f.low&&*f.low-*previousHigh_<=reach)lo=*previousHigh_+1;
+    // Known block coordinates reach the leading data shards even without a previous frame.
+    if(f.sharded)for(const auto& [index,block]:f.blocks)if(block.base&&*block.base<lo)lo=*block.base;
     if(!f.sharded&&f.end)hi=f.last;
     else if(nextLow&&*nextLow>*f.high&&*nextLow-*f.high<=reach)hi=*nextLow-1;
     if(hi<lo||hi-lo>4*reach)return out;
@@ -812,6 +814,19 @@ std::vector<std::uint64_t> FrameAssembler::missing(std::map<std::uint32_t,Pendin
     }
     return out;
 }
+std::optional<std::uint64_t> FrameAssembler::spanEnd(const Pending& f) {
+    auto end=f.high;
+    if(f.sharded)for(const auto& [index,block]:f.blocks)if(block.base&&!block.shards.empty()) {
+        const std::uint64_t last=*block.base+block.shards.size()+block.parity-1;
+        if(!end||last>*end)end=last;
+    }
+    return end;
+}
+void FrameAssembler::left(const Pending& f) {
+    // Parity of this frame that arrives later is stale: a following frame must not ask for it.
+    const auto end=spanEnd(f);
+    if(end&&(!previousHigh_||*end>*previousHigh_))previousHigh_=end;
+}
 void FrameAssembler::drop(std::map<std::uint32_t,Pending>::iterator it,bool expired) {
     auto& f=it->second;
     if(f.heldSince) {
@@ -819,7 +834,7 @@ void FrameAssembler::drop(std::map<std::uint32_t,Pending>::iterator it,bool expi
         if(f.nackAttempts)outcomes_.push_back({it->first,false,now_-*f.heldSince,f.requested,f.retransmitted});
     }
     ++dropped;
-    if(f.high&&(!previousHigh_||*f.high>*previousHigh_))previousHigh_=f.high;
+    left(f);
     if(!lastEmitted_||static_cast<std::int32_t>(it->first-*lastEmitted_)>0)lastEmitted_=it->first;
     pending_.erase(it);
 }
@@ -940,7 +955,7 @@ bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
     Frame frame;frame.index=frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
     if(f.sharded){for(auto& [index,block]:f.blocks)for(auto& shard:block.shards)frame.bytes.insert(frame.bytes.end(),shard.begin(),shard.end());}
     else for(auto s=f.bySequence.lower_bound(f.first);s!=f.bySequence.end()&&s->first<=f.last;++s)frame.bytes.insert(frame.bytes.end(),s->second.begin(),s->second.end());
-    if(f.high&&(!previousHigh_||*f.high>*previousHigh_))previousHigh_=f.high;
+    left(f);
     pending_.erase(it);
     lastEmitted_=frameIndex;
     if(!stripFrameHeader(frame.bytes,frame.frameType)){++malformed;return false;}

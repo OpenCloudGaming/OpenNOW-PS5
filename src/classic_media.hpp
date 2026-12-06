@@ -208,6 +208,10 @@ private:
     void seen(Pending& f,std::uint64_t sequence);
     std::vector<std::uint64_t> missing(std::map<std::uint32_t,Pending>::iterator head,std::size_t maxPackets) const;
     void drop(std::map<std::uint32_t,Pending>::iterator it,bool expired);
+    // The frame's last RTP sequence as far as known: its highest seen, or the end of a block's
+    // declared span (data then parity) when parity still to come lies beyond it.
+    static std::optional<std::uint64_t> spanEnd(const Pending& f);
+    void left(const Pending& f);
     // Moves every frame that may go out (in frame order) to ready_; applies the hold.
     void drain();
     bool emit(std::uint32_t frameIndex,Frame& out);

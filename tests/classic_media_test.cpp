@@ -286,6 +286,23 @@ int main() {
             assert(r.frame==7&&r.sequences==(std::vector<std::uint64_t>{201,203,204,205}));
             assert(a.nackDue(10,0,3,2).sequences==(std::vector<std::uint64_t>{201,203})); // packet cap
         }
+        {   // Frame 13 (500/501 data + 502 parity) completes before its parity; frame 14 loses block 0
+            // (503/504 + 505) and gets 507 of block 1 (506/507 + 508); frame 15 starts at 509.
+            // The range starts after 13's declared parity, not after its last data shard.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(500,13,0x05,0,0,0,2,20)),500,h0.data(),h0.size(),f));
+            assert(a.push(parseNv(nv(501,13,0x03,0,0,1,2,20)),501,h1.data(),h1.size(),f)&&f.index==13);
+            assert(!a.push(parseNv(nv(507,14,0x03,1,1,1,2,20)),507,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(509,15,0x07,0,0,0,1,20)),509,whole.data(),whole.size(),f));
+            assert(a.nackDue(0,0,3).sequences==(std::vector<std::uint64_t>{503,504,505,506}));
+        }
+        {   // Block 0's coordinates bound the frame even when the previous frame left no span:
+            // frame 16 gets 601 (shard 1 of 600/601 + 602) only; frame 17 starts at 603.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(601,16,0x03,0,0,1,2,20)),601,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(603,17,0x07,0,0,0,1,20)),603,whole.data(),whole.size(),f));
+            assert(a.nackDue(0,0,3).sequences==std::vector<std::uint64_t>{600});
+        }
         {   // Unsharded frame 9 (300 start .. 303 end) misses 301; frame 10 (304) completes.
             FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
             assert(!a.push(parseNv(nv(300,9,0x05,0,0,0,0,0)),300,h0.data(),h0.size(),f));
