@@ -2,6 +2,7 @@
 // Minimal SCTP + DCEP (classic_sctp) against itself: server-initiated association (the NVST
 // seat sends INIT first), client-initiated fallback, fragmentation, loss + retransmission,
 // SACK gap blocks, FORWARD-TSN and the six NVST channels.
+#include <algorithm>
 #include "classic_sctp.hpp"
 #include <cassert>
 #include <cstdio>
@@ -197,6 +198,52 @@ int main() {
         assert(client.inbox.size()==4&&client.inbox.back().data.size()==3000&&client.retainedBytes()==0&&cumulative()==tsn-1);
         whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
         assert(client.inbox.size()==5&&cumulative()==tsn-1);
+        // Repeated BEGIN without END: each BEGIN ends the incomplete message before it, so only
+        // the latest is held; its END delivers just that one.
+        for(int i=0;i<300;++i) {
+            const auto p=dataChunk(tsn++,2,1000);out.clear();client.input(p.data(),p.size(),0,out);
+            assert(client.retainedBytes()==1000&&cumulative()==tsn-1);
+        }
+        auto end=dataChunk(tsn++,1,1000);out.clear();client.input(end.data(),end.size(),0,out);
+        assert(client.inbox.size()==6&&client.inbox.back().data.size()==2000&&client.retainedBytes()==0);
+        // A whole message right after an incomplete one, in either arrival order: the incomplete
+        // one is dropped, the whole one delivered.
+        first=dataChunk(tsn,2,1000);whole=dataChunk(tsn+1,3,8);
+        out.clear();client.input(first.data(),first.size(),0,out);out.clear();client.input(whole.data(),whole.size(),0,out);
+        assert(client.inbox.size()==7&&client.retainedBytes()==0);
+        tsn+=2;first=dataChunk(tsn,2,1000);whole=dataChunk(tsn+1,3,8);
+        out.clear();client.input(whole.data(),whole.size(),0,out);out.clear();client.input(first.data(),first.size(),0,out);
+        assert(client.inbox.size()==8&&client.retainedBytes()==0&&cumulative()==tsn+1);
+        tsn+=2;
+        // Any flags, streams and arrival order within a few TSNs: what is held never passes the
+        // 256 KiB window.
+        std::uint32_t seed=12345;auto rnd=[&]{seed=seed*1103515245u+12345u;return seed>>16;};
+        auto chunkOn=[&](std::uint32_t t,std::uint8_t flags,std::uint16_t sid){
+            auto p=dataChunk(t,flags,1000);p[20]=static_cast<std::uint8_t>(sid>>8);p[21]=static_cast<std::uint8_t>(sid);seal(p);return p;
+        };
+        std::size_t peak=0;
+        for(int block=0;block<2000;++block) {
+            std::uint32_t order[8];for(std::uint32_t i=0;i<8;++i)order[i]=i;
+            for(int i=7;i>0;--i){const auto j=rnd()%(i+1);std::swap(order[i],order[j]);}
+            std::uint8_t flags[8];std::uint16_t sids[8];
+            for(int i=0;i<8;++i){const auto r=rnd()%16;flags[i]=r<10?0:r<13?2:r<15?1:3;sids[i]=rnd()%8?1:2;}
+            for(const auto i:order) {
+                const auto p=chunkOn(tsn+i,flags[i],sids[i]);out.clear();client.input(p.data(),p.size(),0,out);
+                peak=std::max(peak,client.retainedBytes());assert(client.retainedBytes()<=256*1024);
+            }
+            // Out-of-order data refused past the window is retransmitted by the peer, as here.
+            for(std::uint32_t i=0;i<8&&cumulative()!=tsn+7;++i) {
+                const auto p=chunkOn(tsn+i,flags[i],sids[i]);out.clear();client.input(p.data(),p.size(),0,out);
+                assert(client.retainedBytes()<=256*1024);
+            }
+            tsn+=8;assert(cumulative()==tsn-1);
+        }
+        // Mostly middle fragments: long chains still meet the maxMessage drop.
+        for(int i=0;i<600;++i) {
+            const auto r=rnd()%64;const auto p=chunkOn(tsn++,r==0?2:r==1?1:0,1);out.clear();client.input(p.data(),p.size(),0,out);
+            peak=std::max(peak,client.retainedBytes());assert(client.retainedBytes()<=256*1024);
+        }
+        assert(peak>0&&cumulative()==tsn-1);
     }
     std::puts("classic sctp tests passed");
 }

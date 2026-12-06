@@ -199,9 +199,10 @@ void Association::data(const std::uint8_t* c,std::size_t len) {
             drainDiscard();return;
         }
     }
-    // Receive budget: acknowledged data is never evicted. Out-of-order DATA past the window is
-    // not recorded (no SACK, the peer retransmits it); the next in-order TSN is always taken so
-    // reassembly cannot stall behind a full window (a chain past maxMessage is dropped in deliver).
+    // Receive budget: out-of-order DATA past the window is not recorded (no SACK, the peer
+    // retransmits it); the next in-order TSN is always taken so reassembly cannot stall behind a
+    // full window. deliver() then drops any incomplete chain that can never finish, is past
+    // maxMessage, or left more than the window held, so retained_ stays within the window.
     if(tsn!=cumulative_+1&&retained_+size>receiveWindow){++stats.reassemblyRefused;return;}
     Fragment f;f.flags=flags;f.sid=be16(c+8);f.ssn=be16(c+10);f.ppid=be32(c+12);f.data.assign(c+16,c+len);
     above_.insert(tsn);retained_+=size;fragments_[tsn]=std::move(f);
@@ -227,6 +228,16 @@ void Association::dropOrphan(std::uint64_t first) {
     }
     discardNext_=first;
 }
+void Association::dropUnfinished(std::uint64_t last) {
+    ++stats.malformed;
+    const auto sid=fragments_.find(last)->second.sid;
+    for(auto it=fragments_.find(last);it!=fragments_.end()&&it->second.sid==sid;it=fragments_.find(--last)) {
+        const bool begin=it->second.flags&flagBegin;release(it);++stats.discarded;
+        if(begin)break;
+        const auto prev=fragments_.find(last-1);
+        if(prev!=fragments_.end()&&(prev->second.flags&flagEnd))break;
+    }
+}
 void Association::advanceCumulative() {
     while(!above_.empty()&&*above_.begin()==cumulative_+1){++cumulative_;above_.erase(above_.begin());}
     while(!above_.empty()&&*above_.begin()<=cumulative_)above_.erase(above_.begin());
@@ -234,6 +245,13 @@ void Association::advanceCumulative() {
 void Association::deliver(std::uint64_t at) {
     auto it=fragments_.find(at);if(it==fragments_.end())return;
     std::uint64_t first=at,last=at;const auto sid=it->second.sid;
+    // Fragments of one message have consecutive TSNs: a BEGIN, or another stream, right after an
+    // incomplete message means that message can never end. Drop it now.
+    if(const auto prev=fragments_.find(at-1);prev!=fragments_.end()&&!(prev->second.flags&flagEnd)&&((it->second.flags&flagBegin)||prev->second.sid!=sid))
+        dropUnfinished(at-1);
+    // Likewise a fragment without BEGIN right after an END, or on another stream, can never start.
+    if(const auto next=fragments_.find(at+1);next!=fragments_.end()&&!(next->second.flags&flagBegin)&&((it->second.flags&flagEnd)||next->second.sid!=sid))
+        dropOrphan(at+1);
     while(!(fragments_.find(first)->second.flags&flagBegin)) {
         const auto prev=fragments_.find(first-1);
         if(prev==fragments_.end()&&first-1>cumulative_)return; // a gap: the BEGIN may still arrive
@@ -247,10 +265,13 @@ void Association::deliver(std::uint64_t at) {
     while(!(fragments_.find(last)->second.flags&flagEnd)) {
         const auto next=fragments_.find(last+1);
         if(next==fragments_.end()||next->second.sid!=sid||(next->second.flags&flagBegin)) {
-            // Still incomplete: a chain already past maxMessage can never be delivered; drop it
-            // and the rest of that message as it arrives.
+            // Still incomplete. It can never end when the next TSN starts another message or is
+            // already acknowledged and gone: drop it. A chain past maxMessage can never be
+            // delivered either, nor one whose in-order TSN overran the receive window (the peer
+            // ignored the advertised window): drop it and the rest of that message as it arrives.
+            const bool unfinished=next!=fragments_.end()||last+1<=cumulative_;
             std::size_t held=0;for(auto t=first;t<=last;++t)held+=fragments_.find(t)->second.data.size();
-            if(held>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));discardNext_=last+1;}
+            if(unfinished||held>maxMessage||retained_>receiveWindow){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));if(!unfinished)discardNext_=last+1;}
             return;
         }
         last=last+1;
