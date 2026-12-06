@@ -493,7 +493,22 @@ behaviour for diagnostics.
   activation chain went out and SID 0/6/10 are open; on quit every held key, button and the pad
   are released (neutral report + empty descriptor) before TEARDOWN.
 * **Rumble**: `0x010b` records from SID 0/6 (`nvst_haptics.rs`, same decoder as WebRTC) drive
-  the DualSense motors with the vibration setting.
+  the DualSense motors with the vibration setting. The pad is put in the compatible vibration
+  mode (`scePadSetVibrationMode(pad, 1)`) right after it is opened: without it the DualSense
+  ignores `scePadSetVibration`.
+* **Adaptive triggers / DualSense haptics: not supported.** What the stream carries today is
+  the generic rumble above (two motors, 0..65535). Upstream OpenNOW gets controller-specific
+  output only through Sony HID passthrough: a device-change remote input (`0x0206`, type
+  `0x12`, attach) for an emulated **DualShock 4** (`ds4` low IDs), DS4 HID input reports
+  (`0x020d`, marker `0x22`, type `0x11`) instead of the generic gamepad state, and HID output
+  reports back as `0x0206` type `0x11` (`for_each_sony_output`), gated by the server's HID
+  device mask (`hidDevices` in the CloudMatch request, `null` here). A DS4 has no adaptive
+  triggers, so even upstream receives none. Supporting them would need: a DualSense HID
+  passthrough the seat accepts (descriptor, USB report `0x01` input, output report `0x02`
+  with the trigger-effect bytes), the CloudMatch HID capability, and a `scePadSetTriggerEffect`
+  binding (its parameter layout is not in `platform/ps5-pad.h`). `0x010a` (about 57 per
+  session, mostly at start) is unhandled upstream too (`nvst_server_control.rs`,
+  `0x10a..0x111`); its first four payload heads are logged to identify it.
 
 Lines to read in `classic-stream.log` (formerly `classic-probe.log`; per-packet lines marked *debug* below need `OPENNOW_CLASSIC_DEBUG` now):
 
@@ -509,7 +524,11 @@ Lines to read in `classic-stream.log` (formerly `classic-probe.log`; per-packet 
   (types and sizes only, never key codes), every 10 s `CLASSIC-STREAM input t=..s ready=1
   sent=.. [gamepad:.. keyDown:.. mouseRel:..] rejected=.. rumble=..`, and
   `CLASSIC-STREAM control send failed sid=..` if a channel refused a message.
-* `CLASSIC-PROBE stream rumble #n sid=0 bytes=..` (first five).
+* `CLASSIC-PROBE stream rumble #n sid=0 bytes=.. raw=..` (first eight, motor values only), then
+  `CLASSIC-STREAM rumble decoded [pad=0 low=.. high=.. ms=..]` (first eight per launch) and
+  `PAD vibration large=.. small=.. rc=0x.. mode=1 rc=0x.. intensity=..` (first eight motor
+  writes per stream; both rc 0 means the pad accepted them).
+* `CLASSIC-STREAM control 0x010a #n sid=.. bytes=.. head=..` (first four, unidentified).
 * End: `CLASSIC-PROBE stream user quit after=..ms`, `CLASSIC-PROBE stream input released
   packets=.. outstanding=..`, `reason="user quit"` (or `server ended the session` with
   `CLASSIC-PROBE stream server ended the session (0x0109 ...)`, or `video stopped`),

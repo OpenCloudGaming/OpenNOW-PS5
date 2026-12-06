@@ -335,7 +335,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     std::optional<audio::CmReceiver> audioReceiver;bool audioStarted=false;
     unsigned long long audioDecryptFailed=0,audioPreKeys=0,audioOther=0,bundleRtcp=0,audioLogs=0;std::uint32_t audioSsrc=0;
     const bool interactive=c.play.active();bool quit=false,inputReadyNotified=false,inputClosed=false;
-    in::Codec inputCodec;std::map<std::uint32_t,unsigned long long> inputSent;unsigned long long inputErrors=0,inputLogs=0,rumbleLogs=0;
+    in::Codec inputCodec;std::map<std::uint32_t,unsigned long long> inputSent;unsigned long long inputErrors=0,inputLogs=0,rumbleLogs=0,code010aLogs=0;
     std::uint64_t lastInputStats=0;
     const char* stopReason="time limit reached";
     const bool useDtls=dtlsReady&&!unified;
@@ -463,6 +463,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                         // Motor values only (no identifiers): the raw record shows what the decoder saw.
                         if(++rumbleLogs<=8){char hex[3*24+1]={};for(std::size_t i=0;i<len&&i<24;++i)std::snprintf(hex+3*i,4,"%02x ",data[at+4+i]);
                             log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu raw=%s",out.rumble,message.sid,len,hex);}
+                    }
+                    if(code==0x010a&&++code010aLogs<=4) {
+                        // Unhandled upstream too (nvst_server_control: 0x10a..0x111). First bytes only, to identify it.
+                        char hex[3*16+1]={};for(std::size_t i=0;i<len&&i<16;++i)std::snprintf(hex+3*i,4,"%02x ",data[at+4+i]);
+                        log("CLASSIC-STREAM control 0x010a #%llu sid=%u bytes=%zu head=%s",code010aLogs,message.sid,len,hex);
                     }
                     if((code==0x0104||code==0x0105)&&len>=4) {
                         idleSeconds=static_cast<std::uint32_t>(data[at+4]|data[at+5]<<8|data[at+6]<<16|static_cast<std::uint32_t>(data[at+7])<<24);
