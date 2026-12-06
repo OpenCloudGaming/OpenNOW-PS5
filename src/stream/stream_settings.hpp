@@ -26,6 +26,9 @@ struct StreamSettings {
  // Swaps Cross and Circle in games only; menus keep their bindings. Applied live from the saved defaults.
  bool swap_cross_circle=false;
  StreamEngine engine=StreamEngine::automatic;
+ // Touchpad click while streaming: Select (the gamepad Back/View button) or a mouse click. Moving a finger
+ // always moves the pointer. Options + L3 flips it for the current stream only.
+ bool touchpad_select=true;
  VideoCodec codec() const noexcept {return tenBit()?VideoCodec::hevc:VideoCodec::h264;}
  bool hardware() const noexcept {return mode!=VideoMode::h264Software;}
  bool hdr() const noexcept {return mode==VideoMode::hevcMain10HdrHardware;}

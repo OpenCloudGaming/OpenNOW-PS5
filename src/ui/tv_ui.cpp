@@ -153,8 +153,8 @@ float storeChip(Canvas& c, float x, float cy, const char* store, float markSize=
     return w;
 }
 
-enum class Glyph { none, cross, circle, square, triangle, dpad, options, touchpad, stick, l1, r1, l2, r2, r3 };
-bool badge(Glyph g) {return g==Glyph::l1||g==Glyph::r1||g==Glyph::l2||g==Glyph::r2||g==Glyph::r3;}
+enum class Glyph { none, cross, circle, square, triangle, dpad, options, touchpad, stick, l1, r1, l2, r2, l3, r3 };
+bool badge(Glyph g) {return g==Glyph::l1||g==Glyph::r1||g==Glyph::l2||g==Glyph::r2||g==Glyph::l3||g==Glyph::r3;}
 float glyphWidth(Glyph g, float size=30) {return g==Glyph::none?0:g==Glyph::touchpad?size*1.45f:badge(g)?size*1.35f:size;}
 float glyph(Canvas& c, Glyph g, float x, float cy, float size=30, Color fill=face, Color ink=faceText) {
     const float w=glyphWidth(g,size), cx=x+w/2, s=size, t=std::max(2.0f,s*0.085f);
@@ -162,7 +162,7 @@ float glyph(Canvas& c, Glyph g, float x, float cy, float size=30, Color fill=fac
     if(badge(g)) {
         const float h=s*0.82f;
         c.roundRect(x,cy-h/2,w,h,std::min(7.0f,h/2),fill);
-        const char* text=g==Glyph::l1?"L1":g==Glyph::r1?"R1":g==Glyph::l2?"L2":g==Glyph::r2?"R2":"R3";
+        const char* text=g==Glyph::l1?"L1":g==Glyph::r1?"R1":g==Glyph::l2?"L2":g==Glyph::r2?"R2":g==Glyph::l3?"L3":"R3";
         labelCenter(c,Face::black,std::round(s*0.43f),cx,cy,text,ink);
         return w;
     }
@@ -1250,6 +1250,12 @@ void controllerPane(Canvas& c, const Model& m) {
         muted,draft.swap_cross_circle!=saved.swap_cross_circle,face,1000);
     toggle(c,m,2,rx,y+h/2,draft.swap_cross_circle);
     y+=h+4;
+    const unsigned touchRow=static_cast<unsigned>(ControllerRow::touchpadSelect);
+    rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==touchRow);
+    rowText(c,rowsX,y,h,"Touchpad click sends Select","On: a touchpad click is Select (Back). Off: a mouse click. Options + L3 switches it during a stream.",
+        muted,draft.touchpad_select!=saved.touchpad_select,face,1000);
+    toggle(c,m,3,rx,y+h/2,draft.touchpad_select);
+    y+=h+4;
     const unsigned testRow=static_cast<unsigned>(ControllerRow::testVibration);
     rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==testRow);
     const bool refused=m.vibrationTest&&*m.vibrationTest;
@@ -1708,8 +1714,9 @@ void progress(Canvas& c, const Model& m) {
     const Hint end{Glyph::options,m.streaming?"End session":queue?"Leave queue":"Cancel session",Glyph::touchpad,"Hold"};
     hintRow(c,&end,1,1800-hintRowWidth(&end,1));
     if(m.streaming) {
-        const Hint left[]={{Glyph::touchpad,"Mouse"},{Glyph::options,"Keyboard",Glyph::triangle},{Glyph::options,"Back",Glyph::square}};
-        hintRow(c,left,3,120);
+        const Hint left[]={{Glyph::touchpad,m.touchpadSelect?"Select":"Mouse"},{Glyph::options,"Touchpad mode",Glyph::l3},
+                           {Glyph::options,"Keyboard",Glyph::triangle},{Glyph::options,"Back",Glyph::square}};
+        hintRow(c,left,4,120);
         fitted(c,Face::mono,15,120,930,cv.message,1200,muted);
     } else fitted(c,Face::mono,15,120,hintY,cv.message,1200,muted);
 }
@@ -1824,9 +1831,18 @@ void renderOverlay(Canvas& c, const Overlay& o) noexcept {
     loadFonts();
     c.resetClip();layer(c,1,0,0);
     const float x=64, y=40, w=1792, h=72, cy=y+h/2;
+    const auto& k=o.keyboard;
+    if(o.notice&&!k.open&&!o.launcher) {
+        // Alone over the game: a small pill, top centre.
+        const float nw=textWidth(Face::mono,15,o.notice,0.12f)+76, nx=(1920-nw)/2;
+        c.roundRect(nx,y,nw,h,36,shell);
+        c.roundRectStroke(nx,y,nw,h,36,1,face,seamAlpha);
+        dot(c,nx+30,cy,accent);
+        label(c,Face::mono,15,nx+46,cy,o.notice,accent,0.12f);
+        return;
+    }
     c.roundRect(x,y,w,h,36,shell);
     c.roundRectStroke(x,y,w,h,36,1,face,seamAlpha);
-    const auto& k=o.keyboard;
     const char* mode=!o.inputReady?"WAITING FOR GAME INPUT":k.open?(o.launcher?"KEYBOARD \xC2\xB7 MOUSE PAUSED":"KEYBOARD"):"LAUNCHER MOUSE";
     const Color tone=o.inputReady?accent:yellow;
     dot(c,x+30,cy,tone);

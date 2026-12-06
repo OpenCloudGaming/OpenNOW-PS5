@@ -21,8 +21,11 @@ struct StreamStore {
         info.savedUnavailable=saved.hasSettings&&!available(saved.settings);
         defaults=saved.hasSettings&&!info.savedUnavailable?saved.settings:best;
         // The button swap does not depend on the video profile: keep it when the saved profile falls back.
-        // Same for the streaming engine.
-        if(info.savedUnavailable){defaults.swap_cross_circle=saved.settings.swap_cross_circle;defaults.engine=saved.settings.engine;}
+        // Same for the touchpad click and the streaming engine.
+        if(info.savedUnavailable) {
+            defaults.swap_cross_circle=saved.settings.swap_cross_circle;defaults.touchpad_select=saved.settings.touchpad_select;
+            defaults.engine=saved.settings.engine;
+        }
         artworkSaved=saved.artworkCache;
         info.revision=1;
     }

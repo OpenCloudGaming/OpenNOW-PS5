@@ -139,6 +139,11 @@ opennow::physical::Devices physicalDevices;
 #endif
 unsigned suppressed=0;
 bool backHeld=false;
+// Touchpad click sends Select (Back/View) instead of a mouse click. Taken from the saved defaults when a
+// stream starts; Options + L3 flips it until the stream ends. touchBack: the click being sent as Select.
+bool touchpadSelect=true,touchBack=false,touchpadStreaming=false;
+unsigned long long touchpadNoticeUntil=0;
+constexpr unsigned long long touchpadNoticeUs=2500000;
 bool padConnected=false;
 char pendingSearch[128]{};
 char shownSearch[128]{};
@@ -672,9 +677,10 @@ void* worker(void*) {
         const auto& session=cloud.session();
         if(!*session.id||(cloud.view().state!=CloudState::queued&&cloud.view().state!=CloudState::ready))return true;
         if(!*login.userId())return false;
-        // session.bin does not store the button swap (it is applied live from the saved defaults) nor the
-        // engine (a retained session is a WebRTC session; resuming it uses WebRTC), so ignore both here.
+        // session.bin does not store the button swap nor the touchpad click (both applied live from the saved
+        // defaults) nor the engine (a retained session is a WebRTC session; resuming it uses WebRTC), so ignore them here.
         auto retainedSettings=retainedProfile.settings;retainedSettings.swap_cross_circle=session.settings.swap_cross_circle;
+        retainedSettings.touchpad_select=session.settings.touchpad_select;
         retainedSettings.engine=session.settings.engine;
         if(!std::strcmp(retainedProfile.owner,login.userId())&&!std::strcmp(retainedProfile.sessionId,session.id)&&
            retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed)return true;
@@ -1227,6 +1233,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     const bool padLost=padConnected&&!data.connected;
     padConnected=data.connected;
     if(padLost||!streaming){keyboard.hide();launcher.active=false;}
+    if(streaming&&!touchpadStreaming)touchpadSelect=defaults.touchpad_select;
+    if(!streaming)touchpadNoticeUntil=0;
+    touchpadStreaming=streaming;
     suppressed&=data.buttons;
     const bool options=data.buttons&PS5_PAD_BUTTON_OPTIONS;
     if(streaming&&options&&(pressed&PS5_PAD_BUTTON_TRIANGLE)) {
@@ -1236,6 +1245,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else if(streaming&&options&&(pressed&PS5_PAD_BUTTON_R3)) {
         launcher.active=!launcher.active;keyboard.hide();
         suppressed|=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_R3;pressed&=~PS5_PAD_BUTTON_R3;
+    } else if(streaming&&!keyboard.open&&options&&(pressed&PS5_PAD_BUTTON_L3)) {
+        touchpadSelect=!touchpadSelect;touchpadNoticeUntil=sceKernelGetProcessTime()+touchpadNoticeUs;
+        suppressed|=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_L3;pressed&=~PS5_PAD_BUTTON_L3;
     } else if(keyboard.open) {
         if(pressed&PS5_PAD_BUTTON_LEFT)keyboard.move(-1,0);
         if(pressed&PS5_PAD_BUTTON_RIGHT)keyboard.move(1,0);
@@ -1257,8 +1269,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if((typing&&!keyboard.open)||(pointing&&!launcher.active))suppressed|=data.buttons;
     if(padLost||typing!=keyboard.open||pointing!=launcher.active){inputQueue.cancel();sentMouse=0;launcher.reset();physicalKeys.reset();physicalButtons.reset();}
     backHeld=backHeld&&streaming&&!keyboard.open&&(data.buttons&PS5_PAD_BUTTON_SQUARE);
+    // Select mode: a touchpad click started without Options (Options + touchpad ends the session) is Select
+    // for as long as it is held. The launcher mouse keeps the click as a mouse click.
+    const bool touchSelect=streaming&&touchpadSelect&&!keyboard.open&&!launcher.active;
+    if(touchSelect&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD)&&!options)touchBack=true;
+    touchBack=touchBack&&touchSelect&&(data.buttons&PS5_PAD_BUTTON_TOUCH_PAD);
     PS5_PadData gamePad=data;
-    gamePad.buttons=(data.buttons&~(PS5_PAD_BUTTON_TOUCH_PAD|suppressed))|(backHeld?PS5_PAD_BUTTON_TOUCH_PAD:0);
+    gamePad.buttons=(data.buttons&~(PS5_PAD_BUTTON_TOUCH_PAD|suppressed))|(backHeld||touchBack?PS5_PAD_BUTTON_TOUCH_PAD:0);
     if(keyboard.open) {
         gamePad=PS5_PadData{};gamePad.connected=data.connected;
         gamePad.leftStick={128,128};gamePad.rightStick={128,128};
@@ -1300,7 +1317,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         }
     }
     const bool pointerInput=streaming&&inputReady&&!keyboard.open;
-    const auto motion=touchMouse.update(data,pointerInput);
+    PS5_PadData touchData=data;
+    if(touchpadSelect&&!launcher.active)touchData.buttons&=~PS5_PAD_BUTTON_TOUCH_PAD;
+    const auto motion=touchMouse.update(touchData,pointerInput);
     const auto pointer=launcher.update(data,now,pointerInput);
     inputQueue.move(motion.dx+pointer.dx,motion.dy+pointer.dy);
     if((pointer.wheelX||pointer.wheelY)&&inputQueue.wheel(pointer.wheelX,pointer.wheelY))launcher.wheelSent(now);
@@ -1462,6 +1481,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         if(direction)draft=opennow::ui::stepController(draft,row,direction);
                         if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::persistGameSettings)draft.persist_game_settings=!draft.persist_game_settings;
                         if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::swapCrossCircle)draft.swap_cross_circle=!draft.swap_cross_circle;
+                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::touchpadSelect)draft.touchpad_select=!draft.touchpad_select;
                         if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::testVibration&&pad>=0)testVibration(now);
                         draftCommands(pressed);
                     } else if(settingsPane==SettingsPane::network) {
@@ -1517,12 +1537,15 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     screen=keyboard.open?Screen::keyboard:screenNow();
     if(confirmSignOut&&screen!=Screen::settings)confirmSignOut=false;
-    const bool overlay=streaming&&(keyboard.open||launcher.active);
+    // The touchpad notice is drawn by the overlay for a moment after Options + L3.
+    const bool touchpadNotice=streaming&&now<touchpadNoticeUntil;
+    const bool overlay=streaming&&(keyboard.open||launcher.active||touchpadNotice);
     static bool previousOverlay=false,previousOverlayReady=false,previousStreaming=false;
     const bool overlayChanged=overlay&&(input||!previousOverlay||previousOverlayReady!=inputReady||statsChanged);
     [[maybe_unused]] const bool overlayClosed=previousOverlay&&!overlay;
     previousOverlay=overlay;previousOverlayReady=inputReady;
-    const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server,stats};
+    const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server,stats,
+        touchpadNotice?(touchpadSelect?"TOUCHPAD CLICK \xC2\xB7 SELECT":"TOUCHPAD CLICK \xC2\xB7 MOUSE"):nullptr};
 #ifndef OPENNOW_HOST_PREVIEW
     if(streaming!=previousStreaming){opennow::gpu::invalidateVideo();previousStreaming=streaming;}
     if(streaming&&media.frames.load()) {
@@ -1578,7 +1601,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW

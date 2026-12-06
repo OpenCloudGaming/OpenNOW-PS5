@@ -61,7 +61,7 @@ Screenshots come from the host preview renderer (`tools/preview-port.sh`) with l
 - Session resume after an app restart, and detection of a session that is already running.
 - Home-screen tiles that launch one game directly (see below).
 - Native H.264 and HEVC Main10 video decoding, GPU presentation, and stereo Opus audio.
-- DualSense gamepad input with rumble, adjustable stick dead zones, vibration and mouse sensitivity, touchpad mouse controls, and an in-game keyboard.
+- DualSense gamepad input with rumble, adjustable stick dead zones, vibration and mouse sensitivity, touchpad mouse controls with a touchpad-click Select option, and an in-game keyboard.
 - Streaming presets and custom resolution, FPS, bitrate, codec, and hardware/software decoding settings.
 - Bounded on-disk artwork caching that survives app restarts.
 - Qualified asynchronous UHD Main10 decoding with owned input buffers and GPU surface leases.
@@ -118,7 +118,7 @@ Move past the edge of a game page to load the next or previous page. In game det
 
 In catalog search, use the D-pad to select a character and Cross to type it. Square deletes a character, Triangle clears the text, Options submits, and Circle cancels.
 
-During streaming, the touchpad moves the mouse. A physical click with one finger is left-click; with two fingers it is right-click. **Options + Triangle** opens or closes the in-game keyboard, and **Options + Square** sends gamepad Back/View. In the keyboard, Cross presses a key, Square is Backspace, Triangle is Space, L1 toggles Shift, and Circle closes the keyboard. The keyboard overlays the video; typed text is not echoed or logged. Options can reach the game before the second button of a shortcut is pressed.
+During streaming, sliding a finger on the touchpad moves the mouse. By default a touchpad click sends gamepad Back/View (Select), since the PS5 keeps the Create button for captures. **Options + L3** switches the click to the mouse for the current stream (a notice shows the mode): one finger is left-click, two fingers right-click; press it again to switch back. The default is **Settings → Controller → Touchpad click sends Select**. In launcher mouse mode the click is always a mouse click. **Options + Triangle** opens or closes the in-game keyboard, and **Options + Square** sends gamepad Back/View. In the keyboard, Cross presses a key, Square is Backspace, Triangle is Space, L1 toggles Shift, and Circle closes the keyboard. The keyboard overlays the video; typed text is not echoed or logged. Options can reach the game before the second button of a shortcut is pressed.
 
 A USB or Bluetooth keyboard and mouse connected to the PS5 reach the game during streaming, at the same time as the DualSense, as with GeForce NOW on a PC: use either at any moment and the game switches on its own. They are not used in the OpenNOW menus. The left, right and middle buttons, motion and the vertical wheel are forwarded. Keys are sent by physical position. A PS5 set to French asks the cloud PC for French AZERTY (`fr-FR`); every other system language keeps US QWERTY, because the in-game on-screen keyboard can type correctly only in those two layouts. On a French console the on-screen keyboard sends AZERTY keys for the characters it shows. The keyboard does not report its layout over USB, so a QWERTY keyboard on a French console types as AZERTY. OpenNOW reads the system language when it starts: after changing it, restart OpenNOW, then start a new session.
 

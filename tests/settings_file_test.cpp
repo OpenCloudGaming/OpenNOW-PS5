@@ -105,11 +105,20 @@ Bytes version6(const settingsFile::Saved& saved) {
     return bytes;
 }
 
-Bytes current(const settingsFile::Saved& saved) {
+Bytes version7(const settingsFile::Saved& saved) {
     auto bytes=version6(saved);
     bytes.resize(200);
     set32(bytes,4,7);
     append32(bytes,static_cast<std::uint32_t>(saved.settings.engine));
+    append32(bytes,0);sign(bytes);
+    return bytes;
+}
+
+Bytes current(const settingsFile::Saved& saved) {
+    auto bytes=version7(saved);
+    bytes.resize(204);
+    set32(bytes,4,8);
+    append32(bytes,saved.settings.touchpad_select?1U:0U);
     append32(bytes,0);sign(bytes);
     return bytes;
 }
@@ -133,7 +142,7 @@ void assertRoundtrip(const std::string& path,const settingsFile::Saved& expected
     assert(saved.hasSettings==expected.hasSettings&&saved.settings==expected.settings&&saved.artworkCache==expected.artworkCache);
     assert(!std::strcmp(saved.region,expected.region));
     struct stat info{};
-    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==208);
+    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==212);
     assert(::lstat((path+".tmp").c_str(),&info)==-1&&errno==ENOENT);
 }
 }
@@ -241,8 +250,9 @@ int main() {
     const auto v4=version4(custom);
     const auto v5=version5(custom);
     const auto v6=version6(custom);
-    const auto v7=current(custom);
-    for(const auto& bytes:{v2,v3,v4,v5,v6}) {
+    const auto v7=version7(custom);
+    const auto v8=current(custom);
+    for(const auto& bytes:{v2,v3,v4,v5,v6,v7}) {
         writeRaw(path,bytes);
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
         assert(saved.settings==custom.settings);
@@ -263,9 +273,17 @@ int main() {
                     {48,0xffffffffU},{52,0xffffffffU},{56,0xffffffffU},{60,0xffffffffU},{64,0xffffffffU}}) {
         auto bytes=v4;set32(bytes,field.first,field.second);sign(bytes);assertCorrupt(path,bytes);
     }
-    for(std::uint32_t swap:{2U,0xffffffffU}){auto bytes=v7;set32(bytes,196,swap);sign(bytes);assertCorrupt(path,bytes);}
+    for(std::uint32_t swap:{2U,0xffffffffU}){auto bytes=v8;set32(bytes,196,swap);sign(bytes);assertCorrupt(path,bytes);}
+    for(bool select:{false,true}){auto tuned=custom;tuned.settings.touchpad_select=select;assertRoundtrip(path,tuned);}
+    for(std::uint32_t select:{2U,0xffffffffU}){auto bytes=v8;set32(bytes,204,select);sign(bytes);assertCorrupt(path,bytes);}
+    {
+        // Records before v8 have no touchpad choice: the click sends Select.
+        auto mouse=custom;mouse.settings.touchpad_select=false;
+        writeRaw(path,version7(mouse));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.touchpad_select);
+        writeRaw(path,current(mouse));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&!saved.settings.touchpad_select);
+    }
     for(auto engine:{StreamEngine::automatic,StreamEngine::classic,StreamEngine::webrtc}){auto tuned=custom;tuned.settings.engine=engine;assertRoundtrip(path,tuned);}
-    for(std::uint32_t engine:{3U,0xffffffffU}){auto bytes=v7;set32(bytes,200,engine);sign(bytes);assertCorrupt(path,bytes);}
+    for(std::uint32_t engine:{3U,0xffffffffU}){auto bytes=v8;set32(bytes,200,engine);sign(bytes);assertCorrupt(path,bytes);}
     {
         // Records before v7 have no engine: Auto.
         auto webrtc=custom;webrtc.settings.engine=StreamEngine::webrtc;
@@ -279,7 +297,7 @@ int main() {
         writeRaw(path,version6(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
         writeRaw(path,current(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
     }
-    for(const auto& valid:{v1,v2,v3,v4,v5,v6,v7}) {
+    for(const auto& valid:{v1,v2,v3,v4,v5,v6,v7,v8}) {
 #ifdef __linux__
         drainNotifications();
 #endif
@@ -299,13 +317,13 @@ int main() {
         bytes[0]='X';
         sign(bytes);
         assertCorrupt(path,bytes);
-        for(auto version:{0U,8U,0xffffffffU}) {
+        for(auto version:{0U,9U,0xffffffffU}) {
             bytes=valid;
             set32(bytes,4,version);
             sign(bytes);
             assertCorrupt(path,bytes);
         }
-        for(auto version:{1U,2U,3U,4U,5U,6U,7U}) {
+        for(auto version:{1U,2U,3U,4U,5U,6U,7U,8U}) {
             if(version==valid[4])continue;
             bytes=valid;
             set32(bytes,4,version);
@@ -441,5 +459,5 @@ int main() {
     assert(readRaw(account)==Bytes({'t','o','k','e','n'}));
     assert(::unlink(account.c_str())==0);
     assert(::rmdir(root)==0);
-    std::puts("V1-V5 migration, V6 Cross/Circle swap, region preferences, corruption, atomic saves and account isolation passed");
+    std::puts("V1-V5 migration, V6 Cross/Circle swap, V8 touchpad click, region preferences, corruption, atomic saves and account isolation passed");
 }
