@@ -271,16 +271,18 @@ constexpr bool classicVerbose=false;
 #endif
 void classicProbeSleep(void*,unsigned milliseconds) {sceKernelUsleep(milliseconds*1000);}
 // Milestone 2 transport: NVST RTSP text messages over the signaling WebSocket client (TLS verified).
-struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0,messages=0;};
+struct ClassicRtspSocket {std::unique_ptr<WebSocketClient> ws;std::string inbox;unsigned frames=0,messages=0;bool overflow=false;};
 bool classicRtspOpen(void* p,const char* url,const char* session,char* error,std::size_t size) {
-    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();s.frames=0;s.messages=0;
+    auto& s=*static_cast<ClassicRtspSocket*>(p);s.inbox.clear();s.frames=0;s.messages=0;s.overflow=false;
     s.ws=std::make_unique<WebSocketClient>(url);
     s.ws->set_custom_headers({std::string("x-nv-sessionid: ")+session,"content-length: 0"});
     // DESCRIBE exceeds the 64 KiB WebRTC signaling default; upstream nvst_rtsp.rs allows 4 MiB.
     s.ws->set_max_incoming_message(4*1024*1024);
     s.ws->set_on_message([&s](const std::string& message){
         if(classicVerbose&&s.messages++<12){char line[96];std::snprintf(line,sizeof(line),"CLASSIC-RTSP message size=%zu",message.size());opennow_classic_note(line);}
-        if(s.inbox.size()<8*1024*1024)s.inbox+=message;
+        // Never a partial result: past 8 MiB the channel fails instead of dropping a reply.
+        if(s.overflow||s.inbox.size()+message.size()>8*1024*1024){s.overflow=true;return;}
+        s.inbox+=message;
     });
     s.ws->set_on_frame([&s](std::uint8_t opcode,std::size_t size,bool final){
         // Frame shape only (first 12): tells text/binary/ping framing apart if parsing fails.
@@ -297,6 +299,7 @@ bool classicRtspReceive(void* p,std::string& buffer,unsigned timeoutMs) {
     auto& s=*static_cast<ClassicRtspSocket*>(p);if(!s.ws)return false;
     for(unsigned waited=0;;waited+=10) {
         s.ws->poll();
+        if(s.overflow){opennow_classic_note("CLASSIC-RTSP inbox overflow (over 8 MiB unread): channel failed");return false;}
         if(!s.inbox.empty()){buffer+=s.inbox;s.inbox.clear();return true;}
         if(!s.ws->is_connected()){
             char line[256];std::snprintf(line,sizeof(line),"CLASSIC-RTSP websocket closed: %.200s",s.ws->get_last_error().c_str());opennow_classic_note(line);
@@ -626,8 +629,10 @@ void* worker(void*) {
         const auto& session=cloud.session();
         if(!*session.id||(cloud.view().state!=CloudState::queued&&cloud.view().state!=CloudState::ready))return true;
         if(!*login.userId())return false;
-        // session.bin does not store the button swap (it is applied live from the saved defaults), so ignore it here.
+        // session.bin does not store the button swap (it is applied live from the saved defaults) nor the
+        // engine (a retained session is a WebRTC session; resuming it uses WebRTC), so ignore both here.
         auto retainedSettings=retainedProfile.settings;retainedSettings.swap_cross_circle=session.settings.swap_cross_circle;
+        retainedSettings.engine=session.settings.engine;
         if(!std::strcmp(retainedProfile.owner,login.userId())&&!std::strcmp(retainedProfile.sessionId,session.id)&&
            retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed)return true;
         return opennow::sessionFile::save(OPENNOW_SESSION_PATH,login.userId(),session,resumeAllowed)==0&&
@@ -810,6 +815,8 @@ void* worker(void*) {
                 const auto& entries=request.source==1?cloud.library():cloud.view();
                 if(static_cast<unsigned>(request.index)<entries.count) {
                     rejectedGame=entries.games[request.index];
+                    // Keep game settings: the same effective value as the WebRTC create request.
+                    probeTarget.persistGameSettings=chosen->persist_game_settings&&rejectedGame.supportsPersistence;
                     const bool play=probeTarget.play;
                     opennow_classic_log_begin();
                     {
@@ -851,7 +858,7 @@ void* worker(void*) {
                         result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         ran=true;
                         classicHdrResult(result);
-                        if(play&&!classicDebug&&result.hdrAnnounced&&!result.firstFrame()&&!result.userQuit&&!result.conflict) {
+                        if(play&&!classicDebug&&result.hdrAnnounced&&!result.pictureShown()&&!result.userQuit&&!result.conflict&&!result.seatHeld()) {
                             // The HDR attempt never showed a frame (the seat may refuse an HDR ANNOUNCE):
                             // keep the classic stream, once more in SDR 10-bit, before any WebRTC fallback.
                             char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
@@ -861,14 +868,18 @@ void* worker(void*) {
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         }
                     }
-                    const char* why=ran?(*result.reason?result.reason:result.message):cloud.view().message;
+                    const char* why=ran?(*result.reason?result.reason:result.message):cloud.allocationError();
                     if(ran&&result.userQuit)opennow_classic_note("CLASSIC-STREAM session ended by the user");
-                    else if(!classicDebug&&chosen->engine==opennow::StreamEngine::automatic&&!(ran&&result.firstFrame())) {
+                    else if(ran&&result.seatHeld()&&!result.pictureShown()) {
+                        // DELETE failed: a replacement (SDR retry, WebRTC) would meet the seat still held.
+                        std::snprintf(rejected,sizeof(rejected),"Classic stream: %.70s (the cloud seat was not released; try again shortly)",why);
+                        char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started, seat not released (no fallback): %.150s",why);opennow_classic_note(line);
+                    } else if(!classicDebug&&chosen->engine==opennow::StreamEngine::automatic&&!(ran&&result.pictureShown())) {
                         // Nothing was shown yet and the seat is released: start the same game on WebRTC.
                         std::snprintf(fallback,sizeof(fallback),"Classic stream unavailable (%.100s). Starting WebRTC...",why);
                         std::snprintf(classicNotice,sizeof(classicNotice),"%.95s",why);
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM fallback to WebRTC: %.160s",why);opennow_classic_note(line);
-                    } else if(ran&&result.firstFrame()&&play) {
+                    } else if(ran&&result.pictureShown()&&play) {
                         // The game was on screen: show it as an ended stream, not a failed launch.
                         std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);

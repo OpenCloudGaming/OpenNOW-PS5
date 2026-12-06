@@ -81,6 +81,14 @@ void storeChecks() {
     const auto tunedPreset=opennow::ui::presetFor(StreamProfile::smooth,tuned);
     assert(tunedPreset.controller_left_deadzone==12&&tunedPreset.controller_right_deadzone==17&&
         tunedPreset.vibration_intensity==35&&tunedPreset.mouse_sensitivity==180&&!tunedPreset.persist_game_settings);
+    {   // Classic needs hardware decoding: refused before Save; Auto/WebRTC software and hardware Classic stay valid.
+        auto software=opennow::settingsFor(StreamProfile::smooth);software.engine=opennow::StreamEngine::classic;
+        assert(!software.hardware()&&!std::strcmp(opennow::ui::settingsProblem(software,true),"Classic engine needs hardware decoding"));
+        software.engine=opennow::StreamEngine::automatic;assert(!opennow::ui::settingsProblem(software,true));
+        software.engine=opennow::StreamEngine::webrtc;assert(!opennow::ui::settingsProblem(software,true));
+        auto hardware=opennow::settingsFor(StreamProfile::native_4k120);hardware.engine=opennow::StreamEngine::classic;
+        assert(!opennow::ui::settingsProblem(hardware,true));
+    }
     const char* path="build/host-tests/ui-store-settings.bin";
     std::remove(path);
     const auto available=opennow::gpu::settingsAvailable;

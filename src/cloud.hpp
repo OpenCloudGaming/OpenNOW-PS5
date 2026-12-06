@@ -59,8 +59,11 @@ public:
     RecoveryResult recover(const char* jwt,const char* device,std::uint64_t now,const StreamSettings& settings,unsigned audioChannels=2,const Session* retained=nullptr,bool allowRetainedResume=true,const Game* requested=nullptr) noexcept;
     void tick(const char* jwt,const char* device,std::uint64_t now) noexcept;
     bool stop(const char* jwt,const char* device) noexcept;
-    // Resolves (and trusts) the region origin a launch would allocate on; false updates view() with the error.
+    // Resolves (and trusts) the region origin a launch would allocate on (the classic launch). False
+    // leaves view() (the catalog) as it was and puts the reason in allocationError(): the WebRTC
+    // launch that may follow resolves again and reports a dismissible launch error itself.
     bool allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept;
+    const char* allocationError() const noexcept {return allocationError_;}
     void reset() noexcept;
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;
@@ -94,6 +97,7 @@ private:
     char base_[512]{},vpc_[128]{},search_[128]{};
     char allocationBase_[512]{},regionOrigins_[maxRegions][272]{};
     char controlBase_[512]{};
+    char allocationError_[192]{};
     char keyboardLayout_[32]="en-US_qwerty";
     RemoteSeat remote_{};
     char remoteIds_[32][128]{};

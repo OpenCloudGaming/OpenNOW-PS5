@@ -373,9 +373,15 @@ static void regionTests() {
  assert(client.selectRegion("missing"));
  assert(!client.refreshRegions("fixture-jwt","fixture-device")&&*client.network().error&&!*client.network().endpoint);
  const auto posts=mock.posts;
+ {  // The classic launch resolves first: its failure leaves the catalog for the WebRTC fallback.
+  char origin[512]="stale";
+  assert(!client.allocationOrigin("fixture-jwt","fixture-device",origin,sizeof(origin))&&!*origin);
+  assert(std::strstr(client.allocationError(),"Selected region is unavailable")&&client.view().state==CloudState::catalog&&!client.view().launchError);
+ }
  client.launchEntry(CatalogSource::browse,0,"fixture-jwt","fixture-device",2,StreamSettings{});
- assert(mock.posts==posts); // Never fall back silently from an unavailable manual choice.
+ assert(mock.posts==posts&&client.view().launchError); // Never fall back silently from an unavailable manual choice.
  client.dismissLaunchError();
+ assert(client.view().state==CloudState::catalog);
  assert(client.selectRegion("west"));
  mock.infoStatuses["https://west.geforcenow.com/v2/serverInfo"]=503;
  assert(!client.refreshRegions("fixture-jwt","fixture-device")&&!*client.network().endpoint);
@@ -383,6 +389,11 @@ static void regionTests() {
  assert(client.refreshRegions("fixture-jwt","fixture-device"));
  assert(!std::strcmp(client.network().endpoint,"https://test.geforcenow.com/"));
  assert(client.view().state==CloudState::catalog&&!*client.network().error);
+ {  // Too small an output buffer is an error with a reason, not an empty success.
+  char tiny[1]={'x'};
+  assert(!client.allocationOrigin("fixture-jwt","fixture-device",tiny,sizeof(tiny))&&!*tiny&&!std::strcmp(client.allocationError(),"Allocation origin too long"));
+  char origin[512];assert(client.allocationOrigin("fixture-jwt","fixture-device",origin,sizeof(origin))&&*origin&&!*client.allocationError());
+ }
  assert(!client.selectRegion("https://east.geforcenow.com/")&&!client.selectRegion("../west"));
  assert(client.selectRegion("east"));mock.rejectTrust=true;
  assert(!client.refreshRegions("fixture-jwt","fixture-device")&&!*client.network().endpoint);

@@ -633,10 +633,19 @@ void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint6
     if(!*session_.id&&(r.error||(r.status>=200&&r.status<300)||r.status==408||r.status==425||r.status==429||r.status>=500))recoveryBlocked_=true;
 }
 bool Cloud::allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept {
-    if(!out||!capacity)return false;
+    allocationError_[0]=0;
+    if(!out||!capacity){copy(allocationError_,"No room for the allocation origin");return false;}
     *out=0;
-    if(!allocationEndpoint(jwt,device,view_))return false;
-    return put(out,capacity,allocationBase_);
+    // Discovery and region resolution write their failure into the view they are given: keep the
+    // catalog view intact so the WebRTC fallback (launchEntry) can still start from it.
+    const CloudState state=view_.state;char message[sizeof(view_.message)];std::memcpy(message,view_.message,sizeof(message));
+    if(!allocationEndpoint(jwt,device,view_)) {
+        copy(allocationError_,view_.message);
+        view_.state=state;std::memcpy(view_.message,message,sizeof(message));
+        return false;
+    }
+    if(!put(out,capacity,allocationBase_)){*out=0;copy(allocationError_,"Allocation origin too long");return false;}
+    return true;
 }
 bool Cloud::controlEndpoint(const cJSON* session,char* out,std::size_t capacity) noexcept {
     char learned[512];if(!controlOrigin(session,learned,sizeof(learned)))return true;

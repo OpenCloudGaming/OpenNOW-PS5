@@ -53,6 +53,9 @@ inline Status load(const char* path,Saved& out) noexcept {
         const auto profile=read32(record.data()+8);
         if(profile>=static_cast<std::uint32_t>(StreamProfile::count))return Status::corrupt;
         out={true,settingsFor(static_cast<StreamProfile>(profile)),true};
+        // Version 1 stored the preset id: the 4K SDR presets were H.264 hardware when it was written.
+        if(profile==static_cast<std::uint32_t>(StreamProfile::native_4k120)||profile==static_cast<std::uint32_t>(StreamProfile::native_4k90))
+            out.settings.mode=VideoMode::h264Hardware;
         out.settings.audio_mode=audio::Mode::stereo;
         return Status::loaded;
     }

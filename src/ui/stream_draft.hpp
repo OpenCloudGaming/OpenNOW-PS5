@@ -176,6 +176,8 @@ inline const char* settingsProblem(const StreamSettings& s,bool available) noexc
     case SettingsError::mode: case SettingsError::quality: return "These settings aren\xE2\x80\x99t valid";
     case SettingsError::none: break;
     }
+    // Classic only would refuse at Play (no WebRTC fallback): stop it before Save.
+    if(s.engine==StreamEngine::classic&&!s.hardware())return "Classic engine needs hardware decoding";
     return available?nullptr:"Not qualified for this PS5 and output";
 }
 }

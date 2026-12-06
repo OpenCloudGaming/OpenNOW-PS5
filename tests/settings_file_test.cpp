@@ -176,7 +176,11 @@ int main() {
         writeRaw(path,bytes);
         saved.settings.audio_mode=audio::Mode::surround71;
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
-        assert(saved.hasSettings&&saved.settings==settingsFor(static_cast<StreamProfile>(profile))&&saved.artworkCache);
+        auto expected=settingsFor(static_cast<StreamProfile>(profile));
+        // v1 4K SDR presets keep the codec they had when saved (H.264 hardware), new selections are HEVC.
+        const bool legacy4k=profile==static_cast<std::uint32_t>(StreamProfile::native_4k120)||profile==static_cast<std::uint32_t>(StreamProfile::native_4k90);
+        if(legacy4k){assert(expected.mode==VideoMode::hevcMain10SdrHardware);expected.mode=VideoMode::h264Hardware;}
+        assert(saved.hasSettings&&saved.settings==expected&&saved.artworkCache);
         assert(saved.settings.audio_mode==audio::Mode::stereo);
         assert(readRaw(path)==bytes);
         assertRoundtrip(path,saved);
