@@ -948,6 +948,16 @@ void* worker(void*) {
             }
 #ifndef OPENNOW_HOST_PREVIEW
             if(cloud.view().state==CloudState::ready&&!streamAttempted) {
+                {
+                    // What OpenNOW asked for and what the cloud service granted: a
+                    // lower accepted size comes from the service (plan, seat or game).
+                    const auto& requested=launchSettings;const auto& accepted=cloud.session().settings;
+                    char note[160];
+                    std::snprintf(note,sizeof(note),"STREAM requested=%dx%d@%d %s %dkbps accepted=%dx%d@%d %s %dkbps",
+                                  requested.width,requested.height,requested.fps,requested.hdr()?"HDR":"SDR",requested.bitrate_kbps,
+                                  accepted.width,accepted.height,accepted.fps,accepted.hdr()?"HDR":"SDR",accepted.bitrate_kbps);
+                    opennow_media_note(note);
+                }
                 launchSettings=cloud.session().settings;
                 pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);
                 streamAttempted=true;
