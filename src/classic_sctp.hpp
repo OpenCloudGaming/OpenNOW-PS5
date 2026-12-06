@@ -17,7 +17,8 @@ inline constexpr std::uint32_t ppidControl=50,ppidString=51,ppidBinary=53,ppidSt
 struct Message {std::uint16_t sid=0;std::uint32_t ppid=0;Bytes data;};
 struct Stats {
     unsigned long long packetsIn=0,packetsOut=0,badChecksum=0,badTag=0,malformed=0,dataIn=0,duplicates=0,messagesIn=0,
-                       messagesOut=0,sacksIn=0,sacksOut=0,retransmits=0,forwardTsn=0,heartbeats=0,unknownChunks=0,initsIn=0;
+                       messagesOut=0,sacksIn=0,sacksOut=0,retransmits=0,forwardTsn=0,heartbeats=0,unknownChunks=0,initsIn=0,
+                       dataAfterClose=0,reassemblyDropped=0;
 };
 class Association {
 public:
@@ -28,13 +29,19 @@ public:
     bool send(std::uint16_t sid,std::uint32_t ppid,const std::uint8_t*,std::size_t,bool unordered,std::uint64_t nowMs,std::vector<Bytes>& out);
     bool established() const {return state_==State::established;}
     bool closed() const {return state_==State::closed;}
+    // ABORT or SHUTDOWN seen: late DATA does not bring the association back (a new handshake does).
+    bool terminated() const {return terminated_;}
+    std::size_t retainedBytes() const {return retained_;} // incomplete messages held for reassembly
     bool peerInitSeen() const {return peerInitSeen_;}
     std::size_t outstanding() const {return outstanding_.size();}
     std::uint16_t peerInboundStreams() const {return peerInbound_;}
     std::deque<Message> inbox;
     std::vector<std::string> events;
     Stats stats;
-    static constexpr std::size_t maxPacket=1200,maxFragment=maxPacket-12-16,maxMessage=256*1024;
+    // Each SCTP packet is one DTLS record: 1100 bytes leaves room for the record header and the
+    // cipher expansion under the 1200-byte DTLS MTU (classic_dtls), whatever suite is negotiated.
+    // A 1071-byte control batch (classic_control maxReportBytes) still fits one DATA chunk.
+    static constexpr std::size_t maxPacket=1100,maxFragment=maxPacket-12-16,maxMessage=256*1024;
 private:
     enum class State {closed,cookieWait,cookieEchoed,established};
     struct Fragment {std::uint16_t sid=0,ssn=0;std::uint32_t ppid=0;std::uint8_t flags=0;Bytes data;};
@@ -56,7 +63,10 @@ private:
     std::uint32_t localTag_,peerTag_=0,initialTsn_;
     std::uint16_t port_,peerPort_;
     std::uint16_t peerInbound_=0;
-    bool peerInitSeen_=false;
+    bool peerInitSeen_=false,terminated_=false;
+    std::size_t retained_=0;
+    void terminate(const std::string& event);
+    void release(std::map<std::uint64_t,Fragment>::iterator);
     std::uint64_t cumulative_=0;bool cumulativeKnown_=false;
     std::set<std::uint64_t> above_;
     std::map<std::uint64_t,Fragment> fragments_;
@@ -68,13 +78,14 @@ private:
 };
 class DataChannels {
 public:
-    struct Channel {std::uint16_t sid=0;std::string label;bool ordered=true;std::uint8_t type=0;std::uint32_t parameter=0;bool requested=false,open=false,remote=false;};
+    struct Channel {std::uint16_t sid=0;std::string label;bool ordered=true;std::uint8_t type=0;std::uint32_t parameter=0;bool requested=false,open=false,remote=false,ackPending=false;};
     explicit DataChannels(Association& a):association_(a){}
     void add(std::uint16_t sid,const std::string& label,std::uint8_t channelType,std::uint32_t parameter);
+    // Sends our DCEP OPENs and any DCEP ACK the association could not queue yet.
     void openAll(std::uint64_t nowMs,std::vector<Bytes>& out);
     bool send(std::uint16_t sid,const std::uint8_t*,std::size_t,std::uint64_t nowMs,std::vector<Bytes>& out);
     void process(std::uint64_t nowMs,std::vector<Bytes>& out,std::vector<Message>& application,std::vector<std::string>& events);
-    bool isOpen(std::uint16_t sid) const;
+    bool isOpen(std::uint16_t sid) const; // DCEP open and the association still established
     const Channel* find(std::uint16_t sid) const;
     const std::vector<Channel>& channels() const {return channels_;}
 private:

@@ -35,11 +35,14 @@ std::string describeFor(const std::string& fingerprint){return std::string("v=0\
  "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=control:streamid=video/0\r\nm=audio 0 RTP/AVP 111\r\na=control:streamid=audio/0\r\n";}
 struct Channel {
     std::vector<std::string> sent;std::deque<std::string> replies;std::size_t answered=0;unsigned pings=0;bool closed=false;
+    bool silentPlay=false; // the seat never answers PLAY
 };
 bool open(void*,const char*,const char*,char*,std::size_t){return true;}
 bool send(void* p,const std::string& text){static_cast<Channel*>(p)->sent.push_back(text);return true;}
 // Answers only what was asked, so keepalive drains never consume a later reply.
-bool receive(void* p,std::string& buffer,unsigned){auto& s=*static_cast<Channel*>(p);if(s.answered<s.sent.size()&&!s.replies.empty()){buffer+=s.replies.front();s.replies.pop_front();++s.answered;}return true;}
+bool receive(void* p,std::string& buffer,unsigned){auto& s=*static_cast<Channel*>(p);
+    if(s.silentPlay&&!s.sent.empty()&&s.sent.back().rfind("PLAY ",0)==0)return true;
+    if(s.answered<s.sent.size()&&!s.replies.empty()){buffer+=s.replies.front();s.replies.pop_front();++s.answered;}return true;}
 void close(void* p){static_cast<Channel*>(p)->closed=true;}
 bool ping(void* p){++static_cast<Channel*>(p)->pings;return true;}
 const char* seat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
@@ -47,13 +50,25 @@ const char* seat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"se
  "negotiatedStreamProfile":{"resolution":"3840x2160","fps":120,"bitDepth":10},
  "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example.nvidiagrid.net:322"},
                    {"usage":17,"ip":"203.0.113.9","port":47999},{"usage":2,"ip":"203-0-113-9.seat.example","port":47998}]}})";
+// Same seat without monitorSettings / negotiatedStreamProfile (the stream then uses the asked profile).
+const char* bareSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
+ "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example.nvidiagrid.net:322"},
+                   {"usage":17,"ip":"203.0.113.9","port":47999},{"usage":2,"ip":"203-0-113-9.seat.example","port":47998}]}})";
+bool useBareSeat=false;
 std::vector<std::string> methods;
 Response cloud(void*,const char* method,const char*,const char*,const char*,const char*){
-    methods.emplace_back(method);const char* body=!std::strcmp(method,"DELETE")?"{}":seat;return {200,const_cast<char*>(body),std::strlen(body),nullptr};
+    methods.emplace_back(method);const char* body=!std::strcmp(method,"DELETE")?"{}":useBareSeat?bareSeat:seat;return {200,const_cast<char*>(body),std::strlen(body),nullptr};
 }
+constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
+constexpr std::uint32_t stunServer=0xc6336401u; // 198.51.100.1
+// A queued datagram keeps its source: the video peer (:47998), the bundle peer (:47999) or the STUN server.
+struct Datagram {
+    media::Bytes data;std::uint32_t ip=peer;std::uint16_t port=47998;
+    Datagram(media::Bytes d,std::uint32_t from=peer,std::uint16_t fromPort=47998):data(std::move(d)),ip(from),port(fromPort){}
+};
 // Fake Mjolnir/bundle peer.
 struct Net {
-    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<media::Bytes>> inbox;
+    Channel* channel=nullptr;std::map<int,std::uint16_t> ports;std::set<std::uint16_t> busy;std::uint16_t next=50000,step=1;unsigned closed=0;std::map<int,std::deque<Datagram>> inbox;
     bool served=false,nattAnswered=false;unsigned rr=0,natt=0,bundleIce=0,dtlsIn=0,stunProbes=0;media::Bytes keyframe,delta;
     classic::dtls::Endpoint* seat=nullptr;const std::uint64_t* clock=nullptr; // seat-side DTLS server
     // Seat-side SCTP: sends INIT first (as the live seat does), accepts the client's channels,
@@ -61,6 +76,7 @@ struct Net {
     classic::sctp::Association* sctp=nullptr;classic::sctp::DataChannels* channels=nullptr;
     bool sctpInit=false,versionSent=false;std::map<unsigned,unsigned> codes;std::map<unsigned,unsigned> codesBySid;media::Bytes rfi;
     bool play=false,audioSent=false,rumbleSent=false;std::vector<media::Bytes> opus; // level-4 seat extras
+    bool closeAfterRumble=false,dtlsClosed=false; // the seat closes DTLS once the session is up
 };
 // After PLAY and the client activation (window state 0x0320): the client is playing by then.
 bool playSent(const Net& n){return n.channel->sent.size()>=5&&n.channel->sent[4].rfind("PLAY ",0)==0&&n.codes.count(0x0320);}
@@ -104,10 +120,10 @@ void seatPump(Net& n,int h) {
             }
             n.audioSent=true;
         }
+        if(n.closeAfterRumble&&n.rumbleSent&&n.audioSent&&!n.dtlsClosed){n.dtlsClosed=true;n.seat->close(records);}
     }
-    for(auto& r:records)n.inbox[h].push_back(r);
+    for(auto& r:records)n.inbox[h].emplace_back(r,peer,47999);
 }
-constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
 int udpOpen(void* p,std::uint16_t port){auto& n=*static_cast<Net*>(p);if(n.busy.count(port))return -1;const int h=static_cast<int>(n.ports.size())+3;if(!port){port=n.next;n.next=static_cast<std::uint16_t>(n.next+n.step);}n.ports[h]=port;return h;}
 std::uint16_t udpPort(void* p,int h){return static_cast<Net*>(p)->ports[h];}
 bool udpRoute(void*,const char* ip,char* out,std::size_t size){assert(!std::strcmp(ip,"203.0.113.9"));std::snprintf(out,size,"192.168.1.20");return true;}
@@ -118,7 +134,6 @@ media::Bytes nvPacket(const media::SrtpKeys& keys,std::uint16_t sequence,std::ui
     header.insert(header.end(),e,e+16);
     return media::srtpProtect(keys,header,payload,0);
 }
-constexpr std::uint32_t stunServer=0xc6336401u; // 198.51.100.1
 bool udpResolve(void*,const char* host,std::uint32_t& ip){if(std::strcmp(host,"s1.stun.gamestream.nvidia.com"))return false;ip=stunServer;return true;}
 bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32_t ip,std::uint16_t port) {
     auto& n=*static_cast<Net*>(p);
@@ -131,7 +146,7 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
         const media::Bytes attr={0,0x20,0,8,0,1,static_cast<std::uint8_t>((mapped^0x2112)>>8),static_cast<std::uint8_t>(mapped^0x2112),
                                  static_cast<std::uint8_t>(addr>>24),static_cast<std::uint8_t>(addr>>16),static_cast<std::uint8_t>(addr>>8),static_cast<std::uint8_t>(addr)};
         r.insert(r.end(),attr.begin(),attr.end());
-        n.inbox[h].push_back(r);++n.stunProbes;return true;
+        n.inbox[h].emplace_back(r,stunServer,19308);++n.stunProbes;return true;
     }
     assert(ip==peer);
     if(size>=2&&data[0]==0x81&&data[1]==201){assert(port==47998&&n.ports[h]==49005);++n.rr;return true;}
@@ -175,7 +190,7 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
 }
 long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned) {
     auto& q=static_cast<Net*>(p)->inbox[h];if(q.empty())return 0;
-    const auto d=q.front();q.pop_front();assert(d.size()<=size);std::memcpy(out,d.data(),d.size());ip=peer;port=47998;return static_cast<long>(d.size());
+    const auto d=q.front();q.pop_front();assert(d.data.size()<=size);std::memcpy(out,d.data.data(),d.data.size());ip=d.ip;port=d.port;return static_cast<long>(d.data.size());
 }
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
 struct Decoder {bool started=false,stopped=false,hevc=false,hdr=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
@@ -184,9 +199,16 @@ bool sinkAudioStart(void* p,int payload,int red,unsigned channels){assert(payloa
 void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
 // The PS5 side of the playable session: one burst of input, quit once audio and rumble arrived.
 struct Player {
-    Decoder* decoder=nullptr;unsigned collects=0,finals=0,readyOn=0,readyOff=0;std::vector<media::Bytes> controls;
+    Decoder* decoder=nullptr;unsigned collects=0,finals=0,readyOn=0,readyOff=0,stopChecks=0;std::vector<media::Bytes> controls;
+    bool stays=false;       // never asks to quit (the seat ends it)
+    Channel* quitDuringPlay=nullptr; // quit once PLAY is on the wire
 };
-bool playerStop(void* p){auto& pl=*static_cast<Player*>(p);return (pl.collects>=50&&pl.decoder->audio.size()>=3&&!pl.controls.empty())||pl.collects>=20000;}
+bool playerStop(void* p) {
+    auto& pl=*static_cast<Player*>(p);++pl.stopChecks;
+    if(pl.quitDuringPlay)return !pl.quitDuringPlay->sent.empty()&&pl.quitDuringPlay->sent.back().rfind("PLAY ",0)==0;
+    if(pl.stays)return pl.collects>=20000;
+    return (pl.collects>=50&&pl.decoder->audio.size()>=3&&!pl.controls.empty())||pl.collects>=20000;
+}
 void playerReady(void* p,bool ready){auto& pl=*static_cast<Player*>(p);++(ready?pl.readyOn:pl.readyOff);}
 void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vector<std::uint8_t>>& out) {
     auto& pl=*static_cast<Player*>(p);
@@ -267,6 +289,8 @@ int main() {
     assert(net.stunProbes==2&&logged("stun-probe s1.stun.gamestream.nvidia.com socket=video local=49005 mapped=203.0.x.x:50005 portPreserved=0"));
     assert(logged("stun-probe s1.stun.gamestream.nvidia.com socket=bundle local=49006 mapped=203.0.x.x:50006"));
     assert(logged("CLASSIC-STREAM resolve")==false&&logged("bundle targets 203.0.113.9:{47999}"));
+    // Datagrams keep their source: the bundle peer answers from :47999, the STUN server from :19308.
+    assert(logged("CLASSIC-PROBE stream bundle peer port 47999 answered first")&&!logged("stun-probe stray datagram"));
     assert(logged("shape=type=0001 len=")&&logged("0024:4 802a:8 0025:0 0008:20 8028:4]"));
     assert(logged("reason=\"time limit reached\"")&&logged("setup=200 announce=200 play=200 frames=3 key=1"));
     // Never logged: ICE password, ping payload, runtime key, session ID.
@@ -280,8 +304,12 @@ int main() {
         Channel quiet;quiet.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply};
         Net busy;busy.channel=&quiet;busy.busy={49005};busy.step=step;Decoder idle;
         env.rtsp={&quiet,open,send,receive,close,ping};env.udp={&busy,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};env.sink={&idle,sinkStart,sinkFrame,sinkStats,sinkStop};
-        const auto fallback=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+        classic::ProbeTarget asked;if(step==7){useBareSeat=true;assert(classic::parseTarget("1920x1080@60 sdr",asked));}
+        const auto fallback=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,asked);
+        useBareSeat=false;
         assert(fallback.released&&fallback.rtspSetup!=200&&!idle.started);
+        // A seat that reports no geometry streams the profile that was asked for.
+        if(step==7)assert(logged("CLASSIC-PROBE stream start 1920x1080@60 codec=HEVC"));
         if(step==1)assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-adjacent video=50000 bundle=50001 pool=2")&&busy.ports.size()==2);
         else assert(logged("CLASSIC-PROBE stream reserved selection=dynamic-independent video=50000 bundle=50007 pool=64")&&busy.ports.size()==64&&busy.closed==64);
         assert(logged("CLASSIC-PROBE stream sockets video="));
@@ -327,6 +355,47 @@ int main() {
         assert(rumble&&logged("CLASSIC-PROBE stream rumble #1 sid=0 bytes=10"));
         assert(playDecoder.started&&playDecoder.stopped&&playDecoder.units.size()==2);
         for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find(serverPassword)==std::string::npos);
+    }
+    // Playable failures: 1 the seat closes DTLS mid-session (dead input must end the stream),
+    // 2 the seat certificate does not match DESCRIBE (nothing from the bundle is used, no PLAY),
+    // 3 the user quits while PLAY is pending and the seat never answers it.
+    for(int variant=1;variant<=3;++variant) {
+        notes.clear();methods.clear();
+        Channel playChannel;Net playNet;playNet.channel=&playChannel;playNet.play=true;Decoder playDecoder;Player player;player.decoder=&playDecoder;
+        classic::dtls::Endpoint playSeat,stranger;std::string fp,other,err;assert(playSeat.init(false,fp,err)&&stranger.init(false,other,err));
+        playNet.seat=&playSeat;playNet.clock=&clock;
+        classic::sctp::Association sctp(0x5ea75ea9,78);classic::sctp::DataChannels seatCh(sctp);playNet.sctp=&sctp;playNet.channels=&seatCh;
+        playNet.keyframe=net.keyframe;playNet.delta=net.delta;
+        playNet.closeAfterRumble=variant==1;player.stays=variant==1;
+        if(variant==3){playChannel.silentPlay=true;player.quitDuringPlay=&playChannel;}
+        const auto sdp=describeFor(variant==2?other:fp);
+        const std::string reply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(sdp.size())+"\r\n\r\n"+sdp;
+        playChannel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",reply,
+            std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
+        classic::Environment play;play.request=cloud;play.note=note;play.maxPolls=1;play.verbose=true;
+        play.rtsp={&playChannel,open,send,receive,close,ping};
+        play.level=4;play.streamMs=0;play.stallMs=600000;
+        play.udp={&playNet,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
+        play.sink={&playDecoder,sinkStart,sinkFrame,sinkStats,sinkStop,sinkAudioStart,sinkAudio};
+        play.session={&player,playerStop,playerReady,playerCollect,playerControl};
+        play.clock=fakeClock;play.clockContext=&clock;
+        classic::ProbeTarget target;assert(classic::parseTarget("3840x2160@120 sdr play",target));
+        const auto r=classic::run(play,"https://alloc.example/","en-US","jwt","device",game,target);
+        if(std::getenv("CLASSIC_TEST_VERBOSE"))for(const auto& l:notes)std::puts(l.c_str());
+        assert(r.released&&!r.seatHeld()&&methods.back()=="DELETE"&&playChannel.sent.back().rfind("TEARDOWN ",0)==0);
+        if(variant==1) {
+            assert(r.rtspPlay==200&&r.pictureShown()&&!r.userQuit&&player.collects<20000);
+            assert(logged("reason=\"the control connection closed (DTLS)\"")&&std::string(r.reason)=="the control connection closed (DTLS)");
+            assert(player.readyOn==1&&player.readyOff==1&&logged("CLASSIC-PROBE stream input released"));
+        } else if(variant==2) {
+            assert(r.rtspPlay==-1&&!r.pictureShown()&&!playDecoder.started&&playSeat.state()!=classic::dtls::State::connected);
+            for(const auto& sent:playChannel.sent)assert(sent.rfind("PLAY ",0)!=0);
+            assert(logged("(seat certificate does not match DESCRIBE)")&&!logged("audio keys")&&!logged("sctp established"));
+            assert(std::string(r.reason)=="the control connection did not come up (DTLS certificate mismatch)"&&player.readyOn==0);
+        } else {
+            assert(r.userQuit&&!r.pictureShown()&&logged("CLASSIC-PROBE stream stop: user quit during PLAY")&&!logged("PLAY got no answer"));
+        }
     }
     std::puts("classic stream: SETUP/ANNOUNCE/PLAY, NATT, SRTP-GCM video, frame assembly, RR, port fallback, bundle DTLS before PLAY, playable session (audio, input, rumble, quit) and release passed");
 }

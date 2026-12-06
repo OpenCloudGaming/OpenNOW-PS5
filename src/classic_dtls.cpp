@@ -35,6 +35,7 @@ struct Endpoint::Impl {
     std::deque<Bytes> inbox;std::vector<Bytes>* outbox=nullptr;
     std::uint64_t now=0,timerStart=0;std::uint32_t intermediate=0,final=0;
     State current=State::idle;int error=0;unsigned sent=0;bool ready=false;
+    bool pinned=false;std::string pin; // normalized expected peer fingerprint
     std::uint8_t material[60]{};bool haveMaterial=false;
     // TLS 1.2 master secret -> RFC 5705 exporter with the DTLS-SRTP label (as libpeer does).
     static void exportKeys(void* p,mbedtls_ssl_key_export_type type,const unsigned char* secret,std::size_t secretSize,
@@ -134,12 +135,25 @@ State Endpoint::step(std::uint64_t nowMs,std::vector<Bytes>& out) {
     s.outbox=&out;
     for(int guard=0;guard<64;++guard) {
         const int r=mbedtls_ssl_handshake(&s.ssl);
-        if(!r){s.current=State::connected;break;}
+        if(!r) {
+            if(s.pinned) {
+                const auto* peer=mbedtls_ssl_get_peer_cert(&s.ssl);
+                const auto actual=peer?normalizeFingerprint(hexFingerprint(peer->raw.p,peer->raw.len)):std::string();
+                if(s.pin.empty()||actual!=s.pin) {
+                    // Wrong seat certificate: no application data, no keying material.
+                    mbedtls_ssl_send_alert_message(&s.ssl,MBEDTLS_SSL_ALERT_LEVEL_FATAL,MBEDTLS_SSL_ALERT_MSG_BAD_CERT);
+                    std::memset(s.material,0,sizeof(s.material));s.haveMaterial=false;
+                    s.current=State::failed;s.error=errorPeerFingerprint;break;
+                }
+            }
+            s.current=State::connected;break;
+        }
         if(r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE){if(s.inbox.empty())break;continue;}
         s.current=State::failed;s.error=r;break;
     }
     s.outbox=nullptr;return s.current;
 }
+void Endpoint::expectPeer(const std::string& fingerprint) {impl->pinned=true;impl->pin=normalizeFingerprint(fingerprint);}
 State Endpoint::state() const {return impl->current;}
 int Endpoint::lastError() const {return impl->error;}
 unsigned Endpoint::records() const {return impl->sent;}
@@ -191,8 +205,14 @@ long Endpoint::read(std::uint8_t* data,std::size_t size,std::vector<Bytes>& out)
     auto& s=*impl;if(s.current!=State::connected)return -1;
     s.outbox=&out;const int r=mbedtls_ssl_read(&s.ssl,data,size);s.outbox=nullptr;
     if(r>0)return r;
-    if(r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE)return 0;
-    s.error=r;return -1;
+    if(!r||r==MBEDTLS_ERR_SSL_WANT_READ||r==MBEDTLS_ERR_SSL_WANT_WRITE)return 0; // 0: transport EOF, which this BIO never reports
+    // close_notify, a fatal alert or any other error (mbedtls: the context is unusable).
+    s.error=r;s.current=State::failed;return -1;
+}
+void Endpoint::close(std::vector<Bytes>& out) {
+    auto& s=*impl;if(s.current!=State::connected)return;
+    s.outbox=&out;mbedtls_ssl_close_notify(&s.ssl);s.outbox=nullptr;
+    s.current=State::failed;
 }
 std::string normalizeFingerprint(const std::string& text) {
     auto value=text;

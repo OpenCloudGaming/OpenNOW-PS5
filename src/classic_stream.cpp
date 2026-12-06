@@ -264,7 +264,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     dtls::Endpoint endpoint;std::string fingerprint,dtlsError;
     const bool dtlsReady=endpoint.init(true,fingerprint,dtlsError);
     if(!dtlsReady){log("CLASSIC-PROBE stream DTLS certificate failed: %s (random fingerprint)",dtlsError.c_str());fingerprint=fingerprintText();}
-    else log("CLASSIC-STREAM DTLS certificate ready (ECDSA P-256, self-signed)");
+    else {
+        // The seat's certificate must match the DESCRIBE fingerprint (authenticated RTSPS):
+        // nothing from the bundle (SCTP, SRTP keys) is used otherwise.
+        endpoint.expectPeer(remoteFingerprint.value_or(""));
+        log("CLASSIC-STREAM DTLS certificate ready (ECDSA P-256, self-signed), seat fingerprint pinned=%d",remoteFingerprint?1:0);
+    }
     if(credentials.localUfrag.empty()||credentials.localPassword.empty()||fingerprint.empty())STOP("no entropy for ICE credentials");
 
     m::AnnounceParams params;
@@ -402,8 +407,8 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 if(keyed)audioReceiver.emplace(audioKeys);
                 std::memset(static_cast<void*>(&audioKeys),0,sizeof(audioKeys));
                 log("CLASSIC-PROBE stream audio keys %s (tag=%u bytes)",keyed?"ready":"unavailable",tag);
-            } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
-                       static_cast<unsigned>(-endpoint.lastError()),endpoint.records());
+            } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x%s records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
+                       static_cast<unsigned>(-endpoint.lastError()),endpoint.lastError()==dtls::errorPeerFingerprint?" (seat certificate does not match DESCRIBE)":"",endpoint.records());
         }
     };
     auto sendInput=[&](const std::vector<std::vector<std::uint8_t>>& packets,std::uint64_t t) {
@@ -476,7 +481,8 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             if(!lastControlKeepalive||t-lastControlKeepalive>=3000000){if(sendControl(sc::sidControlReliable,ctl::keepalive(0),t))++controlKeepalives;lastControlKeepalive=t;}
             if(inputVersion&&!activationSent) {
                 bool all=true;for(const auto& command:ctl::activationChain((t-armed)))all=sendControl(sc::sidControlReliable,command,t)&&all;
-                activationSent=true;log("CLASSIC-PROBE stream control activation sent=%d (window state 19, cursor capture, input enable)",all);
+                // A refused command (SCTP queue full) retries the whole chain on the next pass.
+                activationSent=all;log("CLASSIC-PROBE stream control activation sent=%d (window state 19, cursor capture, input enable)",all);
             }
             // Playable session: renderer input through the classic codec (SID 0 keys/buttons/wheel,
             // SID 6 mouse motion, SID 10 gamepad state). Only counts and types are logged.
@@ -625,7 +631,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             lastFrameAt=now();
             if(out.frames<=5||(frame.keyframe&&out.keyframes<=3))
                 trace("CLASSIC-STREAM frame #%llu index=%u bytes=%zu packets=%u keyframe=%d type=%d head=%02x%02x%02x%02x%02x",out.frames,frame.index,frame.bytes.size(),frame.packets,
-                    frame.keyframe,frame.frameType,frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
+                    frame.keyframe,frame.frameType,frame.bytes.empty()?0:frame.bytes[0],frame.bytes.size()>1?frame.bytes[1]:0,frame.bytes.size()>2?frame.bytes[2]:0,frame.bytes.size()>3?frame.bytes[3]:0,frame.bytes.size()>4?frame.bytes[4]:0);
             if(frame.keyframe&&out.keyframes>1&&++keyframeLogs<=10)
                 log("CLASSIC-PROBE stream keyframe #%llu index=%u bytes=%zu type=%d (recovery requests=%llu idrSent=%llu)",out.keyframes,frame.index,frame.bytes.size(),frame.frameType,recovery.keyframeRequests,recovery.idrSent);
             // Frame ACK record (upstream CompletedFrameFeedback): first packet time from the transport origin.
@@ -766,11 +772,15 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         while(!quit&&now()<until&&now()<deadline&&endpoint.state()!=dtls::State::connected&&endpoint.state()!=dtls::State::failed)
             if(!pump()){socketError=true;break;}
         if(endpoint.state()!=dtls::State::connected)
-            log("CLASSIC-PROBE stream DTLS not connected before PLAY (state=%d after %llums, bundleIn=%llu stun=%llu dtlsIn=%llu dtlsOut=%llu): sending PLAY anyway",
-                static_cast<int>(endpoint.state()),ms(armed),bundleIn,bundleStun,bundleDtls,dtlsSent);
+            log("CLASSIC-PROBE stream DTLS not connected before PLAY (state=%d after %llums, bundleIn=%llu stun=%llu dtlsIn=%llu dtlsOut=%llu): %s",
+                static_cast<int>(endpoint.state()),ms(armed),bundleIn,bundleStun,bundleDtls,dtlsSent,interactive?"not playable":"sending PLAY anyway (probe)");
     }
     if(socketError)STOP("UDP socket error before PLAY");
     if(quit){out.userQuit=true;STOP("user quit before PLAY");}
+    // A playable session needs the bundle (input, audio, control); only the probe goes on video only.
+    if(interactive&&!useDtls)STOP("the control connection is not available (%s)",unified?"unified socket":"no DTLS certificate");
+    if(interactive&&endpoint.state()!=dtls::State::connected)
+        STOP("the control connection did not come up (DTLS %s)",endpoint.lastError()==dtls::errorPeerFingerprint?"certificate mismatch":endpoint.state()==dtls::State::failed?"failed":"timed out");
     if(!disablePlay) {
         auto headers=c.common;headers.emplace_back("Session",c.session);
         rtsp::Response response;
@@ -780,6 +790,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         const bool answered=c.exchange("PLAY",c.target,headers,"",response,20000);
         if(c.idle)*c.idle=nullptr;
         inExchange=false;
+        if(quit){out.userQuit=true;STOP("user quit during PLAY");}
         if(!answered){log("CLASSIC-PROBE stream PLAY no answer: datagrams=%llu prePlay=%llu bundleIn=%llu dtls=%d",out.datagrams,prePlay,bundleIn,static_cast<int>(useDtls?endpoint.state():dtls::State::idle));STOP("PLAY got no answer");}
         out.play=response.status;log("CLASSIC-PROBE stream PLAY status=%d after=%llums prePlayDatagrams=%llu",response.status,ms(armed),prePlay);
         if(response.status!=200)STOP("PLAY failed with status %d",response.status);
@@ -793,6 +804,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             config.audioChannels,audioReceiver.has_value());
     }
     playing=true;started=now();
+    bool pictureShown=false;std::uint64_t lastPictureCheck=0;
     for(;;) {
         const auto t=now();
         if(t>=deadline)break;
@@ -805,8 +817,19 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             else std::snprintf(endReason,sizeof(endReason),"the cloud ended the session");
             stopReason=endReason;break;
         }
-        if(!out.decrypted&&t-started>=std::uint64_t(config.startupMs)*1000){
-            std::snprintf(endReason,sizeof(endReason),"no video arrived within %u s of PLAY",config.startupMs/1000);stopReason=endReason;break;
+        // Playable: the startup deadline holds until a picture is on screen (packets that never
+        // complete a frame do not count); the probe only needs authenticated video.
+        if(interactive&&!pictureShown&&sinkStarted&&c.sink.stats&&t-lastPictureCheck>=250000) {
+            lastPictureCheck=t;SinkStats sink;c.sink.stats(c.sink.context,sink);pictureShown=sink.presented>0;
+        }
+        const bool startedOk=interactive&&sinkStarted&&c.sink.stats?pictureShown:out.decrypted>0;
+        if(!startedOk&&t-started>=std::uint64_t(config.startupMs)*1000){
+            std::snprintf(endReason,sizeof(endReason),out.decrypted?"no picture within %u s of PLAY":"no video arrived within %u s of PLAY",config.startupMs/1000);stopReason=endReason;break;
+        }
+        // Playable: losing the bundle (DTLS close/alert, SCTP ABORT/SHUTDOWN) leaves dead input.
+        if(interactive&&(endpoint.state()!=dtls::State::connected||(sctpWasEstablished&&!association.established()))) {
+            std::snprintf(endReason,sizeof(endReason),"the control connection closed (%s)",endpoint.state()!=dtls::State::connected?"DTLS":"SCTP");
+            stopReason=endReason;break;
         }
         if(out.decrypted&&t-lastPacketAt>=std::uint64_t(config.stallMs)*1000){
             std::snprintf(endReason,sizeof(endReason),"no video packets for %u s (connection lost)",config.stallMs/1000);stopReason=endReason;break;

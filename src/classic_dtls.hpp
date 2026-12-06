@@ -23,6 +23,11 @@ public:
     Endpoint& operator=(const Endpoint&)=delete;
     // Generates the key and certificate; fingerprint gets "AB:CD:..." (SHA-256, upper case).
     bool init(bool client,std::string& fingerprint,std::string& error);
+    // Pins the peer certificate to the SHA-256 fingerprint from authenticated signaling (the
+    // DESCRIBE dtlsFingerprint). Once pinned, a handshake whose peer certificate is missing or
+    // does not match (an empty pin never matches) ends in failed before any application data
+    // or SRTP keys are exposed. Without a pin any self-signed peer is accepted.
+    void expectPeer(const std::string& fingerprint);
     // A record received from the peer (first byte 20..63).
     void input(const std::uint8_t*,std::size_t);
     // Drives the handshake (and its retransmission timer); outgoing records go to out.
@@ -39,11 +44,17 @@ public:
     unsigned srtpTagLength() const;      // 10 (HMAC_SHA1_80), 4 (_32), 0 when no profile was negotiated
     // Application data once connected (the SCTP association rides on this).
     bool write(const std::uint8_t*,std::size_t,std::vector<Bytes>& out);
-    long read(std::uint8_t*,std::size_t,std::vector<Bytes>& out); // >0 bytes, 0 none, <0 closed/error
+    // >0 bytes, 0 none, <0 closed/error. A close or fatal error moves the endpoint to failed,
+    // so write() refuses from then on.
+    long read(std::uint8_t*,std::size_t,std::vector<Bytes>& out);
+    // Sends close_notify and leaves connected (failed); for tests and an orderly local close.
+    void close(std::vector<Bytes>& out);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
 // "sha-256 AB:cd:.." or "abcd.." -> "ABCD.." (hex only) for comparisons.
 std::string normalizeFingerprint(const std::string&);
+// lastError() after a pinned handshake met a missing or different peer fingerprint.
+inline constexpr int errorPeerFingerprint=-0x2700; // MBEDTLS_ERR_X509_CERT_VERIFY_FAILED
 }

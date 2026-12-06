@@ -88,7 +88,7 @@ void Association::peerInit(const std::uint8_t* c,std::size_t size,bool ack) {
     const std::uint16_t outbound=be16(c+12),inbound=be16(c+14);const std::uint32_t tsn=be32(c+16);
     const bool restart=peerInitSeen_&&tag!=peerTag_;
     peerTag_=tag;peerInbound_=inbound;
-    if(!peerInitSeen_||restart){cumulative_=static_cast<std::uint64_t>(tsn)+(1ull<<32)-1;cumulativeKnown_=true;above_.clear();fragments_.clear();}
+    if(!peerInitSeen_||restart){cumulative_=static_cast<std::uint64_t>(tsn)+(1ull<<32)-1;cumulativeKnown_=true;above_.clear();fragments_.clear();retained_=0;}
     peerInitSeen_=true;
     std::string params;char t[48];
     for(std::size_t at=20;at+4<=size;) {
@@ -100,6 +100,12 @@ void Association::peerInit(const std::uint8_t* c,std::size_t size,bool ack) {
     std::snprintf(t,sizeof(t),"%s in",ack?"INIT-ACK":"INIT");std::string event=t;
     std::snprintf(t,sizeof(t)," os=%u mis=%u restart=%d params=[",outbound,inbound,restart?1:0);
     events.push_back(event+t+params+"]");
+}
+void Association::terminate(const std::string& event) {
+    state_=State::closed;terminated_=true;control_.clear();events.push_back(event);
+}
+void Association::release(std::map<std::uint64_t,Fragment>::iterator it) {
+    retained_-=std::min(retained_,it->second.data.size());fragments_.erase(it);
 }
 void Association::becomeEstablished(const char* how) {
     if(state_==State::established)return;
@@ -145,22 +151,23 @@ void Association::input(const std::uint8_t* d,std::size_t size,std::uint64_t now
             const bool ours=len>=16&&!std::memcmp(c+4,"ONOW",4)&&be32(c+8)==localTag_;
             if(!ours){events.emplace_back("COOKIE-ECHO with an unknown cookie (ignored)");break;}
             reply.push_back(chunk(chunkCookieAck,0,{}));
-            becomeEstablished("server INIT answered");
+            terminated_=false;becomeEstablished("server INIT answered");
             break;
         }
-        case chunkCookieAck: if(state_==State::cookieEchoed)becomeEstablished("our INIT accepted");break;
+        case chunkCookieAck: if(state_==State::cookieEchoed){terminated_=false;becomeEstablished("our INIT accepted");}break;
         case chunkData:
             if(len<16){++stats.malformed;break;}
+            if(terminated_){++stats.dataAfterClose;break;}
             if(state_!=State::established&&peerInitSeen_)becomeEstablished("data before COOKIE-ACK");
             data(c,len);sawData=true;break;
         case chunkSack: sack(c,len);break;
         case chunkForwardTsn: forwardTsn(c,len);sawData=true;break;
         case chunkHeartbeat: {++stats.heartbeats;Bytes value(c+4,c+len);reply.push_back(chunk(chunkHeartbeatAck,0,value));break;}
         case chunkHeartbeatAck: break;
-        case chunkAbort: state_=State::closed;events.push_back("ABORT in causes="+causes(c+4,len-4));break;
-        case chunkShutdown: reply.push_back(chunk(chunkShutdownAck,0,{}));state_=State::closed;events.emplace_back("SHUTDOWN in");break;
-        case chunkShutdownAck: reply.push_back(chunk(chunkShutdownComplete,0,{}));state_=State::closed;events.emplace_back("SHUTDOWN-ACK in");break;
-        case chunkShutdownComplete: state_=State::closed;events.emplace_back("SHUTDOWN-COMPLETE in");break;
+        case chunkAbort: terminate("ABORT in causes="+causes(c+4,len-4));break;
+        case chunkShutdown: reply.push_back(chunk(chunkShutdownAck,0,{}));terminate("SHUTDOWN in");break;
+        case chunkShutdownAck: reply.push_back(chunk(chunkShutdownComplete,0,{}));terminate("SHUTDOWN-ACK in");break;
+        case chunkShutdownComplete: terminate("SHUTDOWN-COMPLETE in");break;
         case chunkError: events.push_back("ERROR in causes="+causes(c+4,len-4));break;
         case chunkReconfig: events.emplace_back("RE-CONFIG in (stream reset not supported, ignored)");break;
         default: {
@@ -181,8 +188,13 @@ void Association::data(const std::uint8_t* c,std::size_t len) {
     const std::uint64_t tsn=extendPeer(be32(c+4));
     if(tsn<=cumulative_||above_.count(tsn)){++stats.duplicates;return;}
     if(tsn-cumulative_>65536){++stats.malformed;return;}
+    // Receive budget: incomplete messages never hold more than the advertised window. Past it the
+    // oldest partial data goes first (a message beyond maxMessage cannot complete anyway).
+    const std::size_t size=len-16;
+    while(!fragments_.empty()&&retained_+size>receiveWindow){release(fragments_.begin());++stats.reassemblyDropped;}
+    if(size>receiveWindow){++stats.malformed;return;}
     Fragment f;f.flags=c[1];f.sid=be16(c+8);f.ssn=be16(c+10);f.ppid=be32(c+12);f.data.assign(c+16,c+len);
-    above_.insert(tsn);fragments_[tsn]=std::move(f);
+    above_.insert(tsn);retained_+=size;fragments_[tsn]=std::move(f);
     advanceCumulative();
     deliver(tsn);
 }
@@ -193,21 +205,21 @@ void Association::advanceCumulative() {
 void Association::deliver(std::uint64_t at) {
     auto it=fragments_.find(at);if(it==fragments_.end())return;
     std::uint64_t first=at,last=at;const auto sid=it->second.sid;
-    while(!(fragments_[first].flags&flagBegin)) {
+    while(!(fragments_.find(first)->second.flags&flagBegin)) {
         const auto prev=fragments_.find(first-1);
         if(prev==fragments_.end()||prev->second.sid!=sid||(prev->second.flags&flagEnd))return;
         first=first-1;
     }
-    while(!(fragments_[last].flags&flagEnd)) {
+    while(!(fragments_.find(last)->second.flags&flagEnd)) {
         const auto next=fragments_.find(last+1);
         if(next==fragments_.end()||next->second.sid!=sid||(next->second.flags&flagBegin))return;
         last=last+1;
     }
-    Message m;m.sid=sid;m.ppid=fragments_[first].ppid;
-    std::size_t total=0;for(auto t=first;t<=last;++t)total+=fragments_[t].data.size();
-    if(total>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)fragments_.erase(t);return;}
+    Message m;m.sid=sid;m.ppid=fragments_.find(first)->second.ppid;
+    std::size_t total=0;for(auto t=first;t<=last;++t)total+=fragments_.find(t)->second.data.size();
+    if(total>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));return;}
     m.data.reserve(total);
-    for(auto t=first;t<=last;++t){auto& d=fragments_[t].data;m.data.insert(m.data.end(),d.begin(),d.end());fragments_.erase(t);}
+    for(auto t=first;t<=last;++t){const auto f=fragments_.find(t);auto& d=f->second.data;m.data.insert(m.data.end(),d.begin(),d.end());release(f);}
     ++stats.messagesIn;inbox.push_back(std::move(m));
 }
 void Association::forwardTsn(const std::uint8_t* c,std::size_t len) {
@@ -216,11 +228,11 @@ void Association::forwardTsn(const std::uint8_t* c,std::size_t len) {
     const std::uint64_t target=extendPeer(be32(c+4));
     if(target<=cumulative_)return;
     cumulative_=target;
-    for(auto it=fragments_.begin();it!=fragments_.end();)it=it->first<=cumulative_?fragments_.erase(it):std::next(it);
+    while(!fragments_.empty()&&fragments_.begin()->first<=cumulative_)release(fragments_.begin());
     advanceCumulative();
 }
 Bytes Association::sackChunk() const {
-    Bytes v;put32(v,static_cast<std::uint32_t>(cumulative_));put32(v,receiveWindow);
+    Bytes v;put32(v,static_cast<std::uint32_t>(cumulative_));put32(v,static_cast<std::uint32_t>(receiveWindow-std::min<std::size_t>(retained_,receiveWindow)));
     std::vector<std::pair<std::uint16_t,std::uint16_t>> gaps;
     for(auto it=above_.begin();it!=above_.end()&&gaps.size()<32;) {
         const auto start=*it;auto end=start;++it;
@@ -270,6 +282,8 @@ void DataChannels::add(std::uint16_t sid,const std::string& label,std::uint8_t t
 }
 void DataChannels::openAll(std::uint64_t nowMs,std::vector<Bytes>& out) {
     if(!association_.established())return;
+    static const std::uint8_t ack=0x02;
+    for(auto& c:channels_)if(c.ackPending&&association_.send(c.sid,ppidControl,&ack,1,false,nowMs,out)){c.ackPending=false;c.open=true;}
     for(auto& c:channels_) {
         if(c.requested||c.remote)continue;
         Bytes open{0x03,c.type,0,0};put32(open,c.parameter);put16(open,static_cast<std::uint16_t>(c.label.size()));put16(open,0);
@@ -278,7 +292,7 @@ void DataChannels::openAll(std::uint64_t nowMs,std::vector<Bytes>& out) {
     }
 }
 const DataChannels::Channel* DataChannels::find(std::uint16_t sid) const {for(const auto& c:channels_)if(c.sid==sid)return &c;return nullptr;}
-bool DataChannels::isOpen(std::uint16_t sid) const {const auto* c=find(sid);return c&&c->open;}
+bool DataChannels::isOpen(std::uint16_t sid) const {const auto* c=find(sid);return c&&c->open&&association_.established();}
 bool DataChannels::send(std::uint16_t sid,const std::uint8_t* d,std::size_t size,std::uint64_t nowMs,std::vector<Bytes>& out) {
     const auto* c=find(sid);if(!c||!c->open)return false;
     static const std::uint8_t zero=0;
@@ -300,9 +314,10 @@ void DataChannels::process(std::uint64_t nowMs,std::vector<Bytes>& out,std::vect
             std::string label;if(12+labelSize+protocolSize<=m.data.size())label.assign(m.data.begin()+12,m.data.begin()+12+static_cast<std::ptrdiff_t>(labelSize));
             Channel* existing=nullptr;for(auto& c:channels_)if(c.sid==m.sid)existing=&c;
             if(!existing){Channel c;c.sid=m.sid;c.label=label;c.type=m.data[1];c.ordered=!(m.data[1]&0x80);c.parameter=be32(m.data.data()+4);c.remote=true;channels_.push_back(c);existing=&channels_.back();}
-            existing->open=true;
-            const std::uint8_t ack=0x02;association_.send(m.sid,ppidControl,&ack,1,false,nowMs,out);
-            std::snprintf(t,sizeof(t),"server opened channel sid=%u label=%.80s type=0x%02x",m.sid,label.c_str(),m.data[1]);events.emplace_back(t);
+            // Open only once our DCEP ACK is queued; openAll() retries one the association refused.
+            const std::uint8_t ack=0x02;const bool queued=association_.send(m.sid,ppidControl,&ack,1,false,nowMs,out);
+            existing->open=queued;existing->ackPending=!queued;
+            std::snprintf(t,sizeof(t),"server opened channel sid=%u label=%.80s type=0x%02x%s",m.sid,label.c_str(),m.data[1],queued?"":" (ACK pending)");events.emplace_back(t);
             continue;
         }
         std::snprintf(t,sizeof(t),"DCEP message type=0x%02x sid=%u bytes=%zu ignored",m.data.empty()?0:m.data[0],m.sid,m.data.size());events.emplace_back(t);

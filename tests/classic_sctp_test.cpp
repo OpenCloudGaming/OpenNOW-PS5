@@ -38,7 +38,7 @@ int main() {
 
     // 1. The seat sends INIT; we answer INIT-ACK with a cookie; its COOKIE-ECHO establishes.
     {
-        Association client(0x11111111,1000),server(0x22222222,0xfffffff0); // server TSN wraps
+        Association client(0x11111111,1000),server(0x22222222,0xfffffff8); // server TSN wraps inside the big message
         std::vector<Bytes> cOut,sOut;
         server.connect(0,sOut);assert(sOut.size()==1&&sOut[0][0]==0x13&&sOut[0][1]==0x88);
         settle(server,client,sOut,cOut,0);
@@ -58,6 +58,16 @@ int main() {
         assert(sd.send(0,version,sizeof(version),4,sOut));
         Bytes big(5000);for(std::size_t i=0;i<big.size();++i)big[i]=static_cast<std::uint8_t>(i*7);
         assert(sd.send(2,big.data(),big.size(),4,sOut));
+        {   // Six DCEP ACKs and the version message used ...f8..fe: the fragments run ffffffff, 0, 1...
+            std::vector<std::uint32_t> tsns;
+            for(const auto& p:sOut)for(std::size_t at=12;at+16<=p.size();) {
+                const std::size_t len=static_cast<std::size_t>(p[at+2]<<8|p[at+3]);
+                if(p[at]==0&&(p[at+9]|p[at+8]<<8)==2)tsns.push_back(static_cast<std::uint32_t>(p[at+4])<<24|p[at+5]<<16|p[at+6]<<8|p[at+7]);
+                at+=(len+3)&~std::size_t(3);
+            }
+            assert(tsns.size()==5&&tsns[0]==0xffffffffu&&tsns[1]==0);
+            for(const auto& p:sOut)assert(p.size()<=Association::maxPacket);
+        }
         settle(server,client,sOut,cOut,4);
         app.clear();cd.process(5,cOut,app,events);
         assert(app.size()==2&&app[0].sid==0&&app[0].data==Bytes(version,version+6)&&app[1].sid==2&&app[1].data==big);
@@ -74,6 +84,14 @@ int main() {
         assert(seen==0xfff);
         // Heartbeat is answered.
         assert(server.stats.duplicates==0);
+        // The seat aborts: channels stop reporting open and late DATA cannot revive the association.
+        std::vector<Bytes> abort{Bytes{0x13,0x88,0x13,0x88,0x11,0x11,0x11,0x11,0,0,0,0,6,0,0,4}};
+        {auto& p=abort[0];const auto c=crc32c(p.data(),p.size());for(int i=0;i<4;++i)p[8+i]=static_cast<std::uint8_t>(c>>(8*i));}
+        client.input(abort[0].data(),abort[0].size(),40000,cOut);
+        assert(!client.established()&&client.terminated()&&!cd.isOpen(0)&&!cd.send(0,version,sizeof(version),40000,cOut));
+        assert(sd.send(0,version,sizeof(version),40000,sOut));
+        const auto inboxBefore=client.inbox.size();settle(server,client,sOut,cOut,40000);
+        assert(!client.established()&&client.stats.dataAfterClose==1&&client.inbox.size()==inboxBefore&&!cd.isOpen(0));
     }
     // 2. Our INIT when the seat stays silent; the cookie exchange completes the other way.
     {
@@ -85,6 +103,18 @@ int main() {
         // A lost INIT is retransmitted by poll().
         Association lonely(0x55555555,1);std::vector<Bytes> out;lonely.connect(0,out);out.clear();
         lonely.poll(500,out);assert(out.empty());lonely.poll(1000,out);assert(out.size()==1);
+        // A DCEP ACK the association refuses (send queue full) keeps the channel closed and is retried.
+        DataChannels cd(client),sd(server);addNvstChannels(sd);
+        std::vector<Bytes> backlog;const std::uint8_t one=1;
+        for(int i=0;i<4097;++i)assert(client.send(1,ppidBinary,&one,1,false,1,backlog));
+        assert(!client.send(1,ppidBinary,&one,1,false,1,backlog)&&client.outstanding()==4097);
+        sd.openAll(2,sOut);settle(server,client,sOut,cOut,2);
+        std::vector<Message> app;std::vector<std::string> events;cd.process(3,cOut,app,events);
+        assert(!cd.isOpen(0)&&cd.find(0)&&cd.find(0)->ackPending&&events[0].find("(ACK pending)")!=std::string::npos);
+        settle(client,server,backlog,sOut,4);assert(client.outstanding()==0);
+        cd.openAll(5,cOut);assert(cd.isOpen(0)&&cd.isOpen(10)&&!cd.find(0)->ackPending);
+        settle(client,server,cOut,sOut,5);
+        sd.process(6,sOut,app,events);for(const auto sid:{0,2,4,6,8,10})assert(sd.isOpen(static_cast<std::uint16_t>(sid)));
     }
     // 3. A raw seat INIT (port 5000, tag 0) is answered with INIT-ACK carrying its tag.
     {
@@ -110,6 +140,20 @@ int main() {
         assert(client.inbox.size()==1&&client.inbox.front().ppid==53&&client.inbox.front().data.size()==4);
         // The SACK acknowledges 45 cumulatively.
         assert(out.size()==1&&out[0][12]==3&&out[0][19]==45);
+        // A message that never ends: reassembly stays inside the 256 KiB window (oldest partial data
+        // dropped), the SACK window shrinks with what is held, and later messages still arrive.
+        auto dataChunk=[&](std::uint32_t tsn,std::uint8_t flags,std::size_t size){
+            Bytes p{0x13,0x88,0x13,0x88,0x66,0x66,0x66,0x66,0,0,0,0,0,flags,static_cast<std::uint8_t>((16+size)>>8),static_cast<std::uint8_t>(16+size)};
+            for(int i=3;i>=0;--i)p.push_back(static_cast<std::uint8_t>(tsn>>(8*i)));
+            p.insert(p.end(),{0,1,0,0,0,0,0,53});p.insert(p.end(),size,0x5a);while(p.size()%4)p.push_back(0);seal(p);return p;
+        };
+        std::uint32_t tsn=46;
+        for(int i=0;i<300;++i){const auto p=dataChunk(tsn++,i?0:2,1000);out.clear();client.input(p.data(),p.size(),0,out);}
+        assert(client.retainedBytes()<=256*1024&&client.retainedBytes()==262*1000&&client.stats.reassemblyDropped==38);
+        const std::uint32_t rwnd=static_cast<std::uint32_t>(out.back()[20])<<24|out.back()[21]<<16|out.back()[22]<<8|out.back()[23];
+        assert(out.back()[12]==3&&rwnd==256*1024-client.retainedBytes());
+        const auto whole=dataChunk(tsn++,3,8);out.clear();client.input(whole.data(),whole.size(),0,out);
+        assert(client.inbox.size()==2&&client.inbox.back().data==Bytes(8,0x5a));
     }
     std::puts("classic sctp tests passed");
 }

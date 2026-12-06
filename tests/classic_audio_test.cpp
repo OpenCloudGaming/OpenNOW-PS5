@@ -3,6 +3,7 @@
 // padding, and DTLS-SRTP key export between two classic_dtls endpoints (client and seat).
 #include "classic_audio.hpp"
 #include "classic_dtls.hpp"
+#include <cctype>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -76,6 +77,42 @@ int main() {
         const auto packet=audio::protect(send,rtp(10,0,0xabcdef01),audio::Bytes{1,2,3,4},0);
         assert(receiver.unprotect(packet.data(),packet.size(),h,out)&&out==(audio::Bytes{1,2,3,4}));
         dtls::Endpoint idle;std::uint8_t none[60];assert(!idle.srtpMaterial(none)&&idle.srtpTagLength()==0);
+    }
+    {   // Fingerprint pin (DESCRIBE dtlsFingerprint): a matching pin connects; a different or missing
+        // one fails the handshake before application data or SRTP keys; a close after connect fails
+        // the endpoint so nothing keeps writing to it.
+        auto handshake=[](dtls::Endpoint& client,dtls::Endpoint& seat){
+            std::uint64_t now=0;
+            for(int round=0;round<200&&client.state()==dtls::State::handshake;++round) {
+                std::vector<dtls::Bytes> a,b;client.step(now,a);for(const auto& r:a)seat.input(r.data(),r.size());
+                seat.step(now,b);for(const auto& r:b)client.input(r.data(),r.size());now+=10;
+            }
+        };
+        for(int pinCase=0;pinCase<3;++pinCase) {
+            dtls::Endpoint client,seat;std::string fc,fs,error;
+            assert(client.init(true,fc,error)&&seat.init(false,fs,error));
+            std::string pin=pinCase==0?"sha-256 "+fs:pinCase==1?fc:"";
+            if(pinCase==0)for(auto& ch:pin)ch=static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            client.expectPeer(pin);
+            handshake(client,seat);
+            std::uint8_t material[60];std::vector<dtls::Bytes> out;std::uint8_t buffer[64];
+            if(pinCase==0) {
+                assert(client.state()==dtls::State::connected&&client.srtpMaterial(material));
+                const std::uint8_t hello[]={1,2,3};assert(seat.write(hello,sizeof(hello),out));
+                for(const auto& r:out){client.input(r.data(),r.size());}out.clear();
+                assert(client.read(buffer,sizeof(buffer),out)==3);
+                // The largest SCTP packet (classic_sctp maxPacket) fits one record under the DTLS MTU.
+                const std::vector<std::uint8_t> packet(1100,7);assert(seat.write(packet.data(),packet.size(),out)&&out.size()==1&&out[0].size()<=1200);
+                for(const auto& r:out){client.input(r.data(),r.size());}out.clear();
+                std::uint8_t large[2048];assert(client.read(large,sizeof(large),out)==1100);
+                seat.close(out);assert(seat.state()==dtls::State::failed);
+                for(const auto& r:out){client.input(r.data(),r.size());}out.clear();
+                assert(client.read(buffer,sizeof(buffer),out)<0&&client.state()==dtls::State::failed&&!client.write(hello,sizeof(hello),out));
+            } else {
+                assert(client.state()==dtls::State::failed&&client.lastError()==dtls::errorPeerFingerprint);
+                assert(!client.srtpMaterial(material)&&client.srtpTagLength()==0&&client.read(buffer,sizeof(buffer),out)<0);
+            }
+        }
     }
     std::puts("classic audio SRTP passed");
 }
