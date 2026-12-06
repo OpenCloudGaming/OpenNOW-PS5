@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "input/rumble_output.hpp"
+#include "input/rumble_stats.hpp"
+#include <cstring>
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -37,5 +39,31 @@ int main() {
     ++notice.revision;notice.receivedAt=std::numeric_limits<std::uint64_t>::max()-100;
     assert(!off(output.update(notice,2,true,50,notice.receivedAt)));
     assert(off(output.update(notice,2,false,50,notice.receivedAt)));
+    {
+        // The live record "01 00 06 00 00 00 00 0b 00 00": pad 0, low 2816 (0x0b00), scaled to 11.
+        assert(rumbleMotors(Rumble{0,2816,0,1000},100).large_motor==11);
+        RumbleStats stats;char line[200]={};
+        assert(!stats.summary(1000,line,sizeof(line)));
+        RumbleBatch zero{};zero[0]=Rumble{0,0,0,1000};
+        RumbleBatch strong{};strong[0]=Rumble{0,2816,0,1000};strong[1]=Rumble{1,0,40000,1000};
+        stats.message(zero);stats.message(strong);stats.message(RumbleBatch{});
+        stats.pad({11,0});stats.pad({0,0});
+        assert(!stats.summary(1000+RumbleStats::periodUs-1,line,sizeof(line)));
+        assert(stats.summary(1000+RumbleStats::periodUs,line,sizeof(line)));
+        assert(!std::strcmp(line,"CLASSIC-STREAM rumble 5s messages=2 nonzero=1 max low=2816 high=40000 | pad writes=2 max large=11 small=0"));
+        // Quiet windows log nothing; the next window starts from zero, the total keeps the peaks.
+        assert(!stats.summary(1000+2*RumbleStats::periodUs,line,sizeof(line)));
+        stats.message(zero);
+        assert(stats.summary(1000+3*RumbleStats::periodUs,line,sizeof(line)));
+        assert(!std::strcmp(line,"CLASSIC-STREAM rumble 5s messages=1 nonzero=0 max low=0 high=0 | pad writes=0 max large=0 small=0"));
+        stats.total(line,sizeof(line));
+        assert(!std::strcmp(line,"CLASSIC-STREAM rumble total messages=3 nonzero=1 peak low=2816 high=40000 | pad writes=2 peak large=11 small=0"));
+        // A long session stops summarising after maxSummaries lines.
+        unsigned lines=0;std::uint64_t t=1000+3*RumbleStats::periodUs;
+        for(unsigned i=0;i<2*RumbleStats::maxSummaries;++i){stats.message(strong);t+=RumbleStats::periodUs;lines+=stats.summary(t,line,sizeof(line));}
+        assert(lines==RumbleStats::maxSummaries-2);
+        stats.reset();assert(!stats.totals().any());
+    }
+    std::puts("Rumble stats summaries and totals passed");
     std::puts("Rumble expiry, session isolation, disconnect/capture stops and intensity changes passed");
 }

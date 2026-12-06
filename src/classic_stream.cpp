@@ -465,9 +465,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                             log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu raw=%s",out.rumble,message.sid,len,hex);}
                     }
                     if(code==0x010a&&++code010aLogs<=4) {
-                        // Unhandled upstream too (nvst_server_control: 0x10a..0x111). First bytes only, to identify it.
-                        char hex[3*16+1]={};for(std::size_t i=0;i<len&&i<16;++i)std::snprintf(hex+3*i,4,"%02x ",data[at+4+i]);
-                        log("CLASSIC-STREAM control 0x010a #%llu sid=%u bytes=%zu head=%s",code010aLogs,message.sid,len,hex);
+                        // Unhandled upstream too (nvst_server_control: 0x10a..0x111). A JSON document: about
+                        // 600 characters of it with identifiers, tokens and names redacted, in two lines
+                        // (a log line holds 512 bytes).
+                        const auto json=ctl::redactedJson(data.data()+at+4,len,600);
+                        log("CLASSIC-STREAM control 0x010a #%llu sid=%u bytes=%zu json[1/2]=%.300s",code010aLogs,message.sid,len,json.c_str());
+                        if(json.size()>300)log("CLASSIC-STREAM control 0x010a #%llu json[2/2]=%.310s",code010aLogs,json.c_str()+300);
                     }
                     if((code==0x0104||code==0x0105)&&len>=4) {
                         idleSeconds=static_cast<std::uint32_t>(data[at+4]|data[at+5]<<8|data[at+6]<<16|static_cast<std::uint32_t>(data[at+7])<<24);

@@ -106,6 +106,8 @@ struct Model {
     const HomeTile& tile;
     Motion* motion=nullptr;
     const NetworkView* network=nullptr;
+    const char* vibrationTest=nullptr; // Settings > Controller > Test vibration status line
+    int vibrationTestMode=-1;          // last vibration mode tried, -1 before the first test
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats=""; };

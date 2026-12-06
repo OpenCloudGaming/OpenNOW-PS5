@@ -400,7 +400,22 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mouse_sensitivity==10);
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
-        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
+        {
+            // Test vibration: each Cross tries the next vibration mode and plays a full-strength
+            // pulse through scePadSetVibration, logged as "PAD test"; the draft does not change.
+            const auto before=draft;
+            press(PS5_PAD_BUTTON_CROSS);
+            assert(testVibrationMode==0&&testMotors.large_motor==255&&testMotors.small_motor==255&&draft==before);
+            assert(testNotes.back()=="PAD test mode=0 mode rc=0x00000000 vibration large=255 small=255 rc=0x00000000");
+            assert(vibrationTestMode==0&&std::strstr(vibrationTestStatus,"Mode 0 played"));
+            testButtons=0;draw(canvas);assert(testMotors.large_motor==255);
+            press(PS5_PAD_BUTTON_CROSS);assert(testVibrationMode==1&&testNotes.back().find("PAD test mode=1 ")==0);
+            testNow+=500000;testButtons=0;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
+            assert(command.load()==0&&draft==before);
+        }
+        press(PS5_PAD_BUTTON_UP);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
         assert(!draft.swap_cross_circle);
         press(PS5_PAD_BUTTON_CROSS);assert(draft.swap_cross_circle);
         assert(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::buttonSwapBit);
@@ -699,8 +714,9 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     publishedInputReady=true;++publishedStreamGeneration;
     publishedRumble={{0,65535,32768,1000},testNow,1,publishedStreamGeneration};draw(canvas);
     assert(testMotors.large_motor==255&&testMotors.small_motor==128);
-    // The pad was opened once with the compatible vibration mode, and the write is logged.
-    assert(testVibrationMode==1&&testVibrationModeCalls==1);
+    // The pad was opened once with the compatible vibration mode (then the two settings tests,
+    // the last one mode 1), and the write is logged.
+    assert(testVibrationMode==1&&testVibrationModeCalls==3);
     assert(!testNotes.empty()&&testNotes.back().find("PAD vibration large=255 small=128 rc=0x00000000 mode=1 rc=0x00000000")==0);
     testNow+=1000001;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
     publishedRumble.receivedAt=testNow;++publishedRumble.revision;draw(canvas);assert(testMotors.large_motor);

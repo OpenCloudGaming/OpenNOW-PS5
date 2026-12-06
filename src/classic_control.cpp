@@ -87,6 +87,45 @@ std::string describe(const std::uint8_t* b,std::size_t size) {
     }
     return out;
 }
+namespace {
+bool sensitiveKey(const std::string& key) {
+    if(key=="messageType")return false;
+    std::string k;for(const char ch:key)k+=static_cast<char>(ch>='A'&&ch<='Z'?ch-'A'+'a':ch);
+    const auto ends=[&k](const char* s){const std::size_t n=std::strlen(s);return k.size()>=n&&k.compare(k.size()-n,n,s)==0;};
+    if(ends("id")||ends("ids")||k=="ip"||ends("ip"))return true;
+    for(const char* word:{"token","secret","key","session","user","name","mail","auth","addr","url","host","serial","guid","uuid",
+                          "account","cookie","password","signature","phone","location"})
+        if(k.find(word)!=std::string::npos)return true;
+    return false;
+}
+char printable(std::uint8_t c){return c>=0x20&&c<0x7f?static_cast<char>(c):'?';}
+}
+std::string redactedJson(const std::uint8_t* b,std::size_t size,std::size_t limit) {
+    std::string out,key;std::size_t i=0;
+    while(b&&i<size&&out.size()<limit) {
+        const std::uint8_t c=b[i];
+        if(c=='"') {
+            std::size_t end=i+1;std::string text;
+            while(end<size&&b[end]!='"'){if(b[end]=='\\'&&end+1<size){text+=printable(b[end]);++end;}text+=printable(b[end]);++end;}
+            std::size_t next=end+1;while(next<size&&(b[next]==' '||b[next]=='\n'||b[next]=='\r'||b[next]=='\t'))++next;
+            const bool isKey=next<size&&b[next]==':';
+            const auto digits=std::count_if(text.begin(),text.end(),[](char ch){return ch>='0'&&ch<='9';});
+            // Keys stay unless they look like an identifier themselves (an object keyed by ids).
+            const bool type=!isKey&&key=="messageType";
+            const bool hide=!type&&(text.size()>32||digits>=6||(!isKey&&sensitiveKey(key)));
+            if(isKey)key=text;
+            if(hide)out+="\"<"+std::to_string(text.size())+" chars>\"";else out+='"'+text+'"';
+            i=end+1;
+        } else if(c>='0'&&c<='9') {
+            std::size_t end=i;while(end<size&&b[end]>='0'&&b[end]<='9')++end;
+            if(end-i>=8||sensitiveKey(key))out+='#';else out.append(reinterpret_cast<const char*>(b+i),end-i);
+            i=end;
+        } else {out+=printable(c);++i;}
+    }
+    if(b&&i<size){out.resize(std::min(out.size(),limit));out+="...";}
+    else if(out.size()>limit){out.resize(limit);out+="...";}
+    return out;
+}
 
 void BandwidthEstimator::observe(std::uint32_t frame,std::uint32_t sequence,std::uint32_t timestamp,std::size_t bytes,bool started,bool ended,std::uint64_t at) {
     if(!firstArrival_)firstArrival_=at;

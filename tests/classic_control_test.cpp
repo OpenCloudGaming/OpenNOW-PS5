@@ -89,5 +89,19 @@ int main() {
         assert(episode.admit(5,-1,true,false,2000)&&!episode.invalidating()&&!episode.keyframeNeeded()&&!episode.idrDue(3000));
         assert(!episode.admit(8,1,false,false,4000)&&episode.admit(9,-1,false,false,5000)&&episode.keyframeNeeded());
     }
+    {
+        // 0x010a payloads are JSON: keys and short enum-like values stay, identifiers do not.
+        const std::string json=R"({"messageType":"controllerHapticsConfiguration","sessionId":"abc","value":{"mode":"dualSense","gain":75,)"
+                               R"("deviceName":"Jo","stamp":1712345678901,"hash":"0123456789abcdef","note":"a\"b","1234567":true}})";
+        const auto* p=reinterpret_cast<const std::uint8_t*>(json.data());
+        const auto red=redactedJson(p,json.size(),600);
+        assert(red==R"({"messageType":"controllerHapticsConfiguration","sessionId":"<3 chars>","value":{"mode":"dualSense","gain":75,)"
+                    R"("deviceName":"<2 chars>","stamp":#,"hash":"<16 chars>","note":"a\"b","<7 chars>":true}})");
+        assert(redactedJson(p,json.size(),20)==R"({"messageType":"cont...)");
+        const std::uint8_t binary[]={'{',0x01,'1','2','}'};
+        assert(redactedJson(binary,sizeof(binary),600)=="{?12}");
+        const std::string userCount=R"({"userCount":3})";
+        assert(redactedJson(reinterpret_cast<const std::uint8_t*>(userCount.data()),userCount.size(),600)==R"({"userCount":#})");
+    }
     std::puts("classic control tests passed");
 }
