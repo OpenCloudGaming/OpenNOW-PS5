@@ -347,7 +347,15 @@ Lines to read (all `CLASSIC-PROBE stream ...` lines are guaranteed in the log):
 * `stream DTLS start after=..ms trigger=inbound-stun|timeout`, `CLASSIC-STREAM bundle ICE check
   #n`, `bundle datagram #n from=.. first=.. stun=..`, `bundle DTLS out #n bytes=.. type=..`,
   then `stream DTLS connected after=..ms cipher=.. srtp=.. peerFingerprintMatch=1` or
-  `stream DTLS failed ... error=-0x....` / `DTLS not connected before PLAY (...)`.
+  `stream DTLS failed ... error=-0x....` / `DTLS not connected before PLAY (...)`. The seat
+  certificate is pinned to the DESCRIBE `dtlsFingerprint` (authenticated RTSPS): a missing or
+  different fingerprint fails the handshake (`error=-0x2700 (seat certificate does not match
+  DESCRIBE)`) before any SCTP data or SRTP key is used. A playable session stops before PLAY
+  when DTLS is not connected (`the control connection did not come up (...)`, Auto then falls
+  back to WebRTC); only the probe still sends PLAY for video alone. After PLAY, a DTLS close or
+  alert, or an SCTP ABORT/SHUTDOWN, ends a playable session (`the control connection closed
+  (DTLS|SCTP)`) instead of leaving it without input. SCTP packets are at most 1100 bytes so each
+  fits one DTLS record under the 1200-byte MTU.
 * RTSP: `CLASSIC-RTSP <METHOD> raw bytes=.. first="..."` shows each reply (stray CRLF padding
   is dropped first), `server request method=..` for anything the seat pushes.
 * `stream PLAY status=.. after=..ms prePlayDatagrams=..` or `stream PLAY no answer: ...`,
@@ -535,8 +543,14 @@ at offset 200; older records load as Auto):
   the failed-launch card.
 * **WebRTC**: the previous behaviour, classic never runs.
 
-After the first frame a classic failure is shown as an ended stream (`Classic stream ended:
-<reason>`, stream-ended card, back to the menu). Options + touchpad quits as on WebRTC, also
+After the first picture on screen (the decoder's presented count, not an assembled frame) a
+classic failure is shown as an ended stream (`Classic stream ended: <reason>`, stream-ended
+card, back to the menu); before it, Auto falls back to WebRTC. A playable session must show a
+picture within 20 s of PLAY (`no picture within 20 s of PLAY`). When the classic seat could not
+be released (DELETE failed), no SDR retry or WebRTC launch follows (it would meet the seat
+still held): the card says the seat was not released. The create request carries
+`enablePersistingInGameSettings` as the WebRTC one does (Keep game settings and the title's
+support). Options + touchpad quits as on WebRTC, also
 during the queue; a user quit shows no error.
 
 ### Profile
@@ -667,8 +681,9 @@ never sent the HDR ANNOUNCE, hence their BT.709 SPS.
 
 Profile: a 4K HDR preset (Settings -> Streaming, e.g. `4K120 HDR / HEVC`), HDR enabled on the
 PS5 and the TV; engine **Auto** (or Classic). Game: one whose store version supports HDR (the user's
-test title is Indiana Jones and the Great Circle; enable HDR in the game's video settings once the
-stream shows `HDR`).
+test title is Indiana Jones and the Great Circle). The stream starts SDR: while the overlay shows
+`SDR (enable HDR in game)`, turn HDR on in the game's video settings, then check that the overlay
+changes to `HDR`.
 
 Lines in `classic-stream.log`:
 
