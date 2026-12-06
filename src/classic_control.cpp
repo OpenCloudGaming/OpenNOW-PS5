@@ -87,6 +87,26 @@ std::string describe(const std::uint8_t* b,std::size_t size) {
     }
     return out;
 }
+std::string jsonString(const std::uint8_t* b,std::size_t size,const char* key) {
+    if(!b||!key)return {};
+    const std::string needle='"'+std::string(key)+'"';
+    const std::string text(reinterpret_cast<const char*>(b),size);
+    std::size_t i=0;
+    const auto space=[&]{while(i<size&&(text[i]==' '||text[i]=='\t'||text[i]=='\r'||text[i]=='\n'))++i;};
+    // The member name: a quoted occurrence followed by a colon (a string value with the same text is skipped).
+    for(auto at=text.find(needle);;at=text.find(needle,at+1)) {
+        if(at==std::string::npos)return {};
+        i=at+needle.size();space();
+        if(i<size&&text[i]==':')break;
+    }
+    ++i;space();if(i>=size||text[i]!='"')return {};
+    std::string out;
+    for(++i;i<size&&text[i]!='"'&&out.size()<48;++i) {
+        const char c=text[i];
+        out+=(c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='.'||c=='-'?c:'?';
+    }
+    return out;
+}
 
 void BandwidthEstimator::observe(std::uint32_t frame,std::uint32_t sequence,std::uint32_t timestamp,std::size_t bytes,bool started,bool ended,std::uint64_t at) {
     if(!firstArrival_)firstArrival_=at;

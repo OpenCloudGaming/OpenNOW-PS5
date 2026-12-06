@@ -4,18 +4,23 @@
 #undef main
 #include "../src/ui/font.hpp"
 #include "../src/ui/artwork_disk.hpp"
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace { unsigned testButtons=0; bool testConnected=true; PS5_PadTouchData testTouch{};
 PS5_PadVibration testMotors{};
+int testVibrationMode=-1,testVibrationModeCalls=0,testVibrationModeRc=0;std::vector<std::string> testNotes;
 decltype(PS5_PadData::rightStick) testRightStick{128,128}; decltype(PS5_PadData::analogButtons) testTriggers{}; }
 extern "C" {
 int sceUserServiceGetInitialUser(int* user) {*user=0;return 0;}
 int scePadOpen(int,int,int,void*) {return 1;}
 int scePadReadState(int,PS5_PadData* data) {data->connected=testConnected;data->buttons=testButtons;data->touch=testTouch;data->leftStick={128,128};data->rightStick=testRightStick;data->analogButtons=testTriggers;return 0;}
 int scePadSetVibration(int,const PS5_PadVibration* value) {testMotors=*value;return 0;}
+int scePadSetVibrationMode(int,int mode) {testVibrationMode=mode;++testVibrationModeCalls;return mode==3?testVibrationModeRc:0;}
+void opennow_classic_note(const char* line) {testNotes.emplace_back(line);}
 unsigned long long testNow=1000000;
 unsigned long long sceKernelGetProcessTime() {testNow+=16000;return testNow;}
 }
@@ -396,7 +401,21 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mouse_sensitivity==10);
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
-        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::testVibration));
+        {
+            // Test vibration: Cross plays a full-strength pulse through scePadSetVibration for
+            // 500 ms, in the mode set at pad open; the draft does not change, no mode is set again.
+            const auto before=draft;
+            press(PS5_PAD_BUTTON_CROSS);
+            assert(testMotors.large_motor==255&&testMotors.small_motor==255&&draft==before&&!vibrationTestStatus[0]);
+            testButtons=0;draw(canvas);assert(testMotors.large_motor==255);
+            testNow+=500000;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
+            press(PS5_PAD_BUTTON_CROSS);assert(testMotors.large_motor==255);
+            testNow+=500000;testButtons=0;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
+            assert(command.load()==0&&draft==before&&testVibrationMode==3&&testVibrationModeCalls==1);
+        }
+        press(PS5_PAD_BUTTON_UP);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
         assert(!draft.swap_cross_circle);
         press(PS5_PAD_BUTTON_CROSS);assert(draft.swap_cross_circle);
         assert(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::buttonSwapBit);
@@ -695,6 +714,15 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     publishedInputReady=true;++publishedStreamGeneration;
     publishedRumble={{0,65535,32768,1000},testNow,1,publishedStreamGeneration};draw(canvas);
     assert(testMotors.large_motor==255&&testMotors.small_motor==128);
+    // The pad was opened once in vibration mode 3 (2 and 3 vibrate, 1 does not), logged at the
+    // stream start, and the write is logged.
+    assert(testVibrationMode==3&&testVibrationModeCalls==1);
+    assert(std::find(testNotes.begin(),testNotes.end(),std::string("PAD vibration mode=3 rc=0x00000000 (mode 3 rc=0x00000000) set at pad open"))!=testNotes.end());
+    assert(testNotes.back().find("PAD vibration large=255 small=128 rc=0x00000000 mode=3 rc=0x00000000 intensity=")==0);
+    // A pad that refuses mode 3 is put in mode 2 (the other mode that vibrates) when it reopens.
+    testVibrationModeRc=static_cast<int>(0x80920001u);pad=-1;draw(canvas);
+    assert(pad>=0&&testVibrationMode==2&&testVibrationModeCalls==3&&padVibrationMode==2&&padVibrationFirstResult==testVibrationModeRc);
+    testVibrationModeRc=0;
     testNow+=1000001;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);
     publishedRumble.receivedAt=testNow;++publishedRumble.revision;draw(canvas);assert(testMotors.large_motor);
     testConnected=false;draw(canvas);assert(!testMotors.large_motor&&!testMotors.small_motor);

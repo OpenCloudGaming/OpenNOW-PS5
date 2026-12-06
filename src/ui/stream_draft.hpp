@@ -10,7 +10,7 @@ constexpr unsigned rowBit(StreamRow row) {return 1U<<static_cast<unsigned>(row);
 constexpr unsigned audioBit=1U<<31;
 constexpr unsigned controllerBit=1U<<30,mouseBit=1U<<29,persistenceBit=1U<<28,buttonSwapBit=1U<<27;
 struct StreamCaps { bool h264Hardware=false, hevcSdr=false, hevcHdr=false; };
-enum class ControllerRow : unsigned { leftDeadzone, rightDeadzone, vibration, mouseSensitivity, persistGameSettings, swapCrossCircle, count };
+enum class ControllerRow : unsigned { leftDeadzone, rightDeadzone, vibration, mouseSensitivity, persistGameSettings, swapCrossCircle, testVibration, count };
 struct ControllerRange { int min, max, step; };
 constexpr ControllerRange controllerRanges[]={{0,50,1},{0,50,1},{0,100,10},{10,300,10}};
 inline int* controllerValue(StreamSettings& s,ControllerRow row) noexcept {
