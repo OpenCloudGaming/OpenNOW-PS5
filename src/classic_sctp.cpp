@@ -161,7 +161,7 @@ void Association::input(const std::uint8_t* d,std::size_t size,std::uint64_t now
             if(state_!=State::established&&peerInitSeen_)becomeEstablished("data before COOKIE-ACK");
             data(c,len);sawData=true;break;
         case chunkSack: sack(c,len);break;
-        case chunkForwardTsn: forwardTsn(c,len);sawData=true;break;
+        case chunkForwardTsn: if(terminated_){++stats.dataAfterClose;break;}forwardTsn(c,len);sawData=true;break;
         case chunkHeartbeat: {++stats.heartbeats;Bytes value(c+4,c+len);reply.push_back(chunk(chunkHeartbeatAck,0,value));break;}
         case chunkHeartbeatAck: break;
         case chunkAbort: terminate("ABORT in causes="+causes(c+4,len-4));break;
@@ -264,7 +264,8 @@ void Association::deliver(std::uint64_t at) {
         dropOrphan(at+1);
     while(!(fragments_.find(first)->second.flags&flagBegin)) {
         const auto prev=fragments_.find(first-1);
-        if(prev==fragments_.end()&&first-1>cumulative_)return; // a gap: the BEGIN may still arrive
+        // A gap: the BEGIN may still arrive (a TSN in above_ without a fragment was already delivered or dropped).
+        if(prev==fragments_.end()&&first-1>cumulative_&&!above_.count(first-1))return;
         if(prev==fragments_.end()||prev->second.sid!=sid||(prev->second.flags&flagEnd)) {
             // No BEGIN can come any more (the TSN before is acknowledged and gone, or ends another
             // message): drop this chain now and the rest of its message as it arrives.
@@ -278,7 +279,7 @@ void Association::deliver(std::uint64_t at) {
             // Still incomplete. It can never end when the next TSN starts another message or is
             // already acknowledged and gone: drop it. A chain past maxMessage can never be
             // delivered either: drop it and the rest of that message as it arrives.
-            const bool unfinished=next!=fragments_.end()||last+1<=cumulative_;
+            const bool unfinished=next!=fragments_.end()||last+1<=cumulative_||above_.count(last+1);
             std::size_t held=0;for(auto t=first;t<=last;++t)held+=fragments_.find(t)->second.data.size();
             if(unfinished||held>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));if(!unfinished)discardNext_=last+1;}
             return;

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 using namespace opennow::classic::sctp;
 namespace {
@@ -157,6 +158,18 @@ int main() {
         };
         auto window=[&]{return static_cast<std::uint32_t>(out.back()[20])<<24|out.back()[21]<<16|out.back()[22]<<8|out.back()[23];};
         auto cumulative=[&]{return static_cast<std::uint32_t>(out.back()[16])<<24|out.back()[17]<<16|out.back()[18]<<8|out.back()[19];};
+        // A SACK reports a TSN as received when it is at or below the cumulative TSN or inside a
+        // gap-ack block (count at bytes 24-25, 16-bit start/end offsets from byte 28).
+        auto covered=[](const Bytes& sack,std::uint32_t tsn){
+            const std::uint32_t cum=static_cast<std::uint32_t>(sack[16])<<24|sack[17]<<16|sack[18]<<8|sack[19];
+            if(static_cast<std::int32_t>(tsn-cum)<=0)return true;
+            const unsigned blocks=sack[24]<<8|sack[25];assert(sack.size()>=28+4*blocks);
+            for(unsigned k=0;k<blocks;++k) {
+                const std::uint32_t start=sack[28+4*k]<<8|sack[29+4*k],end=sack[30+4*k]<<8|sack[31+4*k];
+                if(tsn-cum>=start&&tsn-cum<=end)return true;
+            }
+            return false;
+        };
         std::uint32_t tsn=46;
         for(int i=0;i<300;++i) {
             const auto p=dataChunk(tsn++,i?0:2,1000);out.clear();client.input(p.data(),p.size(),0,out);
@@ -170,6 +183,9 @@ int main() {
         const std::uint32_t hole=tsn++;
         for(int i=0;i<270;++i){const auto p=dataChunk(tsn++,0,1000);out.clear();client.input(p.data(),p.size(),0,out);}
         assert(client.stats.reassemblyRefused==8&&client.retainedBytes()==262*1000&&cumulative()==346);
+        // The gap blocks cover the kept chain (offsets 2-263) and never the refused TSNs.
+        for(std::uint32_t t=hole+1;t<tsn;++t)assert(covered(out.back(),t)==(t-346<=263));
+        assert(!covered(out.back(),hole)&&!covered(out.back(),346+264));
         const auto head=dataChunk(hole,2,1000);out.clear();client.input(head.data(),head.size(),0,out);
         assert(cumulative()==hole+262&&client.retainedBytes()==0); // 263 kB chain: past maxMessage, dropped
         for(std::uint32_t t=hole+263;t<tsn;++t){const auto p=dataChunk(t,t+1==tsn?1:0,1000);out.clear();client.input(p.data(),p.size(),0,out);}
@@ -216,6 +232,21 @@ int main() {
         out.clear();client.input(whole.data(),whole.size(),0,out);out.clear();client.input(first.data(),first.size(),0,out);
         assert(client.inbox.size()==8&&client.retainedBytes()==0&&cumulative()==tsn+1);
         tsn+=2;
+        // A neighbour already delivered (received above a gap, gone from the fragments) is not a
+        // gap: an END-only after it, or a BEGIN-only before it, is never held.
+        {
+            const std::uint32_t gap=tsn;
+            auto w=dataChunk(gap+1,3,8),endOnly=dataChunk(gap+2,1,1000);
+            out.clear();client.input(w.data(),w.size(),0,out);out.clear();client.input(endOnly.data(),endOnly.size(),0,out);
+            assert(client.inbox.size()==9&&client.retainedBytes()==0&&covered(out.back(),gap+2)&&!covered(out.back(),gap));
+            auto beginOnly=dataChunk(gap+4,2,1000);w=dataChunk(gap+5,3,8);
+            out.clear();client.input(w.data(),w.size(),0,out);out.clear();client.input(beginOnly.data(),beginOnly.size(),0,out);
+            assert(client.inbox.size()==10&&client.retainedBytes()==0);
+            w=dataChunk(gap+3,3,8);out.clear();client.input(w.data(),w.size(),0,out);
+            w=dataChunk(gap,3,8);out.clear();client.input(w.data(),w.size(),0,out);
+            assert(client.inbox.size()==12&&client.retainedBytes()==0&&cumulative()==gap+5&&window()==256*1024);
+            tsn=gap+6;
+        }
         // A peer that ignores a_rwnd: later fragments fill the window, then the missing in-order
         // BEGIN arrives while its END is still missing. It cannot be held, and acknowledging it
         // would lose a reliable message: the association ends with ABORT and no SACK.
@@ -239,37 +270,56 @@ int main() {
                 assert(sackOf(out)&&cumulativeOf(*sackOf(out))==t-1);
             }
             assert(a->retainedBytes()==262*1000&&a->stats.reassemblyRefused==0);
+            for(std::uint32_t i=0;i<266;++i)assert(covered(*sackOf(out),t+i)==(i>=2&&i<264));
+            // One more later fragment would pass the window: refused, never reported as received.
+            const auto over=dataChunk(t+264,0,1000);out.clear();a->input(over.data(),over.size(),0,out);
+            assert(a->stats.reassemblyRefused==1&&sackOf(out)&&!covered(*sackOf(out),t+264)&&covered(*sackOf(out),t+263));
             const auto begin=dataChunk(t,2,1000);out.clear();a->input(begin.data(),begin.size(),0,out);
             assert(abortOnly(out)&&!sackOf(out)&&a->closed()&&!a->established()&&a->retainedBytes()==0&&a->stats.windowOverrun==1);
             const auto end=dataChunk(t+1,1,1000);out.clear();a->input(end.data(),end.size(),0,out);
             assert(out.empty()&&a->stats.dataAfterClose==1&&a->inbox.empty());
+            // A late FORWARD-TSN gets no SACK either (it would acknowledge the discarded BEGIN).
+            Bytes late{0x13,0x88,0x13,0x88,0x66,0x66,0x66,0x66,0,0,0,0,192,0,0,8,0,0,0,static_cast<std::uint8_t>(t-1)};seal(late);
+            out.clear();a->input(late.data(),late.size(),0,out);assert(out.empty()&&a->stats.dataAfterClose==2);
         }
         // Any flags, streams and arrival order within a few TSNs: what is held never passes the
         // 256 KiB window. A window overrun ends the association (ABORT, no SACK) and the fuzz
         // starts a new one; otherwise every SACK covers exactly the TSNs taken.
         std::size_t peak=0;unsigned aborts=0;
         std::unique_ptr<Association> a;std::uint32_t next=fresh(a);
-        auto send=[&](const Bytes& p)->bool{
+        // TSNs this association took (refused ones are retransmitted later); every SACK must report
+        // exactly those as received over the TSNs being sent.
+        std::set<std::uint32_t> accepted;std::uint32_t lo=0,hi=0;
+        auto send=[&](std::uint32_t tsn,const Bytes& p)->bool{
+            const auto refused=a->stats.reassemblyRefused;
             out.clear();a->input(p.data(),p.size(),0,out);
             peak=std::max(peak,a->retainedBytes());assert(a->retainedBytes()<=256*1024);
-            if(a->closed()){assert(abortOnly(out)&&a->retainedBytes()==0&&a->stats.windowOverrun==1);++aborts;next=fresh(a);return false;}
-            assert(sackOf(out));return true;
+            if(a->closed()){assert(abortOnly(out)&&a->retainedBytes()==0&&a->stats.windowOverrun==1);++aborts;accepted.clear();next=fresh(a);return false;}
+            if(a->stats.reassemblyRefused==refused)accepted.insert(tsn);
+            assert(sackOf(out));
+            for(auto t=lo;t<=hi;++t)assert(covered(*sackOf(out),t)==(accepted.count(t)>0));
+            return true;
         };
-        for(int block=0;block<2000;++block) {
+        // Mixed flags first, then mostly middle fragments on one stream (long chains near the window).
+        for(int block=0;block<3000;++block) {
+            const bool longChains=block>=2000;
             std::uint32_t order[8];for(std::uint32_t i=0;i<8;++i)order[i]=i;
             for(int i=7;i>0;--i){const auto j=rnd()%(i+1);std::swap(order[i],order[j]);}
             std::uint8_t flags[8];std::uint16_t sids[8];
-            for(int i=0;i<8;++i){const auto r=rnd()%16;flags[i]=r<10?0:r<13?2:r<15?1:3;sids[i]=rnd()%8?1:2;}
-            const std::uint32_t base=next;bool alive=true;
-            for(const auto i:order)if(!(alive=send(chunkOn(base+i,flags[i],sids[i]))))break;
+            for(int i=0;i<8;++i) {
+                if(longChains){const auto r=rnd()%128;flags[i]=r==0?2:r==1?1:0;sids[i]=1;continue;}
+                const auto r=rnd()%16;flags[i]=r<10?0:r<13?2:r<15?1:3;sids[i]=rnd()%8?1:2;
+            }
+            const std::uint32_t base=next;bool alive=true;lo=base;hi=base+7;
+            for(const auto i:order)if(!(alive=send(base+i,chunkOn(base+i,flags[i],sids[i]))))break;
             if(!alive)continue;
             // Out-of-order data refused past the window is retransmitted by the peer, as here.
-            for(std::uint32_t i=0;i<8&&alive&&cumulativeOf(*sackOf(out))!=base+7;++i)alive=send(chunkOn(base+i,flags[i],sids[i]));
+            for(std::uint32_t i=0;i<8&&alive&&cumulativeOf(*sackOf(out))!=base+7;++i)alive=send(base+i,chunkOn(base+i,flags[i],sids[i]));
             if(!alive)continue;
             assert(cumulativeOf(*sackOf(out))==base+7);next=base+8;
         }
         // Mostly middle fragments: long chains still meet the maxMessage drop.
-        for(int i=0;i<600;++i){const auto r=rnd()%64;if(send(chunkOn(next,r==0?2:r==1?1:0,1)))++next;}
+        for(int i=0;i<600;++i){const auto r=rnd()%64;lo=hi=next;if(send(next,chunkOn(next,r==0?2:r==1?1:0,1)))++next;}
         assert(peak>200*1024);
         std::printf("classic sctp fuzz: peak held %zu bytes, %u window overruns ended the association\n",peak,aborts);
     }
