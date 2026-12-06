@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 using namespace opennow::classic::sctp;
 namespace {
@@ -215,35 +216,62 @@ int main() {
         out.clear();client.input(whole.data(),whole.size(),0,out);out.clear();client.input(first.data(),first.size(),0,out);
         assert(client.inbox.size()==8&&client.retainedBytes()==0&&cumulative()==tsn+1);
         tsn+=2;
-        // Any flags, streams and arrival order within a few TSNs: what is held never passes the
-        // 256 KiB window.
+        // A peer that ignores a_rwnd: later fragments fill the window, then the missing in-order
+        // BEGIN arrives while its END is still missing. It cannot be held, and acknowledging it
+        // would lose a reliable message: the association ends with ABORT and no SACK.
+        auto fresh=[&](std::unique_ptr<Association>& a){
+            a=std::make_unique<Association>(0x66666666,9);std::vector<Bytes> o;
+            const auto in=serverInit(0xabcdef01,42);a->input(in.data(),in.size(),0,o);
+            o.clear();a->input(cookieEcho.data(),cookieEcho.size(),0,o);assert(a->established());
+            return std::uint32_t{42};
+        };
+        auto sackOf=[](const std::vector<Bytes>& o)->const Bytes*{for(const auto& p:o)if(p.size()>=28&&p[12]==3)return &p;return nullptr;};
+        auto cumulativeOf=[](const Bytes& p){return static_cast<std::uint32_t>(p[16])<<24|p[17]<<16|p[18]<<8|p[19];};
+        auto abortOnly=[](const std::vector<Bytes>& o){return o.size()==1&&o[0].size()==16&&o[0][12]==6;};
         std::uint32_t seed=12345;auto rnd=[&]{seed=seed*1103515245u+12345u;return seed>>16;};
         auto chunkOn=[&](std::uint32_t t,std::uint8_t flags,std::uint16_t sid){
             auto p=dataChunk(t,flags,1000);p[20]=static_cast<std::uint8_t>(sid>>8);p[21]=static_cast<std::uint8_t>(sid);seal(p);return p;
         };
-        std::size_t peak=0;
+        {
+            std::unique_ptr<Association> a;const auto t=fresh(a);
+            for(std::uint32_t i=2;i<264;++i) {
+                const auto p=dataChunk(t+i,i==2?2:0,1000);out.clear();a->input(p.data(),p.size(),0,out);
+                assert(sackOf(out)&&cumulativeOf(*sackOf(out))==t-1);
+            }
+            assert(a->retainedBytes()==262*1000&&a->stats.reassemblyRefused==0);
+            const auto begin=dataChunk(t,2,1000);out.clear();a->input(begin.data(),begin.size(),0,out);
+            assert(abortOnly(out)&&!sackOf(out)&&a->closed()&&!a->established()&&a->retainedBytes()==0&&a->stats.windowOverrun==1);
+            const auto end=dataChunk(t+1,1,1000);out.clear();a->input(end.data(),end.size(),0,out);
+            assert(out.empty()&&a->stats.dataAfterClose==1&&a->inbox.empty());
+        }
+        // Any flags, streams and arrival order within a few TSNs: what is held never passes the
+        // 256 KiB window. A window overrun ends the association (ABORT, no SACK) and the fuzz
+        // starts a new one; otherwise every SACK covers exactly the TSNs taken.
+        std::size_t peak=0;unsigned aborts=0;
+        std::unique_ptr<Association> a;std::uint32_t next=fresh(a);
+        auto send=[&](const Bytes& p)->bool{
+            out.clear();a->input(p.data(),p.size(),0,out);
+            peak=std::max(peak,a->retainedBytes());assert(a->retainedBytes()<=256*1024);
+            if(a->closed()){assert(abortOnly(out)&&a->retainedBytes()==0&&a->stats.windowOverrun==1);++aborts;next=fresh(a);return false;}
+            assert(sackOf(out));return true;
+        };
         for(int block=0;block<2000;++block) {
             std::uint32_t order[8];for(std::uint32_t i=0;i<8;++i)order[i]=i;
             for(int i=7;i>0;--i){const auto j=rnd()%(i+1);std::swap(order[i],order[j]);}
             std::uint8_t flags[8];std::uint16_t sids[8];
             for(int i=0;i<8;++i){const auto r=rnd()%16;flags[i]=r<10?0:r<13?2:r<15?1:3;sids[i]=rnd()%8?1:2;}
-            for(const auto i:order) {
-                const auto p=chunkOn(tsn+i,flags[i],sids[i]);out.clear();client.input(p.data(),p.size(),0,out);
-                peak=std::max(peak,client.retainedBytes());assert(client.retainedBytes()<=256*1024);
-            }
+            const std::uint32_t base=next;bool alive=true;
+            for(const auto i:order)if(!(alive=send(chunkOn(base+i,flags[i],sids[i]))))break;
+            if(!alive)continue;
             // Out-of-order data refused past the window is retransmitted by the peer, as here.
-            for(std::uint32_t i=0;i<8&&cumulative()!=tsn+7;++i) {
-                const auto p=chunkOn(tsn+i,flags[i],sids[i]);out.clear();client.input(p.data(),p.size(),0,out);
-                assert(client.retainedBytes()<=256*1024);
-            }
-            tsn+=8;assert(cumulative()==tsn-1);
+            for(std::uint32_t i=0;i<8&&alive&&cumulativeOf(*sackOf(out))!=base+7;++i)alive=send(chunkOn(base+i,flags[i],sids[i]));
+            if(!alive)continue;
+            assert(cumulativeOf(*sackOf(out))==base+7);next=base+8;
         }
         // Mostly middle fragments: long chains still meet the maxMessage drop.
-        for(int i=0;i<600;++i) {
-            const auto r=rnd()%64;const auto p=chunkOn(tsn++,r==0?2:r==1?1:0,1);out.clear();client.input(p.data(),p.size(),0,out);
-            peak=std::max(peak,client.retainedBytes());assert(client.retainedBytes()<=256*1024);
-        }
-        assert(peak>0&&cumulative()==tsn-1);
+        for(int i=0;i<600;++i){const auto r=rnd()%64;if(send(chunkOn(next,r==0?2:r==1?1:0,1)))++next;}
+        assert(peak>200*1024);
+        std::printf("classic sctp fuzz: peak held %zu bytes, %u window overruns ended the association\n",peak,aborts);
     }
     std::puts("classic sctp tests passed");
 }

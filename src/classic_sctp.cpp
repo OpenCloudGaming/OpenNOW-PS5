@@ -179,6 +179,10 @@ void Association::input(const std::uint8_t* d,std::size_t size,std::uint64_t now
         }
         at+=(len+3)&~std::size_t(3);
     }
+    if(abortOut_) {
+        // Nothing else goes out with the ABORT: in particular no SACK for data that was not kept.
+        abortOut_=false;emit(peerTag_,{chunk(chunkAbort,0,{})},out);return;
+    }
     if(sawData){reply.push_back(sackChunk());++stats.sacksOut;}
     if(!reply.empty()&&peerInitSeen_)emit(peerTag_,reply,out);
 }
@@ -201,14 +205,20 @@ void Association::data(const std::uint8_t* c,std::size_t len) {
     }
     // Receive budget: out-of-order DATA past the window is not recorded (no SACK, the peer
     // retransmits it); the next in-order TSN is always taken so reassembly cannot stall behind a
-    // full window. deliver() then drops any incomplete chain that can never finish, is past
-    // maxMessage, or left more than the window held, so retained_ stays within the window.
+    // full window, and deliver() drops any incomplete chain that can never finish or is past
+    // maxMessage. If the in-order TSN still cannot be held within the window (only a peer that
+    // ignores a_rwnd gets here), the association ends with ABORT: reliable data is never
+    // acknowledged and then thrown away.
     if(tsn!=cumulative_+1&&retained_+size>receiveWindow){++stats.reassemblyRefused;return;}
     Fragment f;f.flags=flags;f.sid=be16(c+8);f.ssn=be16(c+10);f.ppid=be32(c+12);f.data.assign(c+16,c+len);
     above_.insert(tsn);retained_+=size;fragments_[tsn]=std::move(f);
     advanceCumulative();
     deliver(tsn);
     drainDiscard();
+    if(retained_>receiveWindow) {
+        ++stats.windowOverrun;fragments_.clear();above_.clear();retained_=0;discardNext_.reset();
+        abortOut_=true;terminate("receive window overrun by the peer: ABORT out");
+    }
 }
 void Association::drainDiscard() {
     // Fragments of the dropped message that arrived early (already acknowledged) go too.
@@ -267,11 +277,10 @@ void Association::deliver(std::uint64_t at) {
         if(next==fragments_.end()||next->second.sid!=sid||(next->second.flags&flagBegin)) {
             // Still incomplete. It can never end when the next TSN starts another message or is
             // already acknowledged and gone: drop it. A chain past maxMessage can never be
-            // delivered either, nor one whose in-order TSN overran the receive window (the peer
-            // ignored the advertised window): drop it and the rest of that message as it arrives.
+            // delivered either: drop it and the rest of that message as it arrives.
             const bool unfinished=next!=fragments_.end()||last+1<=cumulative_;
             std::size_t held=0;for(auto t=first;t<=last;++t)held+=fragments_.find(t)->second.data.size();
-            if(unfinished||held>maxMessage||retained_>receiveWindow){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));if(!unfinished)discardNext_=last+1;}
+            if(unfinished||held>maxMessage){++stats.malformed;for(auto t=first;t<=last;++t)release(fragments_.find(t));if(!unfinished)discardNext_=last+1;}
             return;
         }
         last=last+1;
