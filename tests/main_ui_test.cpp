@@ -779,6 +779,14 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
             http.cancelled=false;
             testButtons=PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);assert(publishedPad.buttons==0);
             testButtons=0;draw(canvas);
+            // A touchpad click pressed with Circle to close the keyboard is suppressed: no Back.
+            testButtons=PS5_PAD_BUTTON_OPTIONS;draw(canvas);
+            testButtons=PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TRIANGLE;draw(canvas);
+            testButtons=0;draw(canvas);assert(keyboard.open);
+            testButtons=PS5_PAD_BUTTON_CIRCLE|PS5_PAD_BUTTON_TOUCH_PAD;draw(canvas);
+            assert(!keyboard.open&&publishedPad.buttons==0);
+            draw(canvas);assert(publishedPad.buttons==0);
+            testButtons=0;draw(canvas);drain();
             // Options + L3 switches to the mouse click for this stream and shows a notice; neither
             // button reaches the game. A second press switches back.
             testButtons=PS5_PAD_BUTTON_OPTIONS;draw(canvas);

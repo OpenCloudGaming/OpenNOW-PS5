@@ -1870,6 +1870,14 @@ void renderOverlay(Canvas& c, const Overlay& o) noexcept {
     if(o.stats&&*o.stats&&!k.open) {
         c.roundRect(x,below,w,44,22,shell);
         fitted(c,Face::mono,15,x+22,below+22,o.stats,w-44,muted);
+        below+=56;
+    }
+    // Options + L3 in launcher mode: the mode notice under the bar.
+    if(o.notice&&!k.open) {
+        const float nw=textWidth(Face::mono,15,o.notice,0.12f)+76;
+        c.roundRect(x,below,nw,44,22,shell);
+        dot(c,x+30,below+22,accent);
+        label(c,Face::mono,15,x+46,below+22,o.notice,accent,0.12f);
     }
     if(!k.open)return;
     const float ph=500, py=1080-40-ph;

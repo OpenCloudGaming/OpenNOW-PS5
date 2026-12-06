@@ -1272,7 +1272,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     // Select mode: a touchpad click started without Options (Options + touchpad ends the session) is Select
     // for as long as it is held. The launcher mouse keeps the click as a mouse click.
     const bool touchSelect=streaming&&touchpadSelect&&!keyboard.open&&!launcher.active;
-    if(touchSelect&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD)&&!options)touchBack=true;
+    if(touchSelect&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD)&&!options&&!(suppressed&PS5_PAD_BUTTON_TOUCH_PAD))touchBack=true;
     touchBack=touchBack&&touchSelect&&(data.buttons&PS5_PAD_BUTTON_TOUCH_PAD);
     PS5_PadData gamePad=data;
     gamePad.buttons=(data.buttons&~(PS5_PAD_BUTTON_TOUCH_PAD|suppressed))|(backHeld||touchBack?PS5_PAD_BUTTON_TOUCH_PAD:0);
