@@ -137,6 +137,15 @@ void rumbleFixtures() {
     packet=rumbleCommand(1,12,{0,0,1,0,2,0,0,0,3,0,4,0});
     commands=decodeRumble(packet.data(),packet.size());
     assert(commands[0]&&commands[0]->lowFrequency==3&&commands[0]->highFrequency==4);
+    // Every record reaches the visitor, in order, before the last-per-pad reduction.
+    packet=rumbleCommand(1,6,{0,0,0xff,0xff,0,0});
+    auto zero=rumbleCommand(1,6,{0,0,0,0,0,0});
+    packet.insert(packet.end(),zero.begin(),zero.end());
+    unsigned seen=0,firsts=0,peak=0;
+    opennow::wire::forEachRumble(packet.data(),packet.size(),[&](const opennow::Rumble& r,bool first){++seen;firsts+=first;peak=std::max<unsigned>(peak,r.lowFrequency);});
+    assert(seen==2&&firsts==2&&peak==65535);
+    commands=decodeRumble(packet.data(),packet.size());
+    assert(commands[0]&&!commands[0]->lowFrequency);
 }
 
 bool noRumble(const opennow::RumbleBatch& commands) {

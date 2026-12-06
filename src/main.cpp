@@ -18,6 +18,7 @@
 #include "input/touch_mouse.hpp"
 #include "input/launcher_mouse.hpp"
 #include "input/rumble_output.hpp"
+#include "input/rumble_stats.hpp"
 #include "input/physical_input.hpp"
 #ifndef OPENNOW_HOST_PREVIEW
 #include "input/physical_devices.hpp"
@@ -96,6 +97,16 @@ bool publishedInputReady=false;
 bool publishedSession=false;
 bool publishedStreamFailure=false;
 opennow::RumbleNotice publishedRumble{};
+// Vibration mode set when the pad opens (render thread only), logged at each stream start.
+// Measured live on a DualSense: 2 and 3 vibrate, 1 silences the motors although it returns 0,
+// 0 returns 0x80920001, and a pad never set (main) stays silent too. 3 first, then 2.
+int padVibrationMode=-1,padVibrationModeResult=-1,padVibrationFirstResult=-1;
+// Settings > Controller > Test vibration (render thread only): a full-strength pulse until
+// vibrationTestUntil; vibrationTestStatus is non-empty when the pad refused it.
+std::uint64_t vibrationTestUntil=0;
+char vibrationTestStatus[96]="";
+PS5_PadVibration padMotors{}; // last motors the pad accepted (render thread only)
+opennow::RumbleStats rumbleStats; // viewMutex
 std::uint64_t publishedStreamGeneration=0;
 opennow::StreamSettings publishedDefaults{};
 opennow::StreamSettings publishedLaunch{};
@@ -487,15 +498,32 @@ void classicCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std:
     PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
     play.source.collect(pad,inputQueue,play.settings,sceKernelGetProcessTime(),stamp,packets);
 }
+std::atomic<unsigned> classicRumbleLogs{0};
 void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     const auto rumble=opennow::wire::decodeRumble(data,size);
-    if(!rumble[0])return;
+    bool any=false;for(const auto& r:rumble)any=any||r.has_value();
+    if(any&&classicRumbleLogs.fetch_add(1)<8) {
+        char line[200];int n=std::snprintf(line,sizeof(line),"CLASSIC-STREAM rumble decoded");
+        for(const auto& r:rumble)if(r&&n>0&&n<static_cast<int>(sizeof(line)))
+            n+=std::snprintf(line+n,sizeof(line)-n," [pad=%u low=%u high=%u ms=%u]",r->controllerId,r->lowFrequency,r->highFrequency,r->durationMs);
+        if(!rumble[0]&&n>0&&n<static_cast<int>(sizeof(line)))std::snprintf(line+n,sizeof(line)-n," (no pad 0 record: not played)");
+        opennow_classic_note(line);
+    }
+    if(!any)return;
     const auto now=sceKernelGetProcessTime();
     pthread_mutex_lock(&viewMutex);
-    publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
+    // Every command counts, even one a later command for the same pad overrides below.
+    opennow::wire::forEachRumble(data,size,[](const opennow::Rumble& r,bool first){rumbleStats.command(r,first);});
+    if(rumble[0])publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
     pthread_mutex_unlock(&viewMutex);
 }
 void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
+    {
+        // Every 5 s while rumble arrives: counts and peaks, decoded and sent to the pad.
+        char summary[200];
+        pthread_mutex_lock(&viewMutex);const bool due=rumbleStats.summary(sceKernelGetProcessTime(),summary,sizeof(summary));pthread_mutex_unlock(&viewMutex);
+        if(due)opennow_classic_note(summary);
+    }
     char line[sizeof(publishedStats)];
     // Dynamic range of what is on screen. HDR announced but SDR pictures: the seat switches to HDR10
     // when the game turns its own HDR on (seen live), so point there.
@@ -833,7 +861,8 @@ void* worker(void*) {
                     // Keep game settings: the same effective value as the WebRTC create request.
                     probeTarget.persistGameSettings=chosen->persist_game_settings&&rejectedGame.supportsPersistence;
                     const bool play=probeTarget.play;
-                    opennow_classic_log_begin();
+                    opennow_classic_log_begin();classicRumbleLogs=0;
+                    pthread_mutex_lock(&viewMutex);rumbleStats.reset();pthread_mutex_unlock(&viewMutex);
                     {
                         char line[200];
                         std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch%s",
@@ -883,6 +912,12 @@ void* worker(void*) {
                             probeTarget.hdr=false;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        }
+                        {
+                            // After the optional SDR retry, so the total covers the session that played.
+                            char line[200];
+                            pthread_mutex_lock(&viewMutex);rumbleStats.total(line,sizeof(line));pthread_mutex_unlock(&viewMutex);
+                            opennow_classic_note(line);
                         }
                     }
                     const char* why=ran?(*result.reason?result.reason:result.message):cloud.allocationError();
@@ -1123,10 +1158,25 @@ void editField(unsigned pressed) noexcept {
     if(pressed&PS5_PAD_BUTTON_CIRCLE)e={};
 }
 
+// Settings > Controller > Test vibration: a full-strength pulse through the same
+// scePadSetVibration path (and vibration mode) as game rumble; draw() ends it after 500 ms.
+void testVibration(std::uint64_t now) noexcept {
+    const PS5_PadVibration strong{255,255};
+    const int rc=scePadSetVibration(pad,&strong);
+    if(rc>=0)padMotors=strong;
+    vibrationTestUntil=now+500000;
+    if(rc<0)std::snprintf(vibrationTestStatus,sizeof(vibrationTestStatus),"The controller refused the pulse (error 0x%08x).",static_cast<unsigned>(rc));
+    else vibrationTestStatus[0]=0;
+}
+
 bool draw(ps5::demo::Canvas& c) noexcept {
     if (pad<0) {
         int user=-1;
         if (sceUserServiceGetInitialUser(&user)==0) pad=scePadOpen(user,0,0,nullptr);
+        if (pad>=0) {
+            padVibrationMode=3;padVibrationModeResult=padVibrationFirstResult=scePadSetVibrationMode(pad,3);
+            if(padVibrationModeResult!=0){padVibrationMode=2;padVibrationModeResult=scePadSetVibrationMode(pad,2);}
+        }
     }
     PS5_PadData data{};
     unsigned pressed=0;
@@ -1220,12 +1270,34 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     const auto now=sceKernelGetProcessTime();
     static opennow::RumbleOutput rumbleOutput;
-    static PS5_PadVibration previousMotors{};
-    const auto motors=rumbleOutput.update(rumbleNotice,rumbleSession,
+    auto motors=rumbleOutput.update(rumbleNotice,rumbleSession,
         streaming&&inputReady&&data.connected&&!keyboard.open&&!launcher.active&&command.load()==0,
         launch.vibration_intensity,now);
-    if(pad>=0&&(motors.large_motor!=previousMotors.large_motor||motors.small_motor!=previousMotors.small_motor)) {
-        if(scePadSetVibration(pad,&motors)>=0)previousMotors=motors;
+    if(now<vibrationTestUntil)motors={255,255};
+    {
+        // Once per stream, after the classic log was started afresh: the mode the pad runs in.
+        static bool streamLogged=false;
+        if(streaming&&!streamLogged&&pad>=0) {
+            char line[160];std::snprintf(line,sizeof(line),"PAD vibration mode=%d rc=0x%08x (mode 3 rc=0x%08x) set at pad open",
+                padVibrationMode,static_cast<unsigned>(padVibrationModeResult),static_cast<unsigned>(padVibrationFirstResult));
+            opennow_classic_note(line);
+        }
+        streamLogged=streaming&&(streamLogged||pad>=0);
+    }
+    // First writes of each stream: what reached the pad (logged in classic-stream.log).
+    // Tracked every frame, so a stream that ends with the motors stopped still resets the budget.
+    static bool wasStreaming=false;static unsigned vibrationLogs=0;
+    if(streaming&&!wasStreaming)vibrationLogs=0;
+    wasStreaming=streaming;
+    if(pad>=0&&(motors.large_motor!=padMotors.large_motor||motors.small_motor!=padMotors.small_motor)) {
+        const int rc=scePadSetVibration(pad,&motors);
+        if(rc>=0)padMotors=motors;
+        pthread_mutex_lock(&viewMutex);rumbleStats.pad(motors);pthread_mutex_unlock(&viewMutex);
+        if(vibrationLogs++<8) {
+            char line[160];std::snprintf(line,sizeof(line),"PAD vibration large=%u small=%u rc=0x%08x mode=%d rc=0x%08x intensity=%d",
+                motors.large_motor,motors.small_motor,static_cast<unsigned>(rc),padVibrationMode,static_cast<unsigned>(padVibrationModeResult),launch.vibration_intensity);
+            opennow_classic_note(line);
+        }
     }
     const bool pointerInput=streaming&&inputReady&&!keyboard.open;
     const auto motion=touchMouse.update(data,pointerInput);
@@ -1390,6 +1462,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         if(direction)draft=opennow::ui::stepController(draft,row,direction);
                         if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::persistGameSettings)draft.persist_game_settings=!draft.persist_game_settings;
                         if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::swapCrossCircle)draft.swap_cross_circle=!draft.swap_cross_circle;
+                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::testVibration&&pad>=0)testVibration(now);
                         draftCommands(pressed);
                     } else if(settingsPane==SettingsPane::network) {
                         if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT|PS5_PAD_BUTTON_CROSS))) {
@@ -1505,7 +1578,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW

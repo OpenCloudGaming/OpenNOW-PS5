@@ -52,6 +52,10 @@ Bytes remoteInputPacket(std::uint32_t type,const Bytes& body);
 std::optional<std::uint16_t> inputProtocolVersion(const std::uint8_t*,std::size_t);
 // "0x020e/2 0x0110/52" (record codes and payload sizes) for the log; "raw first=.." when not records.
 std::string describe(const std::uint8_t*,std::size_t);
+// 0x010a carries a JSON envelope ({"messageType":..,"messageRecipient":..,"data":..}): the string
+// value of `key` (first occurrence), at most 48 characters of [A-Za-z0-9_.-] (others become '?'),
+// empty when absent. Used to log the type and recipient only, never the data.
+std::string jsonString(const std::uint8_t*,std::size_t,const char* key);
 
 struct BandwidthFeedback {
     std::uint32_t minimumServerTime=0,medianServerTime=0,queueDelayUs=0;std::uint16_t jitterUs=0;std::uint8_t utilizationPercent=0;

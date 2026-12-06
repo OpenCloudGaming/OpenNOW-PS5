@@ -1249,6 +1249,11 @@ void controllerPane(Canvas& c, const Model& m) {
     rowText(c,rowsX,y,h,"Swap Cross and Circle in games","Cross sends B and Circle sends A while streaming. Menus keep their usual buttons.",
         muted,draft.swap_cross_circle!=saved.swap_cross_circle,face,1000);
     toggle(c,m,2,rx,y+h/2,draft.swap_cross_circle);
+    y+=h+4;
+    const unsigned testRow=static_cast<unsigned>(ControllerRow::testVibration);
+    rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==testRow);
+    const bool refused=m.vibrationTest&&*m.vibrationTest;
+    rowText(c,rowsX,y,h,"Test vibration",refused?m.vibrationTest:"Press Cross to feel a strong half-second pulse on the controller.",muted,false,face,1000);
 }
 
 enum class Sheet : std::uint32_t { signOut=1, clear, fixed, editor, tile, search };
@@ -1483,7 +1488,8 @@ void settings(Canvas& c, const Model& m) {
         left[l++]={Glyph::square,"Revert"};
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};
         if(m.pane==SettingsPane::controller)
-            right[r++]=m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings)?Hint{Glyph::dpad,"Adjust"}:Hint{Glyph::cross,"Toggle"};
+            right[r++]=m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings)?Hint{Glyph::dpad,"Adjust"}:
+                       m.settingsRow==static_cast<unsigned>(ControllerRow::testVibration)?Hint{Glyph::cross,"Test"}:Hint{Glyph::cross,"Toggle"};
         else {
             const auto row=static_cast<StreamRow>(m.settingsRow);
             if(row==StreamRow::resolution||row==StreamRow::fps||row==StreamRow::bitrate||row==StreamRow::reset)

@@ -46,14 +46,15 @@ void opennow_media_note(const char* message) {
 // keys, ICE credentials, request bodies or query strings (classic_probe.cpp filters them).
 // Detail lines share a 400-line budget and "CLASSIC-PROBE" stage lines a 200-line one; the end
 // lines (stream end, result, release, quit, fallback) have their own budget, so a long session
-// can never hide how it ended.
+// can never hide how it ended (the rumble total shares that budget).
 static unsigned classic_count,classic_priority,classic_final;
 static int classic_final_line(const char* m) {
     static const char* const prefixes[]={"CLASSIC-PROBE result","CLASSIC-PROBE release","CLASSIC-PROBE stream end","CLASSIC-PROBE stream result",
         "CLASSIC-PROBE stream stop","CLASSIC-PROBE stream user quit","CLASSIC-PROBE stream server ended","CLASSIC-PROBE stream input released",
         "CLASSIC-PROBE stream frames=","CLASSIC-PROBE stream fec","CLASSIC-PROBE stream recovery gaps","CLASSIC-PROBE stream audio packets=",
         "CLASSIC-PROBE stream input ready=","CLASSIC-PROBE stream control sctp","CLASSIC-STREAM session","CLASSIC-STREAM fallback",
-        "CLASSIC-STREAM udp closed","CLASSIC-PROBE cancelled","CLASSIC-HDR result","CLASSIC-HDR on screen","CLASSIC-HDR attempt"};
+        "CLASSIC-STREAM udp closed","CLASSIC-PROBE cancelled","CLASSIC-HDR result","CLASSIC-HDR on screen","CLASSIC-HDR attempt",
+        "CLASSIC-STREAM rumble total"};
     for(unsigned i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);++i)if(!strncmp(m,prefixes[i],strlen(prefixes[i])))return 1;
     return 0;
 }

@@ -124,5 +124,23 @@ int main() {
         t=nackTiming(100000);assert(t.retryUs==104000&&t.attempts==1);
         t=nackTiming(0);assert(t.attempts==3);
     }
+    {
+        // 0x010a: a JSON envelope; only the type and the recipient are logged, never the data.
+        const std::string json=R"({"messageType":"SESSION_LENGTH_TIMER","dataType":"application/json","messageRecipient" : "GFN_CLIENT_UI",)"
+                               R"("data":"{\"secret\":\"x\"}","sizeInBytes":383})";
+        const auto* p=reinterpret_cast<const std::uint8_t*>(json.data());
+        assert(jsonString(p,json.size(),"messageType")=="SESSION_LENGTH_TIMER");
+        assert(jsonString(p,json.size(),"messageRecipient")=="GFN_CLIENT_UI");
+        assert(jsonString(p,json.size(),"dataType")=="application?json");
+        assert(jsonString(p,json.size(),"missing").empty()&&jsonString(p,json.size(),"sizeInBytes").empty());
+        {
+            // A string value equal to the key name comes first: the real member is still found.
+            const std::string decoy=R"({"note":"messageType","messageType" : "NvExtendedCommandMessage"})";
+            assert(jsonString(reinterpret_cast<const std::uint8_t*>(decoy.data()),decoy.size(),"messageType")=="NvExtendedCommandMessage");
+        }
+        assert(jsonString(p,20,"messageType")=="SESS"&&jsonString(nullptr,0,"messageType").empty());
+        const std::string longValue=R"({"messageType":")"+std::string(100,'a')+R"("})";
+        assert(jsonString(reinterpret_cast<const std::uint8_t*>(longValue.data()),longValue.size(),"messageType")==std::string(48,'a'));
+    }
     std::puts("classic control tests passed (including NACK v2)");
 }

@@ -384,7 +384,7 @@ int main() {
         assert(logged("CLASSIC-PROBE stream input ready=1 sent=")&&logged("rejected=1 rumble=1 userQuit=1 serverEnded=0"));
         // Rumble back on control_channel_reliable, handed to the session as is.
         bool rumble=false;for(const auto& c:player.controls)rumble=rumble||(c.size()>=4&&c[0]==0x0b&&c[1]==0x01);
-        assert(rumble&&logged("CLASSIC-PROBE stream rumble #1 sid=0 bytes=10"));
+        assert(rumble&&logged("CLASSIC-PROBE stream rumble #1 sid=0 bytes=10 raw=01 00 06 00 00 00 00 80 00 40 "));
         assert(playDecoder.started&&playDecoder.stopped&&playDecoder.units.size()==2);
         for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find(serverPassword)==std::string::npos);
     }

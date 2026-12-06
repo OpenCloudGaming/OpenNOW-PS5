@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <tuple>
 #include <vector>
 
 namespace opennow::wire {
@@ -52,9 +53,11 @@ inline Bytes mouseWheel(std::int16_t dx,std::int16_t dy,int protocol,std::uint64
     Bytes p;le32(p,10);be(p,static_cast<std::uint16_t>(dx),2);be(p,static_cast<std::uint16_t>(dy),2);be(p,0,2);be(p,0,4);be(p,now,8);
     return single(p,protocol,now);
 }
-inline RumbleBatch decodeRumble(const std::uint8_t* bytes,std::size_t size) noexcept {
-    RumbleBatch commands{};
-    if(!bytes)return commands;
+// Calls visit(record,first) for every 0x010b record in order, before any reduction; first is
+// true on the first record of each 0x010b message.
+template<class Visit>
+inline void forEachRumble(const std::uint8_t* bytes,std::size_t size,Visit&& visit) noexcept {
+    if(!bytes)return;
     const auto u16=[](const std::uint8_t* p){return static_cast<std::uint16_t>(p[0]|(p[1]<<8));};
     while(size>=4){
         const auto code=u16(bytes),length=u16(bytes+2);
@@ -66,15 +69,22 @@ inline RumbleBatch decodeRumble(const std::uint8_t* bytes,std::size_t size) noex
         if(kind!=1&&kind!=2)continue;
         const unsigned recordLength=kind==1?6:8;
         const auto available=std::min<unsigned>(u16(payload+2),length-4);
+        bool first=true;
         for(unsigned at=0;at+recordLength<=available;at+=recordLength){
             const auto* record=payload+4+at;
             const auto id=u16(record);
-            if(id>=commands.size())continue;
+            if(id>=std::tuple_size<RumbleBatch>::value)continue;
             const auto duration=kind==2?u16(record+6):0;
-            commands[id]=Rumble{static_cast<std::uint8_t>(id),u16(record+2),u16(record+4),
-                                static_cast<std::uint32_t>(duration?duration:1000)};
+            visit(Rumble{static_cast<std::uint8_t>(id),u16(record+2),u16(record+4),
+                         static_cast<std::uint32_t>(duration?duration:1000)},first);
+            first=false;
         }
     }
+}
+// The last command per pad in a control buffer.
+inline RumbleBatch decodeRumble(const std::uint8_t* bytes,std::size_t size) noexcept {
+    RumbleBatch commands{};
+    forEachRumble(bytes,size,[&](const Rumble& r,bool){commands[r.controllerId]=r;});
     return commands;
 }
 }
