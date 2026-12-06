@@ -172,7 +172,8 @@ bool Recovery::admit(std::uint32_t frame,int type,bool keyframe,bool lossBefore,
     if(gap){++gaps;lose(nowUs);}
     if(keyframe)keyframeNeeded_=false;
     const bool active=activeSince_.has_value();
-    if(type<0){if(active)requestKeyframe(nowUs);clear();return true;}
+    // Unknown type: an active episode needs a keyframe, unless this one is it.
+    if(type<0){if(active&&!keyframe)requestKeyframe(nowUs);clear();return true;}
     if(keyframe||type==2||type==4||type==5) {
         if(active){if(type==4)++recoveredIntraRefresh;else if(type==5)++recoveredRefPicI;else ++recoveredI;clear();}
         return true;

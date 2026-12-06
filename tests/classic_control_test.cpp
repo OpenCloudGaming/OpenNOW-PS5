@@ -83,6 +83,11 @@ int main() {
         r.requestKeyframe(600000);assert(r.idrDue(600000)&&r.keyframeRequests==2);
         // Without frame types a loss asks for a keyframe.
         Recovery untyped;untyped.admit(1,-1,true,false,0);untyped.lose(10);assert(untyped.keyframeNeeded());
+        // An active episode ended by an untyped IDR (no frame descriptor) does not ask for another one;
+        // an untyped P frame still does.
+        Recovery episode;assert(episode.admit(1,2,true,false,0)&&!episode.admit(4,1,false,false,1000)&&episode.invalidating());
+        assert(episode.admit(5,-1,true,false,2000)&&!episode.invalidating()&&!episode.keyframeNeeded()&&!episode.idrDue(3000));
+        assert(!episode.admit(8,1,false,false,4000)&&episode.admit(9,-1,false,false,5000)&&episode.keyframeNeeded());
     }
     std::puts("classic control tests passed");
 }

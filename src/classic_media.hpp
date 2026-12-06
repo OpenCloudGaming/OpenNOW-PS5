@@ -167,6 +167,10 @@ private:
         std::size_t bytes=0;unsigned packets=0;
     };
     bool complete(const Pending&) const;
+    // Room for frameIndex in pending_ (at most maxPending frames): an existing frame always has
+    // it; a new one evicts the oldest pending frame unless it is itself older than all of them.
+    bool admitFrame(std::uint32_t frameIndex);
+    static constexpr std::size_t maxPending=16;
     void repair(Pending& f,Block& block,unsigned blockIndex);
     bool emit(std::uint32_t frameIndex,Frame& out);
     bool hevc_;std::size_t max_,shardLength_=0;

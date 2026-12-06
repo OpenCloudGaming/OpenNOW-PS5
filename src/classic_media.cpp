@@ -7,6 +7,7 @@
 #include <mbedtls/gcm.h>
 #include <mbedtls/md.h>
 #include <algorithm>
+#include <iterator>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -759,7 +760,18 @@ bool FrameAssembler::complete(const Pending& f) const {
         for(unsigned b=0;b<=f.lastBlock;++b){const auto it=f.blocks.find(b);if(it==f.blocks.end()||it->second.count!=it->second.shards.size())return false;}
         return true;
     }
-    return f.last>=f.first&&f.bySequence.size()==f.last-f.first+1;
+    // Every packet first..last (a stray sequence outside the range must not fill the count).
+    if(f.last<f.first||f.last-f.first>=f.bySequence.size())return false;
+    return static_cast<std::uint64_t>(std::distance(f.bySequence.lower_bound(f.first),f.bySequence.upper_bound(f.last)))==f.last-f.first+1;
+}
+bool FrameAssembler::admitFrame(std::uint32_t frameIndex) {
+    if(pending_.count(frameIndex)||pending_.size()<maxPending)return true;
+    // Oldest in stream order (32-bit serial arithmetic relative to the newcomer).
+    auto oldest=pending_.begin();
+    for(auto it=pending_.begin();it!=pending_.end();++it)
+        if(static_cast<std::int32_t>(it->first-frameIndex)<static_cast<std::int32_t>(oldest->first-frameIndex))oldest=it;
+    if(static_cast<std::int32_t>(oldest->first-frameIndex)>0)return false; // the newcomer is the oldest
+    pending_.erase(oldest);++dropped;return true;
 }
 bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
                           const std::uint8_t* raw,std::size_t rawSize,std::size_t payloadOffset) {
@@ -769,9 +781,9 @@ bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::ui
     if(h.fec) {
         // Parity: kept for repair only, never part of the frame bytes.
         if(!keepRaw)return false;
-        const auto found=pending_.find(h.frameIndex);
-        if(found==pending_.end()&&pending_.size()>=16)return false;
+        if(!admitFrame(h.frameIndex)){++stale;return false;}
         auto& f=pending_[h.frameIndex];
+        if(!f.packets)f.sharded=true; // parity only exists for sharded frames
         auto& block=f.blocks[h.block];
         if(block.shards.empty()){block.shards.resize(h.dataShards);block.have.assign(h.dataShards,false);}
         const unsigned parity=(h.dataShards*h.repairPercent+99)/100;
@@ -782,10 +794,13 @@ bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::ui
         if(!slot){slot=Bytes(raw,raw+rawSize);++block.rawCount;block.payloadOffset=payloadOffset;}
         f.lastBlock=std::max(f.lastBlock,h.lastBlock);
         repair(f,block,h.block);
-        if(!f.packets||!complete(f))return false;
+        // A frame can complete from parity alone (one data shard, recovered with its boundaries).
+        if(!complete(f))return false;
         return emit(h.frameIndex,out);
     }
     if(!newest_||static_cast<std::int32_t>(h.frameIndex-*newest_)>0)newest_=h.frameIndex;
+    // One rolling window for both insertion paths: frames that never complete cannot pile up.
+    if(!admitFrame(h.frameIndex)){++stale;return false;}
     auto& f=pending_[h.frameIndex];
     if(f.bytes+size>max_){++malformed;pending_.erase(h.frameIndex);return false;}
     const bool sharded=h.dataShards&&h.repairPercent;
@@ -813,13 +828,13 @@ bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
     auto& f=pending_[frameIndex];
     Frame frame;frame.index=frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
     if(f.sharded){for(auto& [index,block]:f.blocks)for(auto& shard:block.shards)frame.bytes.insert(frame.bytes.end(),shard.begin(),shard.end());}
-    else for(auto& [s,data]:f.bySequence)frame.bytes.insert(frame.bytes.end(),data.begin(),data.end());
+    else for(auto it=f.bySequence.lower_bound(f.first);it!=f.bySequence.end()&&it->first<=f.last;++it)frame.bytes.insert(frame.bytes.end(),it->second.begin(),it->second.end());
     // Older frames still pending can no longer be presented in order: count them as lost.
     for(auto it=pending_.begin();it!=pending_.end();) {
         if(static_cast<std::int32_t>(it->first-frameIndex)<=0){if(it->first!=frameIndex)++dropped;it=pending_.erase(it);}else ++it;
     }
     lastEmitted_=frameIndex;
-    while(pending_.size()>16){pending_.erase(pending_.begin());++dropped;}
+    while(pending_.size()>maxPending){pending_.erase(pending_.begin());++dropped;}
     if(!stripFrameHeader(frame.bytes,frame.frameType)){++malformed;return false;}
     // strip_trailing_access_unit_delimiter
     std::optional<std::pair<std::size_t,std::size_t>> last;std::size_t at=0;
@@ -828,6 +843,8 @@ bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
         const auto nal=frame.bytes[last->first+last->second];
         if(hevc_?((nal>>1)&0x3f)==35:(nal&0x1f)==9)frame.bytes.resize(last->first);
     }
+    // A unit that was only a delimiter (or only the GFN header) has no picture for the decoder.
+    if(frame.bytes.empty()){++malformed;return false;}
     frame.keyframe=keyframe(frame.bytes,hevc_);
     ++completed;out=std::move(frame);return true;
 }

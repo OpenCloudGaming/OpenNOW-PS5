@@ -60,6 +60,15 @@ int main() {
     assert(handleStun(ice.data(),ice.size(),server,0xcb007109u,49005,response)==Stun::request&&!response.empty());
     assert(handleStun(response.data(),response.size(),client,0,0,response)==Stun::success);
     auto bad=ice;bad[25]^=1;assert(handleStun(bad.data(),bad.size(),server,0,0,response)==Stun::invalid);
+    {   // Valid FINGERPRINT over a broken MESSAGE-INTEGRITY: only the HMAC check can reject it.
+        auto forged=ice;const std::size_t integrity=forged.size()-8-20;forged[integrity+3]^=0x40;
+        const auto fp=crc32(forged.data(),forged.size()-8)^0x5354554eu;
+        for(int i=0;i<4;++i)forged[forged.size()-4+i]=static_cast<std::uint8_t>(fp>>(8*(3-i)));
+        assert(forged[integrity-4]==0x00&&forged[integrity-3]==0x08&&handleStun(forged.data(),forged.size(),server,0,0,response)==Stun::invalid);
+        auto resigned=ice;const auto again=crc32(resigned.data(),resigned.size()-8)^0x5354554eu;
+        for(int i=0;i<4;++i)resigned[resigned.size()-4+i]=static_cast<std::uint8_t>(again>>(8*(3-i)));
+        assert(resigned==ice);
+    }
     assert(handleStun(packet.data(),packet.size(),server,0,0,response)==Stun::notStun);
     assert(handleStun(ice.data(),ice.size(),client,0,0,response)==Stun::invalid); // wrong username order
     // ICE-controlling check: PRIORITY, ICE-CONTROLLING and USE-CANDIDATE before the integrity.
@@ -198,6 +207,39 @@ int main() {
         assert(assembler.push(parseNv(nv(43,30,0x01,0,0,3,3,50)),503,parity[0].data()+offset,payloadBytes,frame,parity[0].data(),parity[0].size(),offset));
         Bytes expected=au;expected.insert(expected.end(),p2.begin(),p2.end());
         assert(frame.index==30&&frame.bytes==expected&&assembler.fecRepaired==1&&assembler.fecBlocksRepaired==1&&assembler.fecPackets==1);
+    }
+    {   // One data shard + one parity shard: the frame comes back from parity alone, boundaries included.
+        FrameAssembler assembler(true);Frame frame;
+        constexpr std::size_t offset=12+4+16,shardLength=offset+24;assembler.setShardLength(shardLength);
+        const Bytes au={0,0,0,1,0x40,0x01,0xaa,0,0,1,0x26,0x01,0xbb,0xcc,0xdd,0xee}; // fills the 24-byte shard
+        Bytes payload={0x01,8,0,1,0,0,0,0};payload.insert(payload.end(),au.begin(),au.end());
+        Bytes data0={0x90,96,0,60,0,0,0,1,0,0,0,9,0xbe,0xde,0,4};const auto e0=nv(60,31,0x07,0,0,0,1,50);
+        data0.insert(data0.end(),e0.begin(),e0.end());data0.insert(data0.end(),payload.begin(),payload.end());data0.resize(shardLength,0);
+        auto parity=fec::parity({data0},1)[0];
+        const Bytes envelope={0x90,96,0,61,0,0,0,1,0,0,0,9,0xbe,0xde,0,4};std::copy(envelope.begin(),envelope.end(),parity.begin());
+        const auto e1=nv(61,31,0x01,0,0,1,1,50);
+        std::copy(e1.begin(),e1.begin()+8,parity.begin()+16);parity[16+11]=e1[11];std::copy(e1.begin()+12,e1.end(),parity.begin()+28);
+        assert(assembler.push(parseNv(nv(61,31,0x01,0,0,1,1,50)),601,parity.data()+offset,24,frame,parity.data(),parity.size(),offset));
+        assert(frame.index==31&&frame.bytes==au&&frame.keyframe&&frame.packets==0&&assembler.fecRepaired==1);
+    }
+    {   // Pending frames stay bounded on the data path; late shards of frames in the window still count.
+        FrameAssembler assembler(true);Frame frame;
+        const Bytes au={0,0,0,1,0x26,0x01,0xbb};Bytes whole={0x01,8,0,1,0,0,0,0};whole.insert(whole.end(),au.begin(),au.end());
+        const Bytes head(whole.begin(),whole.begin()+8),tail(whole.begin()+8,whole.end());
+        for(std::uint32_t i=0;i<40;++i)assert(!assembler.push(parseNv(nv(1000+2*i,100+i,0x05,0,0,0,0,0)),1000+2*i,head.data(),head.size(),frame));
+        assert(assembler.dropped==40-16&&assembler.stale==0);
+        assert(!assembler.push(parseNv(nv(1000,100,0x05,0,0,0,0,0)),1000,head.data(),head.size(),frame)&&assembler.stale==1); // older than the window
+        assert(assembler.push(parseNv(nv(1000+2*30+1,130,0x03,0,0,0,0,0)),1000+2*30+1,tail.data(),tail.size(),frame)&&frame.index==130&&frame.bytes==au);
+        // Completeness needs every sequence first..last: a stray packet beyond the end fills no gap.
+        assert(!assembler.push(parseNv(nv(2000,200,0x05,0,0,0,0,0)),2000,head.data(),head.size(),frame));
+        assert(!assembler.push(parseNv(nv(2005,200,0x01,0,0,0,0,0)),2005,tail.data(),tail.size(),frame));
+        assert(!assembler.push(parseNv(nv(2002,200,0x03,0,0,0,0,0)),2002,tail.data(),tail.size(),frame));
+        assert(assembler.push(parseNv(nv(2001,200,0x01,0,0,0,0,0)),2001,Bytes{}.data(),0,frame)&&frame.index==200&&frame.bytes==au);
+        // A unit that is only an access-unit delimiter is not a picture.
+        const Bytes aud={0x01,8,0,1,0,0,0,0,0,0,0,1,0x46,0x01,0x10};const auto malformed=assembler.malformed;
+        assert(!assembler.push(parseNv(nv(3000,300,0x07,0,0,0,0,0)),3000,aud.data(),aud.size(),frame)&&assembler.malformed==malformed+1);
+        Bytes picture=whole;picture.insert(picture.end(),{0,0,0,1,0x46,0x01,0x10});
+        assert(assembler.push(parseNv(nv(3001,301,0x07,0,0,0,0,0)),3001,picture.data(),picture.size(),frame)&&frame.bytes==au);
     }
     Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
     assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
