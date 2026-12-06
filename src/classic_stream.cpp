@@ -28,14 +28,16 @@ namespace {
 struct Log {
     const Context& c;
     void operator()(const char* format,...) const __attribute__((format(printf,2,3))) {
-        if(!c.note)return;char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
+        if(!c.note)return;
+        char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
     }
 };
 // Per-packet and per-message lines: debug builds only (Context::verbose).
 struct Trace {
     const Context& c;
     void operator()(const char* format,...) const __attribute__((format(printf,2,3))) {
-        if(!c.note||!c.verbose)return;char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
+        if(!c.note||!c.verbose)return;
+        char line[512];va_list args;va_start(args,format);std::vsnprintf(line,sizeof(line),format,args);va_end(args);c.note(c.noteContext,line);
     }
 };
 bool ipv4(const std::string& text,std::uint32_t& out) {
@@ -398,7 +400,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 const bool keyed=tag&&endpoint.srtpMaterial(material)&&audio::receiveKeys(material,true,tag,audioKeys);
                 std::memset(material,0,sizeof(material));
                 if(keyed)audioReceiver.emplace(audioKeys);
-                std::memset(&audioKeys,0,sizeof(audioKeys));
+                std::memset(static_cast<void*>(&audioKeys),0,sizeof(audioKeys));
                 log("CLASSIC-PROBE stream audio keys %s (tag=%u bytes)",keyed?"ready":"unavailable",tag);
             } else log("CLASSIC-PROBE stream DTLS failed after=%llums error=-0x%04x records=%u",(unsigned long long)((t-dtlsStartedAt)/1000),
                        static_cast<unsigned>(-endpoint.lastError()),endpoint.records());

@@ -46,8 +46,10 @@ bool parseU32(const std::string& text,std::uint32_t& out) {
     const auto v=std::strtoull(text.c_str(),nullptr,10);if(v>0xffffffffull)return false;out=static_cast<std::uint32_t>(v);return true;
 }
 bool parseI64(const std::string& text,long long& out) {
-    if(text.empty())return false;char* end=nullptr;errno=0;const auto v=std::strtoll(text.c_str(),&end,10);
-    if(errno||!end||*end)return false;out=v;return true;
+    if(text.empty())return false;
+    char* end=nullptr;errno=0;const auto v=std::strtoll(text.c_str(),&end,10);
+    if(errno||!end||*end)return false;
+    out=v;return true;
 }
 std::optional<std::uint32_t> offeredU32(const std::string& sdp,const std::string& name) {
     const auto v=attribute(sdp,name);std::uint32_t out;if(v&&parseU32(*v,out))return out;return std::nullopt;
@@ -277,10 +279,15 @@ HdrSei hdrSei(const std::uint8_t* data,std::size_t size) noexcept {
         // sei_message(): type and size as runs of 0xFF plus a final byte; payload bytes skipped.
         while(at<size&&data[at]!=0x80) {
             unsigned type=0,length=0;
-            while(at<size&&data[at]==0xff){type+=255;++at;}if(at>=size)break;type+=data[at++];
-            while(at<size&&data[at]==0xff){length+=255;++at;}if(at>=size)break;length+=data[at++];
+            while(at<size&&data[at]==0xff){type+=255;++at;}
+            if(at>=size)break;
+            type+=data[at++];
+            while(at<size&&data[at]==0xff){length+=255;++at;}
+            if(at>=size)break;
+            length+=data[at++];
             if(type==137)out.mastering=true;else if(type==144)out.contentLight=true;
-            if(at+length>size)break;at+=length;
+            if(at+length>size)break;
+            at+=length;
             if(at+2<size&&!data[at]&&!data[at+1])break; // next start code
         }
         i=at>i?at-1:i;
@@ -345,7 +352,9 @@ std::vector<std::string> crlfLines(const std::string& text) { // split_inclusive
     return out;
 }
 bool announceName(const std::string& line,std::string& name,std::string& value) {
-    if(line.rfind("a=x-nv-",0)!=0)return false;const auto colon=line.find(':',7);if(colon==std::string::npos)return false;
+    if(line.rfind("a=x-nv-",0)!=0)return false;
+    const auto colon=line.find(':',7);
+    if(colon==std::string::npos)return false;
     name=line.substr(7,colon-7);value=line.substr(colon+1);return true;
 }
 }
@@ -417,7 +426,9 @@ std::string omitServerAnnounce(const std::string& announce,const std::string& de
         "general.rtcpOnSctp","video[0].refPicInvalidation","general.clientSupportsIntraRefresh"};
     std::map<std::string,std::string> server;
     for(const auto& l:sectionLines(describe)) {
-        if(l.rfind("a=",0)!=0)continue;const auto colon=l.find(':');if(colon==std::string::npos)continue;
+        if(l.rfind("a=",0)!=0)continue;
+        const auto colon=l.find(':');
+        if(colon==std::string::npos)continue;
         auto name=l.substr(2,colon-2);if(name.rfind("x-nv-",0)==0)name.erase(0,5);
         const auto value=trim(l.substr(colon+1));if(!value.empty())server[lower(name)]=value;
     }
@@ -496,8 +507,10 @@ bool SrtpReceiver::unprotect(const std::uint8_t* data,std::size_t size,Rtp& head
     unsigned diff=0;for(unsigned i=0;i<tag;++i)diff|=computed[i]^data[size-tag+i];
     if(diff)return false;
     if(header.padding) {
-        if(payload.empty())return false;const std::size_t pad=payload.back();
-        if(!pad||pad>payload.size())return false;payload.resize(payload.size()-pad);
+        if(payload.empty())return false;
+        const std::size_t pad=payload.back();
+        if(!pad||pad>payload.size())return false;
+        payload.resize(payload.size()-pad);
     }
     if(!highest_||index>*highest_)highest_=index;
     return true;

@@ -159,7 +159,7 @@ git clone https://github.com/OpenCloudGaming/OpenNOW-PS5.git
 cd OpenNOW-PS5
 ```
 
-Host tests use synthetic fixtures and need no console or NVIDIA account. Install Clang with AddressSanitizer and UndefinedBehaviorSanitizer support, Python 3, `glslang-tools`, and development headers for libcurl, EGL, OpenGL, Opus, mbedTLS, libsrtp2, and usrsctp. On Ubuntu, these headers come from `libcurl4-openssl-dev libegl-dev libgl-dev libopus-dev libmbedtls-dev libsrtp2-dev libusrsctp-dev`. Then run:
+Host tests use synthetic fixtures and need no console or NVIDIA account. Install Clang or GCC (11 or later) with AddressSanitizer and UndefinedBehaviorSanitizer support, Python 3, Perl (the classic tests generate mbedTLS sources), `glslang-tools`, and development headers for libcurl, EGL, OpenGL, Opus, mbedTLS, libsrtp2, and usrsctp. On Ubuntu, these headers come from `libcurl4-openssl-dev libegl-dev libgl-dev libopus-dev libmbedtls-dev libsrtp2-dev libusrsctp-dev`. Then run:
 
 ```sh
 CC=clang CXX=clang++ bash tools/test-port.sh
