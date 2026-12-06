@@ -1272,14 +1272,15 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         }
         streamLogged=streaming&&(streamLogged||pad>=0);
     }
+    // First writes of each stream: what reached the pad (logged in classic-stream.log).
+    // Tracked every frame, so a stream that ends with the motors stopped still resets the budget.
+    static bool wasStreaming=false;static unsigned vibrationLogs=0;
+    if(streaming&&!wasStreaming)vibrationLogs=0;
+    wasStreaming=streaming;
     if(pad>=0&&(motors.large_motor!=padMotors.large_motor||motors.small_motor!=padMotors.small_motor)) {
         const int rc=scePadSetVibration(pad,&motors);
         if(rc>=0)padMotors=motors;
         pthread_mutex_lock(&viewMutex);rumbleStats.pad(motors);pthread_mutex_unlock(&viewMutex);
-        // First writes of each stream: what reached the pad (logged in classic-stream.log).
-        static bool wasStreaming=false;static unsigned vibrationLogs=0;
-        if(streaming&&!wasStreaming)vibrationLogs=0;
-        wasStreaming=streaming;
         if(vibrationLogs++<8) {
             char line[160];std::snprintf(line,sizeof(line),"PAD vibration large=%u small=%u rc=0x%08x mode=%d rc=0x%08x intensity=%d",
                 motors.large_motor,motors.small_motor,static_cast<unsigned>(rc),padVibrationMode,static_cast<unsigned>(padVibrationModeResult),launch.vibration_intensity);
