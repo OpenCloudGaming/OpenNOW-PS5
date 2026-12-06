@@ -172,9 +172,13 @@ public:
     // Applies the hold deadline at nowUs (frames may become ready: drain next()).
     void poll(std::uint64_t nowUs);
     // Missing extended RTP sequences of the held frame when a (re)request is due: at most
-    // maxPackets, at most attempts requests per frame, retryUs apart. Empty when none is due.
+    // maxPackets (the known missing data shards first, then the inferred sequences), at most
+    // attempts requests per frame, retryUs apart. Empty when none is due. Nothing is counted
+    // until nackSent(): a request the transport refused stays due.
     struct NackRequest {std::uint32_t frame=0;std::vector<std::uint64_t> sequences;unsigned attempt=0;std::uint64_t heldUs=0;};
-    NackRequest nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets=64);
+    NackRequest nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets=64) const;
+    // The request went out: it uses an attempt and is counted.
+    void nackSent(const NackRequest&,std::uint64_t nowUs);
     // A frame left the hold: recovered (completed after a NACK) or expired (dropped at the deadline).
     struct NackOutcome {std::uint32_t frame=0;bool recovered=false;std::uint64_t heldUs=0;unsigned requested=0,retransmitted=0;};
     bool nackOutcome(NackOutcome& out);
@@ -206,18 +210,26 @@ private:
     static constexpr std::size_t maxPending=16;
     void repair(Pending& f,Block& block,unsigned blockIndex);
     void seen(Pending& f,std::uint64_t sequence);
-    std::vector<std::uint64_t> missing(std::map<std::uint32_t,Pending>::iterator head,std::size_t maxPackets) const;
+    using PendingIt=std::map<std::uint32_t,Pending>::iterator;
+    using PendingConstIt=std::map<std::uint32_t,Pending>::const_iterator;
+    // Oldest pending frame and the one right after a frame, in 32-bit serial frame order (the
+    // map's numeric order breaks across a frame-index wrap).
+    PendingIt oldest();
+    PendingConstIt oldest() const;
+    PendingConstIt following(PendingConstIt) const;
+    std::vector<std::uint64_t> missing(PendingConstIt head,std::size_t maxPackets) const;
     void drop(std::map<std::uint32_t,Pending>::iterator it,bool expired);
     // The frame's last RTP sequence as far as known: its highest seen, or the end of a block's
     // declared span (data then parity) when parity still to come lies beyond it.
     static std::optional<std::uint64_t> spanEnd(const Pending& f);
-    void left(const Pending& f);
+    void left(std::uint32_t frameIndex,const Pending& f);
     // Moves every frame that may go out (in frame order) to ready_; applies the hold.
     void drain();
     bool emit(std::uint32_t frameIndex,Frame& out);
     bool hevc_;std::size_t max_,shardLength_=0;std::uint64_t hold_=0,now_=0;
     std::map<std::uint32_t,Pending> pending_;
-    std::optional<std::uint32_t> newest_,lastEmitted_;std::optional<std::uint64_t> previousHigh_;
+    // previousHigh_: span end of the last frame that left; previousIndex_: its frame index.
+    std::optional<std::uint32_t> newest_,lastEmitted_,previousIndex_;std::optional<std::uint64_t> previousHigh_;
     std::vector<Frame> ready_;std::size_t readyAt_=0;std::vector<NackOutcome> outcomes_;
 };
 }

@@ -79,7 +79,7 @@ struct Net {
     bool closeAfterRumble=false,dtlsClosed=false; // the seat closes DTLS once the session is up
     // NACK: once frame ACKs flow, frames 5 (seq 107 + 108, 108 held back) and 6 (seq 110) go out;
     // 108 is sent only when a 0x0317 asks for it.
-    bool nackScenario=false,nackServed=false;int videoHandle=-1;media::Bytes nack;std::map<std::uint16_t,media::Bytes> heldBack;unsigned retransmitted=0;
+    bool nackScenario=false,nackOnly=false,nackServed=false;int videoHandle=-1;media::Bytes nack;std::map<std::uint16_t,media::Bytes> heldBack;unsigned retransmitted=0;
 };
 // After PLAY and the client activation (window state 0x0320): the client is playing by then.
 bool playSent(const Net& n){return n.channel->sent.size()>=5&&n.channel->sent[4].rfind("PLAY ",0)==0&&n.codes.count(0x0320);}
@@ -185,6 +185,19 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     if(n.served&&(!n.nackScenario||n.nackServed||n.codesBySid[0x0204<<8|6]<2))return true;
     std::uint8_t master[32];assert(media::hexBytes(media::attribute(announce,"runtime.encryptionKey").value(),master,32));
     media::SrtpKeys keys;assert(media::deriveKeys(master,static_cast<std::uint32_t>(std::stoul(media::attribute(announce,"runtime.encryptionKeyId").value())),8,keys));
+    if(n.served&&n.nackOnly) {
+        // No RFI episode: frame 3 (105 + 106, parity 107 never sent) loses 106; frames 4 (108, parity
+        // 109) and 5 (110) complete behind it. Three different P-frame payloads.
+        auto unit=[&](std::uint8_t tag){media::Bytes u={0x01,8,0,1,0,0,0,0,0,0,0,1,0x02,0x01,0xd0,tag};return u;};
+        const auto third=unit(0x31),fourth=unit(0x41),fifth=unit(0x51);
+        const media::Bytes a(third.begin(),third.begin()+6),b(third.begin()+6,third.end());
+        n.videoHandle=h;
+        n.inbox[h].push_back(nvPacket(keys,105,3,0x05,0,2,a));
+        n.heldBack.emplace(106,nvPacket(keys,106,3,0x03,1,2,b));
+        n.inbox[h].push_back(nvPacket(keys,108,4,0x07,0,1,fourth));
+        n.inbox[h].push_back(nvPacket(keys,110,5,0x07,0,1,fifth));
+        n.nackServed=true;return true;
+    }
     if(n.served) {
         // Frame 5: two data shards (FEC 20 %: parity 109 never sent), the second one lost on the way.
         media::Bytes fifth={0x01,8,0,1,0,0,0,0};fifth.insert(fifth.end(),n.delta.begin(),n.delta.end());
@@ -205,6 +218,7 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     n.inbox[h].push_back(nvPacket(keys,101,1,0x01,1,3,b));
     media::Bytes second={0x01,8,0,2,0,0,0,0};second.insert(second.end(),n.delta.begin(),n.delta.end());
     n.inbox[h].push_back(nvPacket(keys,104,2,0x07,0,1,second));
+    if(n.nackOnly){n.served=true;return true;}
     auto forged=nvPacket(keys,105,3,0x07,0,1,second);forged[30]^=1;n.inbox[h].push_back(forged);
     // Frame 3 never arrives intact: P-frame 4 must be withheld and frames 3..3 invalidated.
     media::Bytes fourth={0x01,8,0,1,0,0,0,0};fourth.insert(fourth.end(),n.delta.begin(),n.delta.end());
@@ -218,7 +232,9 @@ long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& 
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
 struct Decoder {bool started=false,stopped=false,hevc=false,hdr=false,audioStarted=false;unsigned w=0,h=0,fps=0;std::vector<media::Bytes> units;std::vector<bool> keys;
                std::vector<media::Bytes> audio;std::vector<unsigned> audioTypes;
-               const std::uint64_t* clock=nullptr;bool latePicture=false;std::uint64_t hiddenUntil=0;}; // latePicture: first presented 1 ms before the startup deadline
+               const std::uint64_t* clock=nullptr;bool latePicture=false;std::uint64_t hiddenUntil=0; // latePicture: first presented 1 ms before the startup deadline
+               // queue: a decoder queue that takes one unit per stats call; depthAtPush per unit.
+               bool queue=false;unsigned depth=0;std::vector<unsigned> depthAtPush;};
 bool sinkAudioStart(void* p,int payload,int red,unsigned channels){assert(payload==111&&red==63&&channels==2);static_cast<Decoder*>(p)->audioStarted=true;return true;}
 void sinkAudio(void* p,const std::uint8_t* data,std::size_t size,std::uint16_t,std::uint8_t pt,std::uint32_t){auto& d=*static_cast<Decoder*>(p);d.audio.emplace_back(data,data+size);d.audioTypes.push_back(pt);}
 // The PS5 side of the playable session: one burst of input, quit once audio and rumble arrived.
@@ -244,8 +260,8 @@ void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vecto
 }
 void playerControl(void* p,const std::uint8_t* data,std::size_t size){static_cast<Player*>(p)->controls.emplace_back(data,data+size);}
 bool sinkStart(void* p,bool hevc,bool hdr,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);if(d.latePicture)d.hiddenUntil=*d.clock+20000000-1000;d.started=true;d.hevc=hevc;d.hdr=hdr;d.w=w;d.h=h;d.fps=fps;return true;}
-bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);return true;}
-void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=d.clock&&*d.clock<d.hiddenUntil?0u:static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;}
+bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);if(d.queue)d.depthAtPush.push_back(++d.depth);return true;}
+void sinkStats(void* p,classic::stream::SinkStats& s){auto& d=*static_cast<Decoder*>(p);s.decoded=s.presented=d.clock&&*d.clock<d.hiddenUntil?0u:static_cast<unsigned>(d.units.size());s.width=3840;s.height=2160;if(d.queue){s.queueDepth=d.depth;if(d.depth)--d.depth;}}
 void sinkStop(void* p){static_cast<Decoder*>(p)->stopped=true;}
 std::uint64_t fakeClock(void* p){auto& t=*static_cast<std::uint64_t*>(p);t+=250;return t;}
 }
@@ -330,6 +346,37 @@ int main() {
     const auto pwd=media::attribute(announce,"ice-pwd").value();
     for(const auto& l:notes)assert(l.find(serverPassword)==std::string::npos&&l.find(pingPayload)==std::string::npos&&l.find(key)==std::string::npos&&
                                    l.find(pwd)==std::string::npos&&l.find("seat-secret-id")==std::string::npos);
+    {   // NACK with no RFI episode: frame 3 loses 106, frames 4 and 5 wait behind it, the seat
+        // retransmits 106, and the decoder gets 3, 4, 5 in order, the release paced one at a time
+        // through a decoder queue that takes one unit per stats call.
+        notes.clear();methods.clear();
+        Channel nackChannel;Net nackNet;nackNet.channel=&nackChannel;nackNet.nackScenario=nackNet.nackOnly=true;
+        Decoder nackDecoder;nackDecoder.queue=true;
+        classic::dtls::Endpoint nackSeat;std::string fp,err;assert(nackSeat.init(false,fp,err));
+        nackNet.seat=&nackSeat;nackNet.clock=&clock;
+        classic::sctp::Association sctp(0x5ea75eab,80);classic::sctp::DataChannels seatCh(sctp);nackNet.sctp=&sctp;nackNet.channels=&seatCh;
+        nackNet.keyframe=net.keyframe;nackNet.delta=net.delta;
+        const auto sdp=describeFor(fp);
+        const std::string reply="RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 77AB;timeout=60\r\nContent-Length: "+std::to_string(sdp.size())+"\r\n\r\n"+sdp;
+        nackChannel.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",reply,
+            std::string("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 77AB\r\nTransport: source=203.0.113.9;X-GS-ServerPort=47998-47998\r\nx-nv-ping: 6\r\nx-nv-ping-payload: ")+pingPayload+"\r\n\r\n",
+            "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 5\r\n\r\n","RTSP/1.0 200 OK\r\nCSeq: 6\r\n\r\n"};
+        classic::Environment e=env;
+        e.rtsp={&nackChannel,open,send,receive,close,ping};
+        e.udp={&nackNet,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose,udpResolve};
+        e.sink={&nackDecoder,sinkStart,sinkFrame,sinkStats,sinkStop};
+        const auto r=classic::run(e,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});
+        if(std::getenv("CLASSIC_TEST_VERBOSE"))for(const auto& l:notes)std::puts(l.c_str());
+        assert(r.rtspPlay==200&&r.released&&nackNet.nackServed&&nackNet.retransmitted==1&&nackNet.heldBack.empty());
+        assert(nackNet.nack==classic::control::nack(0,{106}));
+        assert(!logged("CLASSIC-PROBE stream frame gap #1")&&!logged("recovery RFI frames=")&&logged("CLASSIC-NACK recovered frame=3"));
+        const media::Bytes p3={0,0,0,1,0x02,0x01,0xd0,0x31},p4={0,0,0,1,0x02,0x01,0xd0,0x41},p5={0,0,0,1,0x02,0x01,0xd0,0x51};
+        assert(nackDecoder.units.size()==5&&nackDecoder.units[2]==p3&&nackDecoder.units[3]==p4&&nackDecoder.units[4]==p5);
+        // Paced: 4 and 5 each went into an empty queue (an unpaced release would push them at depth 2 and 3).
+        assert(nackDecoder.depthAtPush.size()==5&&nackDecoder.depthAtPush[3]==1&&nackDecoder.depthAtPush[4]==1);
+        assert(logged("CLASSIC-NACK paced release frame=4")&&logged("CLASSIC-NACK paced release frame=5")&&logged("paced=2 backlogPeak="));
+        assert(logged("CLASSIC-PROBE stream nack enabled=1 held=1 ")&&logged("retransmitted=1 recovered=1 expired=0 unknown=0 sendFailed=0"));
+    }
     // PS5 sandbox: explicit ports refused, only ephemeral binds. Adjacent ephemeral pair kept
     // when one shows up, else two independent ports (video below bundle) from a 64-socket pool.
     for(const std::uint16_t step:{std::uint16_t{1},std::uint16_t{7}}) {

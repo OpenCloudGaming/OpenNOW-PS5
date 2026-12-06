@@ -781,25 +781,53 @@ void FrameAssembler::seen(Pending& f,std::uint64_t sequence) {
     const auto it=std::lower_bound(f.asked.begin(),f.asked.end(),sequence);
     if(it!=f.asked.end()&&*it==sequence){f.asked.erase(it);++f.retransmitted;++nackRetransmitted;}
 }
-std::vector<std::uint64_t> FrameAssembler::missing(std::map<std::uint32_t,Pending>::iterator head,std::size_t maxPackets) const {
+FrameAssembler::PendingConstIt FrameAssembler::oldest() const {
+    if(pending_.empty())return pending_.end();
+    const auto reference=pending_.begin()->first;auto best=pending_.begin();
+    for(auto it=pending_.begin();it!=pending_.end();++it)
+        if(static_cast<std::int32_t>(it->first-reference)<static_cast<std::int32_t>(best->first-reference))best=it;
+    return best;
+}
+FrameAssembler::PendingIt FrameAssembler::oldest() {
+    const auto it=static_cast<const FrameAssembler&>(*this).oldest();
+    return it==pending_.cend()?pending_.end():pending_.find(it->first);
+}
+FrameAssembler::PendingConstIt FrameAssembler::following(PendingConstIt of) const {
+    auto best=pending_.end();
+    for(auto it=pending_.begin();it!=pending_.end();++it) {
+        const auto distance=static_cast<std::int32_t>(it->first-of->first);
+        if(distance>0&&(best==pending_.end()||distance<static_cast<std::int32_t>(best->first-of->first)))best=it;
+    }
+    return best;
+}
+std::vector<std::uint64_t> FrameAssembler::missing(PendingConstIt head,std::size_t maxPackets) const {
     std::vector<std::uint64_t> out;
     const auto& f=head->second;
     if(!f.low||!f.high||!maxPackets)return out;
     // A neighbour's sequence bounds the frame only when it is close (RTP sequences run in
-    // frame order: data then parity per block, block after block, frame after frame).
+    // frame order: data then parity per block, block after block, frame after frame) and is
+    // the adjacent frame: across a frame-index gap the sequences between belong to frames that
+    // never arrived, which RFI handles.
     constexpr std::uint64_t reach=1024;
-    const auto next=std::next(head);
-    const std::optional<std::uint64_t> nextLow=next!=pending_.end()?next->second.low:std::nullopt;
+    const auto next=following(head);
+    const std::optional<std::uint64_t> nextLow=next!=pending_.end()&&next->first==head->first+1?next->second.low:std::nullopt;
     std::uint64_t lo=*f.low,hi=*f.high;
     if(!f.sharded&&f.start)lo=f.first;
-    else if(previousHigh_&&*previousHigh_<*f.low&&*f.low-*previousHigh_<=reach)lo=*previousHigh_+1;
+    else if(previousHigh_&&previousIndex_&&*previousIndex_+1==head->first&&*previousHigh_<*f.low&&*f.low-*previousHigh_<=reach)lo=*previousHigh_+1;
     // Known block coordinates reach the leading data shards even without a previous frame.
     if(f.sharded)for(const auto& [index,block]:f.blocks)if(block.base&&*block.base<lo)lo=*block.base;
     if(!f.sharded&&f.end)hi=f.last;
     else if(nextLow&&*nextLow>*f.high&&*nextLow-*f.high<=reach)hi=*nextLow-1;
     if(hi<lo||hi-lo>4*reach)return out;
+    // Known holes (data shards of known blocks, gaps between packets seen) take the budget
+    // first; sequences only inferred from the neighbours get what is left.
+    std::vector<std::uint64_t> inferred;
     for(std::uint64_t s=lo;s<=hi&&out.size()<maxPackets;++s) {
-        if(!f.sharded){if(!f.bySequence.count(s))out.push_back(s);continue;}
+        if(!f.sharded) {
+            if(f.bySequence.count(s))continue;
+            if(s>*f.low&&s<*f.high)out.push_back(s);else if(inferred.size()<maxPackets)inferred.push_back(s);
+            continue;
+        }
         bool known=false,wanted=true;
         for(const auto& [index,block]:f.blocks) {
             if(!block.base||s<*block.base)continue;
@@ -810,8 +838,11 @@ std::vector<std::uint64_t> FrameAssembler::missing(std::map<std::uint32_t,Pendin
             wanted=offset<data&&!block.have[offset];
             break;
         }
-        if(!known||wanted)out.push_back(s);
+        if(known&&wanted)out.push_back(s);
+        else if(!known&&inferred.size()<maxPackets)inferred.push_back(s);
     }
+    for(const auto s:inferred){if(out.size()>=maxPackets)break;out.push_back(s);}
+    std::sort(out.begin(),out.end());
     return out;
 }
 std::optional<std::uint64_t> FrameAssembler::spanEnd(const Pending& f) {
@@ -822,7 +853,8 @@ std::optional<std::uint64_t> FrameAssembler::spanEnd(const Pending& f) {
     }
     return end;
 }
-void FrameAssembler::left(const Pending& f) {
+void FrameAssembler::left(std::uint32_t frameIndex,const Pending& f) {
+    previousIndex_=frameIndex;
     // Parity of this frame that arrives later is stale: a following frame must not ask for it.
     const auto end=spanEnd(f);
     if(end&&(!previousHigh_||*end>*previousHigh_))previousHigh_=end;
@@ -834,13 +866,13 @@ void FrameAssembler::drop(std::map<std::uint32_t,Pending>::iterator it,bool expi
         if(f.nackAttempts)outcomes_.push_back({it->first,false,now_-*f.heldSince,f.requested,f.retransmitted});
     }
     ++dropped;
-    left(f);
+    left(it->first,f);
     if(!lastEmitted_||static_cast<std::int32_t>(it->first-*lastEmitted_)>0)lastEmitted_=it->first;
     pending_.erase(it);
 }
 void FrameAssembler::drain() {
     while(!pending_.empty()) {
-        const auto head=pending_.begin();
+        const auto head=oldest();
         auto& f=head->second;
         if(complete(f)) {
             if(f.heldSince&&f.nackAttempts) {
@@ -853,7 +885,7 @@ void FrameAssembler::drain() {
         }
         // An incomplete oldest frame waits for its packets until a newer frame is complete.
         bool newerComplete=false;
-        for(auto it=std::next(head);it!=pending_.end()&&!newerComplete;++it)newerComplete=complete(it->second);
+        for(auto it=pending_.begin();it!=pending_.end()&&!newerComplete;++it)newerComplete=it!=head&&complete(it->second);
         if(!newerComplete)break;
         if(!hold_){drop(head,false);continue;}
         if(!f.heldSince) {
@@ -875,25 +907,38 @@ bool FrameAssembler::nackOutcome(NackOutcome& out) {
     if(outcomes_.empty())return false;
     out=outcomes_.front();outcomes_.erase(outcomes_.begin());return true;
 }
-FrameAssembler::NackRequest FrameAssembler::nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets) {
+FrameAssembler::NackRequest FrameAssembler::nackDue(std::uint64_t nowUs,std::uint64_t retryUs,unsigned attempts,std::size_t maxPackets) const {
     NackRequest request;
     if(pending_.empty())return request;
-    const auto head=pending_.begin();auto& f=head->second;
+    const auto head=oldest();const auto& f=head->second;
     if(!f.heldSince||complete(f)||f.nackAttempts>=attempts||(f.lastNack&&nowUs-*f.lastNack<retryUs))return request;
-    auto sequences=missing(head,maxPackets);
-    if(sequences.empty())return request;
-    ++f.nackAttempts;f.lastNack=nowUs;++nackRequests;nackPackets+=static_cast<unsigned>(sequences.size());
-    for(const auto s:sequences) {
-        const auto it=std::lower_bound(f.asked.begin(),f.asked.end(),s);
-        if(it==f.asked.end()||*it!=s){f.asked.insert(it,s);++f.requested;}
-    }
-    request.frame=head->first;request.sequences=std::move(sequences);request.attempt=f.nackAttempts;
+    // Past the hold deadline the frame is given up at the next poll: no request any more.
+    if(nowUs>=*f.heldSince&&nowUs-*f.heldSince>=hold_)return request;
+    request.sequences=missing(head,maxPackets);
+    if(request.sequences.empty())return request;
+    request.frame=head->first;request.attempt=f.nackAttempts+1;
     request.heldUs=nowUs>*f.heldSince?nowUs-*f.heldSince:0;
     return request;
+}
+void FrameAssembler::nackSent(const NackRequest& request,std::uint64_t nowUs) {
+    const auto it=pending_.find(request.frame);
+    if(request.sequences.empty()||it==pending_.end()||!it->second.heldSince)return;
+    auto& f=it->second;
+    ++f.nackAttempts;f.lastNack=nowUs;++nackRequests;nackPackets+=static_cast<unsigned>(request.sequences.size());
+    for(const auto s:request.sequences) {
+        const auto at=std::lower_bound(f.asked.begin(),f.asked.end(),s);
+        if(at==f.asked.end()||*at!=s){f.asked.insert(at,s);++f.requested;}
+    }
 }
 bool FrameAssembler::push(const NvHeader& h,std::uint64_t sequence,const std::uint8_t* payload,std::size_t size,Frame& out,
                           const std::uint8_t* raw,std::size_t rawSize,std::size_t payloadOffset) {
     if(h.fec)++fecPackets;
+    // The hold deadline applies before this packet counts: a shard of a held frame arriving at
+    // or after the deadline finds it dropped (stale), whatever the poll() cadence.
+    if(hold_&&!pending_.empty()) {
+        const auto head=oldest();
+        if(head->second.heldSince&&now_-*head->second.heldSince>=hold_)drain();
+    }
     if(lastEmitted_&&static_cast<std::int32_t>(h.frameIndex-*lastEmitted_)<=0){if(!h.fec)++stale;return next(out);}
     const bool keepRaw=shardLength_&&raw&&rawSize&&payloadOffset<=rawSize&&h.dataShards&&h.repairPercent;
     if(h.fec) {
@@ -955,7 +1000,7 @@ bool FrameAssembler::emit(std::uint32_t frameIndex,Frame& out) {
     Frame frame;frame.index=frameIndex;frame.packets=f.packets;frame.bytes.reserve(f.bytes);
     if(f.sharded){for(auto& [index,block]:f.blocks)for(auto& shard:block.shards)frame.bytes.insert(frame.bytes.end(),shard.begin(),shard.end());}
     else for(auto s=f.bySequence.lower_bound(f.first);s!=f.bySequence.end()&&s->first<=f.last;++s)frame.bytes.insert(frame.bytes.end(),s->second.begin(),s->second.end());
-    left(f);
+    left(frameIndex,f);
     pending_.erase(it);
     lastEmitted_=frameIndex;
     if(!stripFrameHeader(frame.bytes,frame.frameType)){++malformed;return false;}

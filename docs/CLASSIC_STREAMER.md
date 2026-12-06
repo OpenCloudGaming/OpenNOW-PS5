@@ -783,17 +783,28 @@ packets with it (5 NACKs, 27 packets). It is on by default; build with
 
 Behaviour (`FrameAssembler` in `src/classic_media.cpp`, `driveNack` in `src/classic_stream.cpp`):
 
-* Frames leave the assembler in frame order. When the oldest pending frame is incomplete after
-  FEC and a newer frame is complete, the newer ones are held (only while playing with SID 6
-  open) and the missing sequences are named: data shards of known blocks that FEC could not
-  rebuild (parity is never asked for), every sequence of a block or frame tail that never
-  arrived (bounded by the neighbouring frames' sequences), gaps of unsharded frames.
+* Frames leave the assembler in frame order (32-bit serial order, so a frame-index wrap keeps
+  it). When the oldest pending frame is incomplete after FEC and a newer frame is complete, the
+  newer ones are held (only while playing with SID 6 open; eligibility is checked before each
+  receive pass) and the missing sequences are named. Known holes come first: data shards of
+  known blocks that FEC could not rebuild (parity is never asked for) and gaps between packets
+  seen. Sequences only inferred from the neighbouring frames (a lost block or frame tail) take
+  the rest of the 64-packet budget, and only when the neighbour is the adjacent frame: across a
+  frame-index gap the sequences between belong to frames that never arrived (RFI's job).
 * The request goes out at once and again every RTT + 4 ms, at most clamp(52 ms / RTT, 1, 3)
   times. RTT comes from the STUN answers to our video NATT and bundle ICE requests (smoothed
-  7/8), else upstream's 30 ms default (one request).
+  7/8), else upstream's 30 ms default (one request). An attempt counts only once SCTP accepted
+  the message; a refused one (`CLASSIC-NACK send refused`) is tried again on the next pass,
+  never after the hold deadline.
 * A retransmission completes the frame: it and the held frames go to the decoder in order. After
   52 ms (upstream `NACK_TRACKING_TIMEOUT`) the frame is dropped and the frame gap goes through
-  RFI then IDR as before. A frame whose missing packets cannot be named is dropped at once.
+  RFI then IDR as before; the deadline is applied before a packet is inserted, so a shard that
+  arrives at or after it finds the frame gone whatever the poll cadence. A frame whose missing
+  packets cannot be named is dropped at once.
+* A release (the recovered frame plus the frames held behind it) is paced: the first frame goes
+  to the decoder at once, each following one only when the decoder queue is empty again, so the
+  burst never fills the queue (`Media::video` would clear it and wait for an IDR). Past 16
+  waiting frames they go unpaced.
 * Not covered: a frame of which no packet arrived at all (no sequences to bound) goes straight to
   RFI / IDR, and the SRTP receiver has no replay window (duplicates are harmless to the
   assembler).
@@ -803,14 +814,28 @@ Behaviour (`FrameAssembler` in `src/classic_media.cpp`, `driveNack` in `src/clas
 * `CLASSIC-NACK mode enabled=1 format=0x0317v2 sid=6 hold=52ms maxPackets=64 describedEnableRtpNack=..`
   after ANNOUNCE; `CLASSIC-NACK rtt first sample=..ms (STUN)`.
 * `CLASSIC-NACK sent #n frame=.. packets=.. seqs=a..b attempt=i/n held=..ms rtt=..ms|default30ms sent=1`
-  (first 10, then every 100th).
+  (first 10, then every 100th); `CLASSIC-NACK send refused frame=.. packets=.. (SCTP outstanding=..)`
+  (first 10).
 * `CLASSIC-NACK recovered frame=.. held=..ms requested=.. retransmitted=..` or `CLASSIC-NACK expired
-  frame=..` (first 10, then every 100th).
+  frame=..` (first 10, then every 100th); `CLASSIC-NACK paced release frame=.. waiting=..` (first 10).
 * Every 5 s: `CLASSIC-NACK t=..s enabled=1 hold=52ms held=.. requests=.. packets=.. retransmitted=..
-  recovered=.. expired=.. unknown=.. sendFailed=.. lostFrames=.. rtt=.. rttSamples=..`; at the end
-  `CLASSIC-PROBE stream nack enabled=.. held=.. requests=.. ... rtt=..`.
+  recovered=.. expired=.. unknown=.. sendFailed=.. lostFrames=.. rtt=.. rttSamples=.. paced=..
+  backlogPeak=..`; at the end `CLASSIC-PROBE stream nack enabled=.. held=.. requests=.. ... rtt=..
+  paced=.. backlogPeak=..`.
 
 Reading them: `recovered` should follow `held` and `retransmitted` should be close to `packets`
-(each request is answered). `expired` growing with `retransmitted=0` means the seat ignores the
-format (then build with `OPENNOW_CLASSIC_NACK=0` and report it); `rfi=`/`gaps=` in the
-`CLASSIC-STREAM recovery` line should drop compared with a build without NACK on the same network.
+(each request is answered); `rfi=`/`gaps=` in the `CLASSIC-STREAM recovery` line should drop
+compared with a build without NACK on the same network. `expired` growing with `retransmitted=0`
+has several causes; rule them out in this order before blaming the format:
+
+1. `sendFailed` > 0 (or `send refused` lines): the requests did not leave (SCTP full or SID 6
+   closed).
+2. `rtt=`: a real RTT near or above 52 ms (or `default30ms` on a slow path) leaves no time for a
+   reply inside the hold; replies then land after the deadline and count as stale, not
+   retransmitted.
+3. Heavy loss (`loss=` in the `qos` line, `rtpLost=` in `recovery`): retransmissions get lost too.
+
+Only with requests leaving (`sendFailed=0`), a short RTT and light loss does `retransmitted=0`
+point at the seat ignoring the format; then build with `OPENNOW_CLASSIC_NACK=0` and report it.
+`paced` counts frames released through the backlog; a `backlogPeak` near 16 means the decoder
+drains slower than releases arrive.
