@@ -431,6 +431,16 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     std::string body=text?text:"";cJSON_free(text);return body;
 }
 void describe(const cJSON* session,const Note sink,void* context) {describeTo(session,sink,context);}
+SeatProgress seatProgress(const cJSON* session) {
+    SeatProgress p;
+    const int step=field(obj(session,"seatSetupInfo"),"seatSetupStep");p.setupStep=step>=0&&step<=6?step:-1;
+    for(const cJSON* queue:{obj(session,"queuePosition"),obj(obj(session,"seatSetupInfo"),"queuePosition"),obj(obj(session,"sessionProgress"),"queuePosition"),obj(obj(session,"progressInfo"),"queuePosition")}) {
+        const int position=integer(queue,-1000);
+        if(position!=-1000){p.queuePosition=position>0?position:-1;break;}
+    }
+    p.stage=p.queuePosition>0||p.setupStep==1?Stage::waiting:Stage::setup;
+    return p;
+}
 Result run(const Environment& env,const char* allocationBase,const char* keyboardLayout,const char* jwt,const char* device,const Game& game,const ProbeTarget& target) {
     Result result;
     auto done=[&]{note(env,"CLASSIC-PROBE result %s",result.message);return result;};
@@ -517,6 +527,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
             else std::snprintf(line,sizeof(line),"Classic session: preparing the seat (status %d)...",result.status);
             env.progress(env.progressContext,line);
         }
+        if(env.stage&&result.status!=2&&result.status!=3&&result.status!=7)env.stage(env.progressContext,seatProgress(session));
         if(result.status!=lastStatus||result.status==2||result.status==3) {
             describeTo(session,env.note,env.noteContext);lastStatus=result.status;
             if(target.hdr&&(result.status==2||result.status==3)){hdrEcho(env,session,"ready",result.hdrShape);result.hdrEcho=seatHdr(session);}
@@ -524,6 +535,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
     if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
+    if(result.ready&&env.stage){SeatProgress connecting;connecting.stage=Stage::connecting;env.stage(env.progressContext,connecting);}
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
     result.released=release();

@@ -516,6 +516,21 @@ void classicHdrResult(const opennow::classic::Result& r) {
 void classicProgress(void*,const char* line) {
     pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",line);pthread_mutex_unlock(&viewMutex);
 }
+// Worker thread, inside classic::run: the same CloudView fields the WebRTC poll publishes, so the
+// launch screen walks Session requested, Waiting for a rig, Setting up the rig, Connecting the stream.
+void classicStage(void*,const opennow::classic::SeatProgress& p) {
+    pthread_mutex_lock(&viewMutex);
+    publishedCloud.state=p.stage==opennow::classic::Stage::connecting?CloudState::ready:CloudState::queued;
+    publishedCloud.queuePosition=p.queuePosition;publishedCloud.setupStep=p.setupStep;
+    if(p.stage==opennow::classic::Stage::connecting)std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic stream: seat ready, connecting the stream...");
+    pthread_mutex_unlock(&viewMutex);
+}
+void classicStageReset(const char* message) {
+    pthread_mutex_lock(&viewMutex);
+    publishedCloud.state=CloudState::starting;publishedCloud.queuePosition=publishedCloud.setupStep=-1;
+    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",message);
+    pthread_mutex_unlock(&viewMutex);
+}
 void classicSinkStop(void*) {
     pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
@@ -826,10 +841,12 @@ void* worker(void*) {
                             probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,classicDebug?" (debug probe)":"");
                         opennow_classic_note(line);
                     }
-                    pthread_mutex_lock(&viewMutex);
-                    publishedCloud.state=CloudState::starting;publishedCloud.current=rejectedGame;publishedCloud.launchError=false;
-                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s: asking NVIDIA for %dx%d@%d%s...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.hdr?" HDR":"");
-                    pthread_mutex_unlock(&viewMutex);
+                    pthread_mutex_lock(&viewMutex);publishedCloud.current=rejectedGame;publishedCloud.launchError=false;pthread_mutex_unlock(&viewMutex);
+                    {
+                        char line[sizeof(publishedCloud.message)];
+                        std::snprintf(line,sizeof(line),"%s: asking NVIDIA for %dx%d@%d%s...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.hdr?" HDR":"");
+                        classicStageReset(line);
+                    }
                     char origin[512];
                     opennow::classic::Result result;bool ran=false;
                     if(cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
@@ -852,7 +869,7 @@ void* worker(void*) {
                             classicPlay.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
                             env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;pthread_mutex_unlock(&viewMutex);
-                            env.cancelled=classicQuitRequested;env.progress=classicProgress;
+                            env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
                             pthread_mutex_lock(&viewMutex);publishedLaunch=*chosen;pthread_mutex_unlock(&viewMutex);
                         }
                         result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
@@ -864,7 +881,7 @@ void* worker(void*) {
                             char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
                             opennow_classic_note(line);
                             probeTarget.hdr=false;
-                            pthread_mutex_lock(&viewMutex);std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Classic stream: HDR unavailable, asking for SDR...");pthread_mutex_unlock(&viewMutex);
+                            classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         }
                     }
@@ -1311,7 +1328,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     if(!streaming&&(pressed&PS5_PAD_BUTTON_CIRCLE)&&activeHttp) {
         activeHttp->cancelled.store(true);submit(10,{});pressed=0;
-    } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued)&&
+    } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
     } else if (!streaming && (pressed&PS5_PAD_BUTTON_CROSS) && v.state!=State::waiting && v.state!=State::requesting && v.state!=State::authenticated) submit(1,{});

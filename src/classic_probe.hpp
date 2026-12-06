@@ -92,6 +92,12 @@ struct RtspChannel {
     // Optional WebSocket ping (upstream keeps the RTSPS channel alive with one every 2 s).
     bool (*ping)(void*)=nullptr;
 };
+// Launch stage for the "Starting your session" screen (the same steps as the WebRTC path):
+// waiting for a rig (queue position or setup step 1), setting it up, then connecting the stream.
+enum class Stage {waiting,setup,connecting};
+// CloudMatch poll fields read the same way as Cloud::poll: position > 0 or -1, setup step 0..6 or -1.
+struct SeatProgress {Stage stage=Stage::setup;int queuePosition=-1,setupStep=-1;};
+SeatProgress seatProgress(const cJSON* session);
 struct Environment {
     Request request=nullptr;void* context=nullptr;
     TrustEndpoint trust=nullptr;
@@ -109,6 +115,9 @@ struct Environment {
     bool (*cancelled)(void*)=nullptr;void* cancelContext=nullptr;
     // Optional: a short status line for the UI ("queue position 12").
     void (*progress)(void*,const char*)=nullptr;void* progressContext=nullptr;
+    // Optional, same context as progress: the launch stage, on each seat poll that is not ready
+    // and once when the seat is ready (connecting: RTSP, ICE, DTLS, PLAY until the first picture).
+    void (*stage)(void*,const SeatProgress&)=nullptr;
     // Debug builds (OPENNOW_CLASSIC_DEBUG): the DESCRIBE attribute dump and per-packet traces.
     bool verbose=false;
 };

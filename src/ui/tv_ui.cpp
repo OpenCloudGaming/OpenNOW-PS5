@@ -1664,7 +1664,8 @@ void progress(Canvas& c, const Model& m) {
             *m.network->server?m.network->server:*m.network->endpoint?m.network->endpoint:"Waiting for NVIDIA");
         fitted(c,Face::mono,16,120,485,server,1000,muted);
     }
-    const int active=connecting?3:queue?1:queued?2:0;
+    // Setup step 1 is "waiting for an available rig" (Cloud::poll's own message) even without a position.
+    const int active=connecting?3:queue||(queued&&cv.setupStep==1)?1:queued?2:0;
     const float rail=follow(m,motionKey(railAnim),static_cast<float>(active),12,0.002f);
     for(int i=0;i<3;++i) {
         const float top=663+i*66.0f+22, length=66-44;

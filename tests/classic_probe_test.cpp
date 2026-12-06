@@ -33,6 +33,8 @@ Response request(void* p,const char* method,const char* url,const char* body,con
 bool trust(void* p,const char* url){static_cast<Mock*>(p)->trusted.emplace_back(url);return true;}
 void note(void* p,const char* line){static_cast<Mock*>(p)->notes.emplace_back(line);}
 void sleep(void* p,unsigned){++static_cast<Mock*>(p)->sleeps;}
+using Stages=std::vector<classic::SeatProgress>;
+void stage(void* p,const classic::SeatProgress& s){static_cast<Stages*>(p)->push_back(s);}
 classic::Environment environment(Mock& m){
     classic::Environment env;env.request=request;env.context=&m;env.trust=trust;env.note=note;env.noteContext=&m;env.sleep=sleep;env.sleepContext=&m;env.maxPolls=5;return env;
 }
@@ -155,6 +157,27 @@ int main() {
         assert(logged(m,"usage=14 appLevelProtocol=6")&&logged(m,"resourcePath=rtsps://seat.example:48322/nvst")&&logged(m,"usage=16")&&logged(m,"port=322"));
         assert(logged(m,"CLASSIC-PROBE release http=200")&&logged(m,"CLASSIC-PROBE result granted 3840x2160@120"));
         for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos&&line.find("secret")==std::string::npos&&line.find("pw@")==std::string::npos);
+    }
+    // Launch stages, as the WebRTC poll reports them: queue position, setup step, then connecting once ready.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"queuePosition":"12","seatSetupInfo":{"seatSetupStep":1}}})",
+                        R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"seatSetupInfo":{"seatSetupStep":1,"queuePosition":0}}})",
+                        R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"seatSetupInfo":{"seatSetupStep":3}}})",
+                        R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"seatSetupInfo":{"seatSetupStep":99}}})",readySeat};
+        Stages stages;auto env=environment(m);env.stage=stage;env.progressContext=&stages;
+        const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.ready&&result.released&&stages.size()==5);
+        using classic::Stage;
+        assert(stages[0].stage==Stage::waiting&&stages[0].queuePosition==12&&stages[0].setupStep==1);
+        assert(stages[1].stage==Stage::waiting&&stages[1].queuePosition==-1&&stages[1].setupStep==1);
+        assert(stages[2].stage==Stage::setup&&stages[2].queuePosition==-1&&stages[2].setupStep==3);
+        assert(stages[3].stage==Stage::setup&&stages[3].queuePosition==-1&&stages[3].setupStep==-1);
+        assert(stages[4].stage==Stage::connecting&&stages[4].queuePosition==-1&&stages[4].setupStep==-1);
+        // Never ready: no connecting stage.
+        Mock never;never.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1}})"};
+        Stages waiting;env=environment(never);env.stage=stage;env.progressContext=&waiting;
+        assert(!classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).ready);
+        assert(waiting.size()==5);for(const auto& s:waiting)assert(s.stage==Stage::setup&&s.queuePosition==-1&&s.setupStep==-1);
     }
     // Never ready within the poll budget: the seat is still released.
     {
