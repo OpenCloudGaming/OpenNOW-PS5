@@ -97,12 +97,14 @@ bool publishedInputReady=false;
 bool publishedSession=false;
 bool publishedStreamFailure=false;
 opennow::RumbleNotice publishedRumble{};
-int padVibrationMode=1,padVibrationModeResult=-1; // render thread only
-// Settings > Controller > Test vibration (render thread only): each press tries the next
-// scePadSetVibrationMode value (0..3) and plays a full-strength pulse until vibrationTestUntil.
-int vibrationTestMode=-1;
+// Vibration mode set when the pad opens (render thread only), logged at each stream start.
+// Measured live on a DualSense: 2 and 3 vibrate, 1 silences the motors although it returns 0,
+// 0 returns 0x80920001, and a pad never set (main) stays silent too. 3 first, then 2.
+int padVibrationMode=-1,padVibrationModeResult=-1,padVibrationFirstResult=-1;
+// Settings > Controller > Test vibration (render thread only): a full-strength pulse until
+// vibrationTestUntil; vibrationTestStatus is non-empty when the pad refused it.
 std::uint64_t vibrationTestUntil=0;
-char vibrationTestStatus[160]="Press Cross for a strong half-second pulse. Each press tries the next vibration mode (0 to 3).";
+char vibrationTestStatus[96]="";
 PS5_PadVibration padMotors{}; // last motors the pad accepted (render thread only)
 opennow::RumbleStats rumbleStats; // viewMutex
 std::uint64_t publishedStreamGeneration=0;
@@ -1144,22 +1146,15 @@ void editField(unsigned pressed) noexcept {
     if(pressed&PS5_PAD_BUTTON_CIRCLE)e={};
 }
 
-// Settings > Controller > Test vibration: the next vibration mode, then a full-strength pulse
-// through the same scePadSetVibration path as game rumble (draw() ends it after 500 ms).
-// "PAD test" lines go to classic-stream.log, which the next classic launch starts afresh.
+// Settings > Controller > Test vibration: a full-strength pulse through the same
+// scePadSetVibration path (and vibration mode) as game rumble; draw() ends it after 500 ms.
 void testVibration(std::uint64_t now) noexcept {
-    vibrationTestMode=(vibrationTestMode+1)%4;
-    padVibrationMode=vibrationTestMode;
-    padVibrationModeResult=scePadSetVibrationMode(pad,vibrationTestMode);
     const PS5_PadVibration strong{255,255};
     const int rc=scePadSetVibration(pad,&strong);
     if(rc>=0)padMotors=strong;
     vibrationTestUntil=now+500000;
-    char line[160];std::snprintf(line,sizeof(line),"PAD test mode=%d mode rc=0x%08x vibration large=255 small=255 rc=0x%08x",
-        vibrationTestMode,static_cast<unsigned>(padVibrationModeResult),static_cast<unsigned>(rc));
-    opennow_classic_note(line);
-    std::snprintf(vibrationTestStatus,sizeof(vibrationTestStatus),"Mode %d played (mode rc 0x%08x, vibration rc 0x%08x). Felt it? Note the mode; Cross tries the next.",
-        vibrationTestMode,static_cast<unsigned>(padVibrationModeResult),static_cast<unsigned>(rc));
+    if(rc<0)std::snprintf(vibrationTestStatus,sizeof(vibrationTestStatus),"The controller refused the pulse (error 0x%08x).",static_cast<unsigned>(rc));
+    else vibrationTestStatus[0]=0;
 }
 
 bool draw(ps5::demo::Canvas& c) noexcept {
@@ -1167,9 +1162,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         int user=-1;
         if (sceUserServiceGetInitialUser(&user)==0) pad=scePadOpen(user,0,0,nullptr);
         if (pad>=0) {
-            // The DualSense ignores scePadSetVibration unless its compatible (DualShock 4 style)
-            // vibration mode is on; the default mode is audio-driven haptics.
-            padVibrationModeResult=scePadSetVibrationMode(pad,padVibrationMode);
+            padVibrationMode=3;padVibrationModeResult=padVibrationFirstResult=scePadSetVibrationMode(pad,3);
+            if(padVibrationModeResult!=0){padVibrationMode=2;padVibrationModeResult=scePadSetVibrationMode(pad,2);}
         }
     }
     PS5_PadData data{};
@@ -1268,6 +1262,16 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         streaming&&inputReady&&data.connected&&!keyboard.open&&!launcher.active&&command.load()==0,
         launch.vibration_intensity,now);
     if(now<vibrationTestUntil)motors={255,255};
+    {
+        // Once per stream, after the classic log was started afresh: the mode the pad runs in.
+        static bool streamLogged=false;
+        if(streaming&&!streamLogged&&pad>=0) {
+            char line[160];std::snprintf(line,sizeof(line),"PAD vibration mode=%d rc=0x%08x (mode 3 rc=0x%08x) set at pad open",
+                padVibrationMode,static_cast<unsigned>(padVibrationModeResult),static_cast<unsigned>(padVibrationFirstResult));
+            opennow_classic_note(line);
+        }
+        streamLogged=streaming&&(streamLogged||pad>=0);
+    }
     if(pad>=0&&(motors.large_motor!=padMotors.large_motor||motors.small_motor!=padMotors.small_motor)) {
         const int rc=scePadSetVibration(pad,&motors);
         if(rc>=0)padMotors=motors;
@@ -1561,7 +1565,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,vibrationTestMode});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW

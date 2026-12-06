@@ -465,12 +465,13 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                             log("CLASSIC-PROBE stream rumble #%llu sid=%u bytes=%zu raw=%s",out.rumble,message.sid,len,hex);}
                     }
                     if(code==0x010a&&++code010aLogs<=4) {
-                        // Unhandled upstream too (nvst_server_control: 0x10a..0x111). A JSON document: about
-                        // 600 characters of it with identifiers, tokens and names redacted, in two lines
-                        // (a log line holds 512 bytes).
-                        const auto json=ctl::redactedJson(data.data()+at+4,len,600);
-                        log("CLASSIC-STREAM control 0x010a #%llu sid=%u bytes=%zu json[1/2]=%.300s",code010aLogs,message.sid,len,json.c_str());
-                        if(json.size()>300)log("CLASSIC-STREAM control 0x010a #%llu json[2/2]=%.310s",code010aLogs,json.c_str()+300);
+                        // Unhandled upstream too (nvst_server_control: 0x10a..0x111). A JSON envelope for the
+                        // seat's services (NvExtendedCommandMessage for "Serenity", SESSION_LENGTH_TIMER for
+                        // GFN_CLIENT_UI); not controller related. Type and recipient only, never the data.
+                        const auto type=ctl::jsonString(data.data()+at+4,len,"messageType");
+                        const auto recipient=ctl::jsonString(data.data()+at+4,len,"messageRecipient");
+                        log("CLASSIC-STREAM control 0x010a #%llu sid=%u bytes=%zu messageType=%s messageRecipient=%s",code010aLogs,message.sid,len,
+                            type.empty()?"?":type.c_str(),recipient.empty()?"?":recipient.c_str());
                     }
                     if((code==0x0104||code==0x0105)&&len>=4) {
                         idleSeconds=static_cast<std::uint32_t>(data[at+4]|data[at+5]<<8|data[at+6]<<16|static_cast<std::uint32_t>(data[at+7])<<24);

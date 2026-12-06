@@ -1252,10 +1252,8 @@ void controllerPane(Canvas& c, const Model& m) {
     y+=h+4;
     const unsigned testRow=static_cast<unsigned>(ControllerRow::testVibration);
     rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==testRow);
-    rowText(c,rowsX,y,h,"Test vibration",m.vibrationTest?m.vibrationTest:"Press Cross for a strong half-second pulse.",muted,false,face,1000);
-    char mode[16]="Not tried";
-    if(m.vibrationTestMode>=0)std::snprintf(mode,sizeof(mode),"Mode %d",m.vibrationTestMode);
-    label(c,Face::black,20,rx-130,y+h/2,mode,face);
+    const bool refused=m.vibrationTest&&*m.vibrationTest;
+    rowText(c,rowsX,y,h,"Test vibration",refused?m.vibrationTest:"Press Cross to feel a strong half-second pulse on the controller.",muted,false,face,1000);
 }
 
 enum class Sheet : std::uint32_t { signOut=1, clear, fixed, editor, tile, search };

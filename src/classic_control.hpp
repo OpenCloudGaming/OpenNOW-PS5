@@ -34,12 +34,10 @@ Bytes remoteInputPacket(std::uint32_t type,const Bytes& body);
 std::optional<std::uint16_t> inputProtocolVersion(const std::uint8_t*,std::size_t);
 // "0x020e/2 0x0110/52" (record codes and payload sizes) for the log; "raw first=.." when not records.
 std::string describe(const std::uint8_t*,std::size_t);
-// A server JSON payload (0x010a) for the log, at most `limit` characters: keys stay, string
-// values are replaced by <N chars> when the key could name an identifier, a token or a person
-// (id, token, key, session, user, name, mail, auth, address, url, host, serial, ...), when they
-// are longer than 32 characters or hold 6 or more digits; numbers of 8 or more digits and
-// numbers under such keys become #. "messageType" is always kept. Non-printable bytes are '?'.
-std::string redactedJson(const std::uint8_t*,std::size_t,std::size_t limit);
+// 0x010a carries a JSON envelope ({"messageType":..,"messageRecipient":..,"data":..}): the string
+// value of `key` (first occurrence), at most 48 characters of [A-Za-z0-9_.-] (others become '?'),
+// empty when absent. Used to log the type and recipient only, never the data.
+std::string jsonString(const std::uint8_t*,std::size_t,const char* key);
 
 struct BandwidthFeedback {
     std::uint32_t minimumServerTime=0,medianServerTime=0,queueDelayUs=0;std::uint16_t jitterUs=0;std::uint8_t utilizationPercent=0;

@@ -90,18 +90,17 @@ int main() {
         assert(!episode.admit(8,1,false,false,4000)&&episode.admit(9,-1,false,false,5000)&&episode.keyframeNeeded());
     }
     {
-        // 0x010a payloads are JSON: keys and short enum-like values stay, identifiers do not.
-        const std::string json=R"({"messageType":"controllerHapticsConfiguration","sessionId":"abc","value":{"mode":"dualSense","gain":75,)"
-                               R"("deviceName":"Jo","stamp":1712345678901,"hash":"0123456789abcdef","note":"a\"b","1234567":true}})";
+        // 0x010a: a JSON envelope; only the type and the recipient are logged, never the data.
+        const std::string json=R"({"messageType":"SESSION_LENGTH_TIMER","dataType":"application/json","messageRecipient" : "GFN_CLIENT_UI",)"
+                               R"("data":"{\"secret\":\"x\"}","sizeInBytes":383})";
         const auto* p=reinterpret_cast<const std::uint8_t*>(json.data());
-        const auto red=redactedJson(p,json.size(),600);
-        assert(red==R"({"messageType":"controllerHapticsConfiguration","sessionId":"<3 chars>","value":{"mode":"dualSense","gain":75,)"
-                    R"("deviceName":"<2 chars>","stamp":#,"hash":"<16 chars>","note":"a\"b","<7 chars>":true}})");
-        assert(redactedJson(p,json.size(),20)==R"({"messageType":"cont...)");
-        const std::uint8_t binary[]={'{',0x01,'1','2','}'};
-        assert(redactedJson(binary,sizeof(binary),600)=="{?12}");
-        const std::string userCount=R"({"userCount":3})";
-        assert(redactedJson(reinterpret_cast<const std::uint8_t*>(userCount.data()),userCount.size(),600)==R"({"userCount":#})");
+        assert(jsonString(p,json.size(),"messageType")=="SESSION_LENGTH_TIMER");
+        assert(jsonString(p,json.size(),"messageRecipient")=="GFN_CLIENT_UI");
+        assert(jsonString(p,json.size(),"dataType")=="application?json");
+        assert(jsonString(p,json.size(),"missing").empty()&&jsonString(p,json.size(),"sizeInBytes").empty());
+        assert(jsonString(p,20,"messageType")=="SESS"&&jsonString(nullptr,0,"messageType").empty());
+        const std::string longValue=R"({"messageType":")"+std::string(100,'a')+R"("})";
+        assert(jsonString(reinterpret_cast<const std::uint8_t*>(longValue.data()),longValue.size(),"messageType")==std::string(48,'a'));
     }
     std::puts("classic control tests passed");
 }
