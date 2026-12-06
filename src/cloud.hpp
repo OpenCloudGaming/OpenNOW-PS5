@@ -7,7 +7,10 @@
 struct cJSON;
 namespace opennow {
 using TrustEndpoint=bool(*)(void*,const char*);
-struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{}; bool owned=false,supportsPersistence=false; };
+struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{}; bool owned=false,supportsPersistence=false;
+    // Catalog variant features (diagnostics, classic HDR log): how many, and the first key naming
+    // HDR with its value (1 on, 0 off, -1 no such key). Not part of the forwarder entry.
+    unsigned char catalogFeatures=0; signed char catalogHdr=-1; char catalogHdrKey[40]{}; };
 enum class CloudState { idle, loading, catalog, starting, queued, ready, failed };
 enum class CatalogSource { browse, library };
 enum class RecoveryResult { none, pending, conflict, failed };

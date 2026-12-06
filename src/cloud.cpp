@@ -61,6 +61,27 @@ bool hasPersistence(const cJSON* features) {
     const cJSON* feature;cJSON_ArrayForEach(feature,features)if(featureEnabled(feature))return true;
     return false;
 }
+bool containsInsensitive(const char* text,const char* needle); // needle upper case
+bool truthy(const cJSON* value) {
+    if(cJSON_IsBool(value))return cJSON_IsTrue(value);
+    if(cJSON_IsNumber(value))return value->valuedouble!=0;
+    if(cJSON_IsArray(value))return cJSON_GetArraySize(value)>0;
+    const char* text=cJSON_IsString(value)?value->valuestring:"";
+    return *text&&!containsInsensitive(text,"FALSE")&&std::strcmp(text,"0")&&!containsInsensitive(text,"DISABLED")&&!containsInsensitive(text,"NONE");
+}
+// Diagnostics only: does the catalog variant advertise anything HDR (key containing "HDR")?
+void catalogHdr(const cJSON* features,Game& game) {
+    const cJSON* list=features;
+    const auto visit=[&](const cJSON* feature){
+        if(game.catalogFeatures<255)++game.catalogFeatures;
+        const char* key=str(feature,"key");
+        if(game.catalogHdr>=0||!containsInsensitive(key,"HDR"))return;
+        game.catalogHdr=truthy(obj(feature,"value"))||truthy(obj(feature,"values"))?1:0;
+        std::snprintf(game.catalogHdrKey,sizeof(game.catalogHdrKey),"%s",key);
+    };
+    if(cJSON_IsObject(list))visit(list);
+    else if(cJSON_IsArray(list)){const cJSON* feature;cJSON_ArrayForEach(feature,list)visit(feature);}
+}
 bool newSubSession(char (&out)[37]) {
     unsigned char bytes[16];if(!randomBytes(bytes,sizeof(bytes)))return false;
     bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
@@ -313,7 +334,7 @@ bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capa
             auto& game=parsed.games[parsed.count];
             if(!safeId(str(variant,"id"))||!copy(game.id,str(variant,"id"))||!copy(game.title,str(app,"title"))||!copy(game.store,str(variant,"appStore")))return false;
             if(!*game.title||!*game.store){game=Game{};continue;}
-            copy(game.art,art);copy(game.hero,hero);game.owned=owned;game.supportsPersistence=hasPersistence(obj(obj(variant,"gfn"),"features"));
+            copy(game.art,art);copy(game.hero,hero);game.owned=owned;game.supportsPersistence=hasPersistence(obj(obj(variant,"gfn"),"features"));catalogHdr(obj(obj(variant,"gfn"),"features"),game);
             ++parsed.count;
         }
     }

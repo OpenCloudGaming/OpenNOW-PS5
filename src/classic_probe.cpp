@@ -110,6 +110,46 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
         used+=static_cast<std::size_t>(std::snprintf(line+used,sizeof(line)-used," %s",item->string));
     emit();
 }
+void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& count);
+// Every HDR answer of one session object (phase "create" or "ready"), values only.
+void hdrEcho(const Environment& env,const cJSON* session,const char* phase,HdrRequest shape) {
+    const auto* r=obj(session,"sessionRequestData");
+    const auto* asked=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);
+    const auto* seat=cJSON_GetArrayItem(obj(session,"monitorSettings"),0);
+    const auto* finalized=obj(session,"finalizedStreamingFeatures");const auto* requested=obj(r,"requestedStreamingFeatures");
+    const auto* negotiated=obj(session,"negotiatedStreamProfile");
+    note(env,"CLASSIC-HDR echo %s shape=%s session.sdrHdrMode=%d monitorSettings.sdrHdrMode=%d request.sdrHdrMode=%d request.monitor.sdrHdrMode=%d "
+             "displayCaps=%d negotiated.enableHdr=%d finalized.bitDepth=%d finalized.trueHdr=%d finalized.hdrColorSpace=%d request.hdrColorSpace=%d enhancedStreamMode=%d -> seat %s",
+         phase,hdrRequestName(shape),field(session,"sdrHdrMode"),field(seat,"sdrHdrMode"),field(r,"sdrHdrMode"),field(asked,"sdrHdrMode"),
+         cJSON_IsObject(obj(r,"clientDisplayHdrCapabilities"))?1:0,field(negotiated,"enableHdr"),field(finalized,"bitDepth"),field(finalized,"trueHdr"),
+         field(finalized,"hdrColorSpace"),field(requested,"hdrColorSpace"),field(session,"enhancedStreamMode",field(r,"enhancedStreamMode")),
+         seatHdr(session)==1?"HDR":seatHdr(session)==0?"SDR":"unreported");
+    std::string path,fields;unsigned count=0;hdrFields(session,path,fields,count);
+    note(env,"CLASSIC-HDR fields %s:%s",phase,fields.empty()?" none":fields.c_str());
+}
+// Every field whose name mentions HDR, anywhere in the session object (path=value, scalars only).
+void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& count) {
+    unsigned index=0;
+    for(const cJSON* item=node?node->child:nullptr;item;item=item->next,++index) {
+        const auto size=path.size();
+        if(item->string&&!cJSON_IsArray(node)){if(!path.empty())path+='.';path+=item->string;}
+        else {path+='[';path+=std::to_string(index);path+=']';}
+        bool named=false;
+        if(item->string)for(const char* c=item->string;c[0]&&c[1]&&c[2];++c)if((c[0]|32)=='h'&&(c[1]|32)=='d'&&(c[2]|32)=='r'){named=true;break;}
+        if(cJSON_IsObject(item)||cJSON_IsArray(item)) {
+            if(named&&count<16&&out.size()<360){out+=' ';out+=path;out+=cJSON_IsArray(item)?"=[":"={";out+=std::to_string(cJSON_GetArraySize(item));out+=cJSON_IsArray(item)?"]":"}";++count;}
+            hdrFields(item,path,out,count);
+        } else if(named&&count<16&&out.size()<360) {
+            out+=' ';out+=path;out+='=';
+            if(cJSON_IsNumber(item))out+=std::to_string(static_cast<long long>(item->valuedouble));
+            else if(cJSON_IsBool(item))out+=cJSON_IsTrue(item)?"true":"false";
+            else if(cJSON_IsString(item))out+=std::string(item->valuestring).substr(0,24);
+            else out+="null";
+            ++count;
+        }
+        path.resize(size);
+    }
+}
 void capture(const cJSON* session,Result& result) {
     result.status=field(session,"status");
     // bundle_endpoint / media_connection_info inputs (nvst_rtsp.rs, cloudmatch.rs).
@@ -139,6 +179,7 @@ void capture(const cJSON* session,Result& result) {
         else if(!std::strcmp(str(p,"colorQuality"),"8bit_420"))result.bitDepth=8;
         if(field(p,"enableHdr")>=0)result.hdr=field(p,"enableHdr");
     }
+    if(const int hdr=seatHdr(session);hdr>=0)result.hdr=hdr;
     if(result.bitDepth<0)if(const auto* f=obj(session,"finalizedStreamingFeatures")){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
 }
 void noteSink(void* context,const char* line) {const auto& env=*static_cast<const Environment*>(context);if(env.note)env.note(env.noteContext,line);}
@@ -264,6 +305,16 @@ bool conflict(const cJSON* root) {
     return field(status,"statusCode")==11||std::strstr(str(status,"statusDescription"),"SESSION_LIMIT")!=nullptr;
 }
 }
+const char* hdrRequestName(HdrRequest shape) noexcept {
+    switch(shape){case HdrRequest::capabilities:return "capabilities";case HdrRequest::enhanced:return "enhanced";default:return "upstream";}
+}
+int seatHdr(const cJSON* session) noexcept {
+    if(const auto* v=obj(session,"sdrHdrMode"))return integer(v)==1?1:0;
+    if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)&&obj(p,"enableHdr")&&!cJSON_IsNull(obj(p,"enableHdr")))return integer(obj(p,"enableHdr"))==1?1:0;
+    if(const auto* v=obj(cJSON_GetArrayItem(obj(session,"monitorSettings"),0),"sdrHdrMode"))return integer(v)==1?1:0;
+    if(const auto* v=obj(obj(session,"sessionRequestData"),"sdrHdrMode"))return integer(v)==1?1:0;
+    return -1;
+}
 bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason) noexcept {
     reason=nullptr;target={};
     if(settings.engine==StreamEngine::webrtc){reason="WebRTC chosen in settings";return false;}
@@ -332,11 +383,16 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo"};const char* values[]={"1",subSession?subSession:"",channels.c_str()};
     for(int i=0;i<3;++i){auto* m=cJSON_CreateObject();cJSON_AddStringToObject(m,"key",keys[i]);cJSON_AddStringToObject(m,"value",values[i]);cJSON_AddItemToArray(meta,m);}
     cJSON_AddNumberToObject(r,"sdrHdrMode",target.hdr?1:0);
-    cJSON_AddNullToObject(r,"clientDisplayHdrCapabilities");
+    const bool capabilities=target.hdr&&target.hdrRequest!=HdrRequest::upstream,enhanced=target.hdr&&target.hdrRequest==HdrRequest::enhanced;
+    if(capabilities) {
+        // The Electron client's HDR display capability object (version 1, HDR EOTF supported).
+        auto* caps=cJSON_AddObjectToObject(r,"clientDisplayHdrCapabilities");
+        cJSON_AddNumberToObject(caps,"version",1);cJSON_AddNumberToObject(caps,"hdrEdrSupportedFlagsInUint32",1);cJSON_AddNumberToObject(caps,"staticMetadataDescriptorId",0);
+    } else cJSON_AddNullToObject(r,"clientDisplayHdrCapabilities");
     cJSON_AddNumberToObject(r,"surroundAudioInfo",0);
     cJSON_AddNumberToObject(r,"remoteControllersBitmap",0);
     cJSON_AddNumberToObject(r,"clientTimezoneOffset",0);
-    cJSON_AddNumberToObject(r,"enhancedStreamMode",0);
+    cJSON_AddNumberToObject(r,"enhancedStreamMode",enhanced?1:0);
     cJSON_AddNumberToObject(r,"appLaunchMode",2);
     cJSON_AddBoolToObject(r,"secureRTSPSupported",true);
     cJSON_AddNullToObject(r,"partnerCustomData");
@@ -357,7 +413,8 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     cJSON_AddNumberToObject(dlss,"srScale",100);
     // Off by default (upstream announces the codec at RTSP time). "hevc" adds the codec hint the
     // WebRTC body carries, to see whether CloudMatch needs it before keeping HDR.
-    if(target.hevcHint)cJSON_AddNumberToObject(f,"codec",2);
+    if(target.hevcHint||enhanced)cJSON_AddNumberToObject(f,"codec",2);
+    if(capabilities){cJSON_AddNumberToObject(f,"sdrColorSpace",2);cJSON_AddNumberToObject(f,"hdrColorSpace",4);}
     cJSON_AddNumberToObject(f,"mouseMovementFlags",0);cJSON_AddBoolToObject(f,"trueHdr",false);cJSON_AddNullToObject(f,"hidDevices");
     cJSON_AddNullToObject(r,"transport");
     char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
@@ -373,34 +430,76 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     char subSession[37];if(!newUuid(subSession))FINISH("not started: no entropy");
     note(env,"CLASSIC-PROBE start target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d hevcHint=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
          target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit,target.hevcHint,appId);
-    const std::string body=createBody(target,appId,game.title,game.owned,device,subSession);
-    {
-        // What actually went on the wire for HDR (the server echo may differ: see "echo" below).
-        auto* sent=cJSON_Parse(body.c_str());const auto* r=obj(sent,"sessionRequestData");
-        const auto* m=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);const auto* f=obj(r,"requestedStreamingFeatures");
-        note(env,"CLASSIC-PROBE sent sdrHdrMode=%d monitor.sdrHdrMode=%d monitor.displayData=%d bitDepth=%d chromaFormat=%d codec=%d",
-             field(r,"sdrHdrMode"),field(m,"sdrHdrMode"),cJSON_IsObject(obj(m,"displayData"))?1:0,field(f,"bitDepth"),field(f,"chromaFormat"),field(f,"codec"));
-        cJSON_Delete(sent);
-    }
+    note(env,"CLASSIC-HDR game appId=%d title=\"%.80s\" store=%.24s catalogFeatures=%u catalogHdr=%d%s%s hdrRequested=%d",appId,game.title,game.store,
+         game.catalogFeatures,game.catalogHdr,*game.catalogHdrKey?" key=":"",game.catalogHdrKey,target.hdr?1:0);
     char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
     char sessionId[128]{},control[512];std::snprintf(control,sizeof(control),"%s",allocationBase);
-    {
-        const auto r=env.request(env.context,"POST",url,body.c_str(),jwt,device);
-        Json root(r);const auto* status=obj(root.p,"requestStatus");const auto* session=obj(root.p,"session");
-        note(env,"CLASSIC-PROBE create http=%ld statusCode=%d statusDescription=%.64s unifiedErrorCode=%.24s%s",
-             r.status,field(status,"statusCode"),str(status,"statusDescription"),
-             cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
-             r.error?" transport-error":"");
-        if(root.p&&conflict(root.p)){result.conflict=true;std::snprintf(result.reason,sizeof(result.reason),"another cloud session is active");FINISH("another cloud session is active; stop it first (nothing allocated)");}
-        if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
-        if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
-        char learned[512];
-        if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
-        if(!*sessionId){
-            if(r.error)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA could not be reached");
-            else std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
-            FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
+    // Release on the learned control origin first, then the allocation origin.
+    auto release=[&]{
+        for(const char* base:{static_cast<const char*>(control),allocationBase}) {
+            char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
+            const auto r=env.request(env.context,"DELETE",deleteUrl,nullptr,jwt,device);
+            note(env,"CLASSIC-PROBE release http=%ld%s",r.status,r.error?" transport-error":"");
+            if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410))return true;
+            if(base==allocationBase||!std::strcmp(control,allocationBase))break;
         }
+        return false;
+    };
+    // HDR (docs/CLASSIC_STREAMER.md section 9): the request shapes in order. A seat the create
+    // answer explicitly marks SDR is released at once and the next shape is asked; the last
+    // shape's seat is kept whatever it says (the RTSP ANNOUNCE and the SPS decide from there).
+    const HdrRequest shapes[]={HdrRequest::capabilities,HdrRequest::enhanced,HdrRequest::capabilities};
+    const unsigned attempts=target.hdr?3:1;
+    result.hdrRequested=target.hdr;
+    for(unsigned attempt=0;attempt<attempts;++attempt) {
+        ProbeTarget sent=target;if(target.hdr)sent.hdrRequest=shapes[attempt];
+        const bool last=attempt+1==attempts;
+        const std::string body=createBody(sent,appId,game.title,game.owned,device,subSession);
+        {
+            // What actually went on the wire for HDR (the server echo may differ: see "echo" below).
+            auto* wire=cJSON_Parse(body.c_str());const auto* r=obj(wire,"sessionRequestData");
+            const auto* m=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);const auto* f=obj(r,"requestedStreamingFeatures");
+            note(env,"CLASSIC-PROBE sent sdrHdrMode=%d monitor.sdrHdrMode=%d monitor.displayData=%d bitDepth=%d chromaFormat=%d codec=%d",
+                 field(r,"sdrHdrMode"),field(m,"sdrHdrMode"),cJSON_IsObject(obj(m,"displayData"))?1:0,field(f,"bitDepth"),field(f,"chromaFormat"),field(f,"codec"));
+            if(sent.hdr) {
+                const auto* d=obj(m,"displayData");
+                note(env,"CLASSIC-HDR request %u/%u shape=%s sdrHdrMode=%d monitor.sdrHdrMode=%d displayData=%d/%d/%d displayCaps=%d trueHdr=%d sdrColorSpace=%d hdrColorSpace=%d codec=%d enhancedStreamMode=%d",
+                     attempt+1,attempts,hdrRequestName(sent.hdrRequest),field(r,"sdrHdrMode"),field(m,"sdrHdrMode"),field(d,"desiredContentMaxLuminance"),field(d,"desiredContentMinLuminance"),
+                     field(d,"desiredContentMaxFrameAverageLuminance"),cJSON_IsObject(obj(r,"clientDisplayHdrCapabilities"))?1:0,field(f,"trueHdr"),field(f,"sdrColorSpace"),
+                     field(f,"hdrColorSpace"),field(f,"codec"),field(r,"enhancedStreamMode"));
+            }
+            cJSON_Delete(wire);
+        }
+        sessionId[0]=0;std::snprintf(control,sizeof(control),"%s",allocationBase);
+        // A seat just released may still count against the session limit for a moment.
+        for(unsigned tries=0;;++tries) {
+            const auto r=env.request(env.context,"POST",url,body.c_str(),jwt,device);
+            Json root(r);const auto* status=obj(root.p,"requestStatus");const auto* session=obj(root.p,"session");
+            note(env,"CLASSIC-PROBE create http=%ld statusCode=%d statusDescription=%.64s unifiedErrorCode=%.24s%s",
+                 r.status,field(status,"statusCode"),str(status,"statusDescription"),
+                 cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
+                 r.error?" transport-error":"");
+            if(root.p&&conflict(root.p)) {
+                if(attempt>0&&tries<5){if(env.sleep)env.sleep(env.sleepContext,2000);continue;}
+                result.conflict=true;std::snprintf(result.reason,sizeof(result.reason),"another cloud session is active");FINISH("another cloud session is active; stop it first (nothing allocated)");
+            }
+            if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
+            if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
+            if(sent.hdr&&cJSON_IsObject(session)){hdrEcho(env,session,"create",sent.hdrRequest);result.hdrEcho=seatHdr(session);}
+            char learned[512];
+            if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
+            if(!*sessionId){
+                if(r.error)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA could not be reached");
+                else std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
+                FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
+            }
+            break;
+        }
+        result.hdrShape=sent.hdrRequest;
+        if(!sent.hdr||last||result.hdrEcho!=0)break;
+        note(env,"CLASSIC-HDR shape %s: the seat answered SDR, releasing it and asking with shape %s",hdrRequestName(sent.hdrRequest),hdrRequestName(shapes[attempt+1]));
+        if(!release()){result.allocated=true;std::snprintf(result.reason,sizeof(result.reason),"an HDR attempt could not be released");FINISH("HDR attempt seat not released; stopping");}
+        result.status=-1;result.hdr=-1;result.hdrEcho=-1;
     }
     result.allocated=true;
     int lastStatus=result.status;
@@ -423,19 +522,16 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
             else std::snprintf(line,sizeof(line),"Classic session: preparing the seat (status %d)...",result.status);
             env.progress(env.progressContext,line);
         }
-        if(result.status!=lastStatus||result.status==2||result.status==3){describeTo(session,env.note,env.noteContext);lastStatus=result.status;}
+        if(result.status!=lastStatus||result.status==2||result.status==3) {
+            describeTo(session,env.note,env.noteContext);lastStatus=result.status;
+            if(target.hdr&&(result.status==2||result.status==3)){hdrEcho(env,session,"ready",result.hdrShape);result.hdrEcho=seatHdr(session);}
+        }
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
     if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
-    for(const char* base:{static_cast<const char*>(control),allocationBase}) {
-        char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
-        const auto r=env.request(env.context,"DELETE",deleteUrl,nullptr,jwt,device);
-        note(env,"CLASSIC-PROBE release http=%ld%s",r.status,r.error?" transport-error":"");
-        if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410)){result.released=true;break;}
-        if(base==allocationBase||!std::strcmp(control,allocationBase))break;
-    }
+    result.released=release();
     if(env.level>=3&&result.rtspDescribe==200)
         FINISH("%s %dx%d@%d bitDepth=%d rtsp=%d/%d setup=%d announce=%d play=%d frames=%llu key=%llu fps=%.1f decoded=%u presented=%u released=%d",
                result.ready?"granted":"not ready",result.width,result.height,result.fps,result.bitDepth,result.rtspOptions,result.rtspDescribe,

@@ -15,6 +15,12 @@
 #include <string>
 struct cJSON;
 namespace opennow::classic {
+// Shape of an HDR CloudMatch request (docs/CLASSIC_STREAMER.md section 9). upstream: OpenNOW's
+// native body (sdrHdrMode 1, displayData, clientDisplayHdrCapabilities null). capabilities: adds
+// the display capability object and the HDR colour-space feature the Electron client sends.
+// enhanced: capabilities plus the WebRTC request's enhancedStreamMode 1 and codec 2.
+enum class HdrRequest : unsigned char {upstream,capabilities,enhanced};
+const char* hdrRequestName(HdrRequest) noexcept;
 struct ProbeTarget {
     int width=3840,height=2160,fps=120,bitrateKbps=100000;
     bool hdr=true,tenBit=true;
@@ -24,6 +30,7 @@ struct ProbeTarget {
     bool stream=false;   // run the level-3 stream attempt (marker word "stream")
     bool play=false;     // playable session (marker word "play"): stream until the user quits, with audio and input
     unsigned audioChannels=2; // 6/8: surroundAudioInfo + requestedAudioFormat as the WebRTC request asks
+    HdrRequest hdrRequest=HdrRequest::upstream; // createBody shape when hdr; run() walks the shapes itself
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),
@@ -36,6 +43,11 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
                        const char* device,const char* subSession);
 using Note=void(*)(void*,const char*);
 using Sleep=void(*)(void*,unsigned milliseconds);
+// The seat's dynamic range in one CloudMatch session object: 1 HDR, 0 SDR, -1 not reported.
+// The server's own answers first (session sdrHdrMode, monitorSettings[0], the request echo's
+// sdrHdrMode, negotiatedStreamProfile.enableHdr); the echoed client monitor (our own request,
+// upstream's accepted_hdr_mode fallback) is not evidence and is ignored.
+int seatHdr(const cJSON* session) noexcept;
 struct Result {
     bool allocated=false,ready=false,released=false,conflict=false,userQuit=false,serverEnded=false;
     int status=-1,width=0,height=0,fps=0,bitDepth=-1,hdr=-1;
@@ -47,6 +59,9 @@ struct Result {
     char codec[16]{};
     char rtsps[256]{};
     char message[192]{};
+    // HDR: asked for, the request shape the kept seat was created with, and the seat's answer
+    // (seatHdr of the create response and of the last poll).
+    bool hdrRequested=false;HdrRequest hdrShape=HdrRequest::upstream;int hdrEcho=-1;
     // Short, user-readable cause when the session did not start or ended (empty on user quit).
     char reason[128]{};
     // True once a video frame was assembled: a classic failure before it may fall back to WebRTC.
