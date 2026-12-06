@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Piste 2 (docs/CLASSIC_STREAMER.md): the NVST control-channel messages a Mjolnir (classic)
 // client sends over its SCTP data channels, ported from upstream OpenNOW f9f59c83
-// opennow-streamer-transport nvst_control.rs (frame ACK 0x204, QoS 0x207, RFI 0x301, IDR 0x302),
+// opennow-streamer-transport nvst_control.rs (frame ACK 0x204, QoS 0x207, RFI 0x301, IDR 0x302,
+// NACK v2 0x317),
 // nvst_input.rs (keepalive 0x0200, input version 0x020e, activation chain),
 // nvst_bandwidth.rs (receive-side bandwidth estimate carried by the QoS report) and
 // nvst_invalidation.rs (reference-picture invalidation: withhold frames after a loss until
@@ -16,13 +17,30 @@
 namespace opennow::classic::control {
 using Bytes=std::vector<std::uint8_t>;
 inline constexpr std::uint16_t codeKeepalive=0x0200,codeFramePacing=0x0203,codeFrameAck=0x0204,codeQos=0x0207,codeInputVersion=0x020e,
-                               codeFrameInvalidation=0x0301,codeIdrRequest=0x0302;
+                               codeFrameInvalidation=0x0301,codeIdrRequest=0x0302,codeNack=0x0317;
 inline constexpr std::size_t frameAckRecord=4+102,maxReportBytes=1071;
+// rtpNackMaxPacketCount the ANNOUNCE offers (and upstream's MAX_NACK_PACKET_COUNT).
+inline constexpr std::size_t maxNackPackets=64;
 Bytes command(std::uint16_t code,const Bytes& payload);
 Bytes keepalive(std::uint32_t stream=0);
 Bytes idrRequest();
 Bytes frameInvalidation(std::uint64_t first,std::uint64_t last,std::uint16_t stream=0);
 Bytes frameAck(std::uint32_t frame,std::optional<double> firstPacketMs,std::uint32_t bytes);
+// NACK v2 (upstream nack_v2): payload u8 version 2, u8 stream index, u8 record count, then per
+// record u16 LE base RTP sequence and u64 LE bitmap (bit i = base + i + 1). missing: the RTP
+// sequence numbers in send order; one more than 64 after the record base starts a new record.
+// Empty when missing is empty or has more than maxNackPackets entries.
+Bytes nack(std::uint8_t stream,const std::vector<std::uint16_t>& missing);
+// Decodes one whole 0x0317 record (header included); nullopt when malformed.
+struct NackRequest {std::uint8_t version=0,stream=0;std::vector<std::uint16_t> sequences;};
+std::optional<NackRequest> parseNack(const std::uint8_t*,std::size_t);
+// Upstream nvst.rs NACK timing: a frame with missing packets is held at most nackHoldUs
+// (NACK_TRACKING_TIMEOUT / MJOLNIR_REORDER_DEQUEUE_TIMEOUT); a request is repeated every
+// RTT + 4 ms, at most clamp(hold / RTT, 1, 3) times; 30 ms stands in for an unknown RTT.
+inline constexpr std::uint64_t nackHoldUs=52000,nackDefaultRttUs=30000,nackRetryPadUs=4000;
+inline constexpr unsigned maxNackAttempts=3;
+struct NackTiming {std::uint64_t retryUs=0;unsigned attempts=0;};
+NackTiming nackTiming(std::optional<std::uint64_t> rttUs);
 // enable_input(1,false), device descriptor, cursor capture, cursor tracking, window state 19,
 // system state 0, enable_input(1,true), haptics on: what upstream sends once input is ready.
 std::vector<Bytes> activationChain(std::uint64_t timestampUs);

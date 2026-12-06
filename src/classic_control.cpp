@@ -49,6 +49,41 @@ Bytes frameAck(std::uint32_t frame,std::optional<double> firstPacketMs,std::uint
     le(p,72,bytes,4);le(p,94,floatBits(-1.0f),4);le(p,98,floatBits(-1.0f),4);
     return command(codeFrameAck,p);
 }
+Bytes nack(std::uint8_t stream,const std::vector<std::uint16_t>& missing) {
+    if(missing.empty()||missing.size()>maxNackPackets)return {};
+    Bytes p{2,stream,0};
+    auto record=[&](std::uint16_t base,std::uint64_t bitmap){append(p,base,2);append(p,bitmap,8);++p[2];};
+    std::uint16_t base=missing[0];std::uint64_t bitmap=0;
+    for(std::size_t i=1;i<missing.size();++i) {
+        const auto distance=static_cast<std::uint16_t>(missing[i]-base);
+        if(!distance)continue;
+        if(distance<=64)bitmap|=std::uint64_t(1)<<(distance-1);
+        else{record(base,bitmap);base=missing[i];bitmap=0;}
+    }
+    record(base,bitmap);
+    return command(codeNack,p);
+}
+std::optional<NackRequest> parseNack(const std::uint8_t* b,std::size_t size) {
+    if(!b||size<7)return std::nullopt;
+    const unsigned code=b[0]|b[1]<<8;const std::size_t len=b[2]|b[3]<<8;
+    if(code!=codeNack||len+4!=size)return std::nullopt;
+    NackRequest r;r.version=b[4];r.stream=b[5];const std::size_t records=b[6];
+    if(!records||len!=3+records*10)return std::nullopt;
+    for(std::size_t i=0;i<records;++i) {
+        const auto* rec=b+7+i*10;
+        const auto base=static_cast<std::uint16_t>(rec[0]|rec[1]<<8);
+        std::uint64_t bitmap=0;for(int k=7;k>=0;--k)bitmap=bitmap<<8|rec[2+k];
+        r.sequences.push_back(base);
+        for(unsigned bit=0;bit<64;++bit)if(bitmap>>bit&1)r.sequences.push_back(static_cast<std::uint16_t>(base+bit+1));
+    }
+    return r;
+}
+NackTiming nackTiming(std::optional<std::uint64_t> rttUs) {
+    const std::uint64_t rtt=rttUs.value_or(nackDefaultRttUs);
+    NackTiming t;t.retryUs=rtt+nackRetryPadUs;
+    t.attempts=rtt?static_cast<unsigned>(std::clamp<std::uint64_t>(nackHoldUs/rtt,1,maxNackAttempts)):maxNackAttempts;
+    return t;
+}
 Bytes QosReport::command() const {
     Bytes p(52,0);
     le(p,0,7,4);le(p,8,sequence,4);le(p,12,senderFrame,4);le(p,16,bandwidth.minimumServerTime,4);le(p,20,bandwidth.queueDelayUs,4);

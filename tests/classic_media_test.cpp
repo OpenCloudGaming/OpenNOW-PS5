@@ -241,6 +241,131 @@ int main() {
         Bytes picture=whole;picture.insert(picture.end(),{0,0,0,1,0x46,0x01,0x10});
         assert(assembler.push(parseNv(nv(3001,301,0x07,0,0,0,0,0)),3001,picture.data(),picture.size(),frame)&&frame.bytes==au);
     }
+    {   // NACK hold: frame 5 (two data shards 107/108 + parity 109, FEC 20 %) loses 108 and its parity;
+        // frame 6 (110, + parity 111) completes. With a hold, 6 waits and 108 is asked for.
+        const Bytes au={0,0,0,1,0x26,0x01,0xbb,0xcc};Bytes whole={0x01,8,0,1,0,0,0,0};whole.insert(whole.end(),au.begin(),au.end());
+        const Bytes h0(whole.begin(),whole.begin()+8),h1(whole.begin()+8,whole.end());
+        // A due request that the transport accepted.
+        auto sent=[](FrameAssembler& a,std::uint64_t now,std::uint64_t retry,unsigned attempts,std::size_t max=64){
+            auto r=a.nackDue(now,retry,attempts,max);if(!r.sequences.empty())a.nackSent(r,now);return r;};
+        auto setup=[&](FrameAssembler& a,std::uint64_t hold){Frame f;a.setNackHold(hold);a.setNow(1000);
+            assert(!a.push(parseNv(nv(107,5,0x05,0,0,0,2,20)),107,h0.data(),h0.size(),f));
+            const bool out=a.push(parseNv(nv(110,6,0x07,0,0,0,1,20)),110,whole.data(),whole.size(),f);
+            assert(out==!hold);if(out)assert(f.index==6&&f.bytes==au);};
+        {   // Retransmission arrives: 5 then 6, in order; nothing dropped.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            assert(a.nackHeld==1&&a.dropped==0&&!a.next(f));
+            auto r=sent(a,2000,34000,2);
+            assert(r.frame==5&&r.sequences==std::vector<std::uint64_t>{108}&&r.attempt==1&&r.heldUs==1000&&a.nackRequests==1&&a.nackPackets==1);
+            assert(sent(a,3000,34000,2).sequences.empty());                       // not before RTT + 4 ms
+            assert(sent(a,36000,34000,2).sequences.size()==1);                   // second attempt
+            assert(sent(a,80000,34000,2).sequences.empty());                      // attempts used up
+            a.setNow(40000);
+            assert(a.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&f.index==5&&f.bytes==au);
+            assert(a.next(f)&&f.index==6&&!a.next(f));
+            FrameAssembler::NackOutcome o;
+            assert(a.nackOutcome(o)&&o.recovered&&o.frame==5&&o.heldUs==39000&&o.requested==1&&o.retransmitted==1&&!a.nackOutcome(o));
+            assert(a.nackRecovered==1&&a.nackRetransmitted==1&&a.nackExpired==0&&a.dropped==0&&a.completed==2);
+        }
+        {   // Nothing comes back: at the deadline 5 is dropped and 6 goes out; a late 108 is stale.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            assert(sent(a,1000,34000,1).sequences.size()==1);
+            a.poll(52999);assert(!a.next(f));
+            a.poll(53000);assert(a.next(f)&&f.index==6&&a.dropped==1&&a.nackExpired==1);
+            FrameAssembler::NackOutcome o;assert(a.nackOutcome(o)&&!o.recovered&&o.frame==5&&o.requested==1&&o.retransmitted==0);
+            assert(!a.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&a.stale==1);
+        }
+        {   // No hold (default, channel closed): the old drop-on-newer behaviour.
+            FrameAssembler a(true);setup(a,0);
+            assert(a.dropped==1&&a.nackHeld==0&&sent(a,5000,0,3).sequences.empty());
+        }
+        {   // Parity that FEC cannot use is not asked for; a wholly lost block is asked for whole.
+            // Frame 7: block 0 = 200,201 data + 202 parity (received 200 only), block 1 = 203..205 lost;
+            // frame 8 starts at 206.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(200,7,0x05,0,1,0,2,20)),200,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(206,8,0x07,0,0,0,1,20)),206,whole.data(),whole.size(),f));
+            const auto r=sent(a,0,0,3);
+            assert(r.frame==7&&r.sequences==(std::vector<std::uint64_t>{201,203,204,205}));
+            assert(sent(a,10,0,3,2).sequences==(std::vector<std::uint64_t>{201,203})); // packet cap
+        }
+        {   // Frame 13 (500/501 data + 502 parity) completes before its parity; frame 14 loses block 0
+            // (503/504 + 505) and gets 507 of block 1 (506/507 + 508); frame 15 starts at 509.
+            // The range starts after 13's declared parity, not after its last data shard.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(500,13,0x05,0,0,0,2,20)),500,h0.data(),h0.size(),f));
+            assert(a.push(parseNv(nv(501,13,0x03,0,0,1,2,20)),501,h1.data(),h1.size(),f)&&f.index==13);
+            assert(!a.push(parseNv(nv(507,14,0x03,1,1,1,2,20)),507,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(509,15,0x07,0,0,0,1,20)),509,whole.data(),whole.size(),f));
+            assert(sent(a,0,0,3).sequences==(std::vector<std::uint64_t>{503,504,505,506}));
+        }
+        {   // Block 0's coordinates bound the frame even when the previous frame left no span:
+            // frame 16 gets 601 (shard 1 of 600/601 + 602) only; frame 17 starts at 603.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(601,16,0x03,0,0,1,2,20)),601,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(603,17,0x07,0,0,0,1,20)),603,whole.data(),whole.size(),f));
+            assert(sent(a,0,0,3).sequences==std::vector<std::uint64_t>{600});
+        }
+        {   // Unsharded frame 9 (300 start .. 303 end) misses 301; frame 10 (304) completes.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(300,9,0x05,0,0,0,0,0)),300,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(302,9,0x01,0,0,0,0,0)),302,h0.data(),0,f));
+            assert(!a.push(parseNv(nv(303,9,0x03,0,0,0,0,0)),303,h1.data(),h1.size(),f));
+            assert(!a.push(parseNv(nv(304,10,0x07,0,0,0,0,0)),304,whole.data(),whole.size(),f));
+            assert(sent(a,0,0,3).sequences==std::vector<std::uint64_t>{301});
+            assert(a.push(parseNv(nv(301,9,0x01,0,0,0,0,0)),301,h0.data(),0,f)&&f.index==9&&f.bytes==au&&a.next(f)&&f.index==10);
+        }
+        {   // Nothing to name (every shard there, start flag never seen): dropped at once, no hold.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(400,11,0x03,0,0,0,1,20)),400,whole.data(),whole.size(),f));
+            assert(a.push(parseNv(nv(402,12,0x07,0,0,0,1,20)),402,whole.data(),whole.size(),f)&&f.index==12);
+            assert(a.nackUnknown==1&&a.nackHeld==0&&a.dropped==1);
+        }
+        {   // Refused send (SCTP full): nackDue() counts nothing and stays due; only nackSent() uses the attempt.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            const auto r=a.nackDue(2000,34000,1);
+            assert(r.frame==5&&r.sequences==std::vector<std::uint64_t>{108}&&r.attempt==1&&a.nackRequests==0&&a.nackPackets==0);
+            assert(a.nackDue(2500,34000,1).sequences==r.sequences);                       // still due after the refusal
+            a.nackSent(r,2500);assert(a.nackRequests==1&&a.nackPackets==1&&a.nackDue(3000,0,1).sequences.empty()); // attempt used
+            assert(a.nackDue(53000,0,3).sequences.empty());                               // past the hold deadline: never
+        }
+        {   // Deadline before insertion: a shard at 52,999 us (held since 1,000) completes the frame,
+            // one at 53,000 finds it dropped, without any poll() in between.
+            FrameAssembler a(true);Frame f;setup(a,52000);
+            a.setNow(52999);
+            assert(a.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&f.index==5&&a.next(f)&&f.index==6&&a.nackExpired==0);
+            FrameAssembler b(true);setup(b,52000);
+            b.setNow(53000);
+            assert(b.push(parseNv(nv(108,5,0x03,0,0,1,2,20)),108,h1.data(),h1.size(),f)&&f.index==6&&!b.next(f));
+            assert(b.nackExpired==1&&b.dropped==1&&b.stale==1);
+        }
+        {   // A frame-index gap stops the range: frame 30 (99 + parity 100) left, frame 31 never arrived
+            // (101..199), frame 32 has 200 of 200/201 + 202, frame 33 starts at 203. Only 201 is asked.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(a.push(parseNv(nv(99,30,0x07,0,0,0,1,20)),99,whole.data(),whole.size(),f)&&f.index==30);
+            assert(!a.push(parseNv(nv(200,32,0x05,0,0,0,2,20)),200,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(203,33,0x07,0,0,0,1,20)),203,whole.data(),whole.size(),f));
+            assert(sent(a,0,0,3).sequences==std::vector<std::uint64_t>{201});
+        }
+        {   // Known missing shards first: frame 39 (198 + parity 199) left; frame 40 lost block 0
+            // (200..299 inferred) and has 300 of block 1 (300/301 + 302); frame 41 starts at 303.
+            // The 64-packet budget keeps 301 and spends the rest on the inferred range.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(a.push(parseNv(nv(198,39,0x07,0,0,0,1,20)),198,whole.data(),whole.size(),f)&&f.index==39);
+            assert(!a.push(parseNv(nv(300,40,0x05,1,1,0,2,20)),300,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(303,41,0x07,0,0,0,1,20)),303,whole.data(),whole.size(),f));
+            const auto r=sent(a,0,0,3);
+            assert(r.sequences.size()==64&&r.sequences.front()==200&&r.sequences[62]==262&&r.sequences.back()==301);
+        }
+        {   // 32-bit frame-index wrap: 0xffffffff (missing 501) is older than 0 (complete). 0 is held
+            // behind it, the request names 0xffffffff, and the retransmission releases both in order.
+            FrameAssembler a(true);Frame f;a.setNackHold(52000);a.setNow(0);
+            assert(!a.push(parseNv(nv(500,0xffffffffu,0x05,0,0,0,2,20)),500,h0.data(),h0.size(),f));
+            assert(!a.push(parseNv(nv(503,0,0x07,0,0,0,1,20)),503,whole.data(),whole.size(),f)&&a.nackHeld==1);
+            const auto r=sent(a,0,0,3);assert(r.frame==0xffffffffu&&r.sequences==std::vector<std::uint64_t>{501});
+            assert(a.push(parseNv(nv(501,0xffffffffu,0x03,0,0,1,2,20)),501,h1.data(),h1.size(),f)&&f.index==0xffffffffu&&a.next(f)&&f.index==0);
+        }
+    }
     Bytes annexb={0x47,0x53,0,1,0,0,0,1,0x67,0x42};int type=-1;
     assert(stripFrameHeader(annexb,type)&&type==1&&annexb.size()==6&&keyframe(Bytes{0,0,0,1,0x65,0x88},false));
     std::puts("classic media: SRTP-GCM KDF/decrypt, SRTCP RR, STUN, SDP/ANNOUNCE negotiation (HDR), HDR SEI and frame assembly passed");
