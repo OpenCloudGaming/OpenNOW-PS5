@@ -641,7 +641,7 @@ Lines to check in a live session:
 
 ### Known limits
 
-* HDR on classic works live (section 9); HDR static metadata (SEI) is logged but not forwarded to the PS5 scanout.
+* HDR on classic works live (section 9); HDR static metadata (SEI) is logged but not forwarded to the PS5 scanout: no app-callable VideoOut API with a known signature exists (section 9, "HDR10 static metadata").
 * RTSP `TEARDOWN` after a played session often answers 400 (the seat has already closed the
   RTSP session); harmless, the CloudMatch `DELETE` answers 200 and releases the seat.
 * NACK (`0x0317`, section 10) is tried before RFI / IDR, but only for packets of a frame the assembler has seen; a frame with no packet at all still goes straight to RFI / IDR.
@@ -702,13 +702,60 @@ never sent the HDR ANNOUNCE, hence their BT.709 SPS.
    accepts an HDR10 SPS (9/16/9, HDR scanout) or an SDR SPS (BT.709, SDR scanout) and the presenter
    switches the PS5 scanout per picture, so a seat that stays SDR still plays. Mastering display /
    content light level SEI are detected and logged on the first keyframes; the PS5 scanout API takes
-   no static metadata, so they are not forwarded.
+   no static metadata, so they are not forwarded (see "HDR10 static metadata" below).
 4. **Engines**: Auto and Classic keep HDR profiles on classic. HDR is asked only when the HEVC Main10
    HDR path is qualified on this console (else SDR 10-bit, logged). If the HDR attempt ends before
    the first frame (for example the seat rejects the HDR ANNOUNCE), classic is retried once in SDR
    10-bit before any WebRTC fallback. The overlay (Options + R3) shows `HDR`, `SDR`, or
    `SDR (enable HDR in game)` when HDR was announced but the pictures are still SDR (the seat switches
    to HDR10 when the game turns its HDR on).
+
+### HDR10 static metadata (research, not forwarded)
+
+Question (December 2026): can the SEI 137 (mastering display colour volume) and SEI 144 (MaxCLL /
+MaxFALL) values be sent to the TV through VideoOut? **No usable API is known, so the build does not
+try.** No speculative call was added.
+
+Candidate `libSceVideoOut` exports (names and NIDs from the shadPS4 `aerolib.inl` name table; the NID
+rule, first 8 bytes of SHA-1(name + `518D64A635DED8C1E6B039B1C3E55230`) read little-endian, base64
+with `/` -> `-`, 11 characters, reproduces `sceVideoOutOpen` = `Up36PTk687E`):
+
+| export | NID | what is known |
+|--------|-----|---------------|
+| `sceVideoOutSysSetHdrMetadata` | `-ka14VvHSX0` | No public signature or struct. A `Sys` (system-only) export. The console's own UHD Blu-ray player calls it before `sceVideoOutConfigureOutputEx` for HDR titles (EVO-PLAYER-PS5 research). |
+| `sceVideoOutSetGamutMetadata_` | `emayD9LHYsc` | Name only (OpenOrbis, ps5-payload-sdk stubs, AnyPS5, pset4 all declare it with no arguments). Gamut metadata is xvYCC-era; nothing ties it to the HDR static InfoFrame. |
+| `sceVideoOutConfigureOutputMode_` | `N1bEoJ4SRw4` | shadPS4 models `(handle, 0, const Mode*, const void* options, sizeMode, sizeOptions)`; only `Mode.colorimetry` (Any / BT.2020 PQ) is known. The options block is untyped. |
+| `sceVideoOutConfigureOutputEx`, `sceVideoOutInitializeOutputOptions` | `2CxY28ewv8g`, `+I4K03i3EL0` | 64-byte options block; only the content-type byte and a flag word are mapped. |
+
+Why it is not worth a blind probe:
+
+* No source gives the argument list or the struct of either metadata setter. A wrong layout in a
+  system library is a crash or garbage sent to the TV, with no way to see the result but the TV.
+* EVO-PLAYER-PS5 (a PS5 homebrew media player, FW 12.70/13.60) found that the HDMI mode is chosen
+  per app by the shell's AvControl from the title's `param.json` attributes; an app cannot even move
+  the output between SDR and HDR at run time. `sceVideoOutConfigureOutputEx` returns `0x80290016` from
+  a game process, and the Blu-ray player's option flags give `0x80290001` without a system-app
+  capability (VideoOut capability bit `0x80`, ucred caps bit 62). The metadata setter sits in that same
+  sequence, so it is very likely gated the same way.
+* What the PS5 sends today (AvControl klog: `RGB444 limited RGB2100_PQ 36bpp`) is PQ BT.2020 with the
+  system's own static metadata; the TV tone-maps with its defaults. This is the same result as a
+  source that sends no MaxCLL/MaxFALL, which HDR10 allows.
+
+What a live probe would need: a separate test payload (not this app) that resolves
+`sceVideoOutSysSetHdrMetadata` with `sceKernelDlsym` by name, a signature recovered from a decrypted
+`UHDBdPlayerCore.elf` call site (the Blu-ray player's argument setup), a known metadata struct size,
+and a way to read the HDR InfoFrame (HDMI analyser, or a TV that shows MaxCLL). Until then the SEI
+values stay logged only (`CLASSIC-HDR keyframe ... SEI masteringDisplay=.. contentLightLevel=..`).
+
+Sources:
+[shadPS4 `video_out.cpp`](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/videoout/video_out.cpp),
+[shadPS4 `aerolib.inl`](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/aerolib/aerolib.inl),
+[OpenOrbis `VideoOut.h`](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/blob/master/include/orbis/VideoOut.h),
+[ps5-payload-sdk `libSceVideoOut.c` stubs](https://github.com/ps5-payload-dev/sdk/blob/master/sce_stubs/libSceVideoOut.c),
+[EVO-PLAYER-PS5 HDR/SDR switching](https://github.com/sainsaji/EVO-PLAYER-PS5/blob/main/docs/hardware/hdr-sdr-switching.md),
+[EVO-PLAYER-PS5 refresh-rate modes](https://github.com/sainsaji/EVO-PLAYER-PS5/blob/main/docs/hardware/refresh-rate-modes.md),
+[EVO-PLAYER-PS5 Dolby Vision output](https://github.com/sainsaji/EVO-PLAYER-PS5/blob/main/docs/hardware/dolby-vision-output.md),
+[AnyPS5 libSceVideoOut notes](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/dev/debt/libSceVideoOut.md).
 
 ### Live test
 
