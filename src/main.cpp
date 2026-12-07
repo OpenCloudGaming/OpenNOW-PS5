@@ -691,6 +691,9 @@ void* worker(void*) {
     std::uint64_t streamGeneration=0;
     opennow::sessionFile::Saved retainedProfile;
     bool resumeAllowed=true,profileSaveFailed=false;
+    // A session left running when OpenNOW was closed is being resumed: the launch screen says so
+    // from the moment session.bin is found until that session ends.
+    bool resuming=false;
     const auto retainProfile=[&] {
         const auto& session=cloud.session();
         if(!*session.id||(cloud.view().state!=CloudState::queued&&cloud.view().state!=CloudState::ready))return true;
@@ -748,6 +751,8 @@ void* worker(void*) {
         const auto result=cloud.recover(login.cloudToken(),id,now,store.defaults,audioCapacity,
             retained?&retainedSession:nullptr,!retained||retainedProfile.resumeAllowed,requested);
         resumeAllowed=!retained||std::strcmp(cloud.session().id,retainedSession.id)||retainedProfile.resumeAllowed;
+        // The saved session came back (at startup or on a later retry): the launch screen tells it as a resume.
+        if(retained&&*cloud.session().id&&!std::strcmp(cloud.session().id,retainedSession.id))resuming=true;
 #ifndef OPENNOW_HOST_PREVIEW
         // Startup resume diagnostics (media.log); the host preview has no media log.
         {
@@ -835,14 +840,27 @@ void* worker(void*) {
                 streamAttempted=false;
             }
             if(!catalogLoaded&&!forwardLaunchMode.load()) {
+                // A session record left by a closed app: show the resume screen now, not the library,
+                // while the catalog loads and the saved session is looked up (several seconds).
+                opennow::sessionFile::Saved pending;
+                resuming=!skipCatalogRecovery&&!*cloud.session().id&&
+                    opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),pending)==opennow::sessionFile::Status::loaded;
+                pthread_mutex_lock(&viewMutex);
+                publishedLibrary.state=CloudState::loading;publishedCloud.state=CloudState::loading;
+                if(resuming) {
+                    publishedCloud.state=CloudState::starting;publishedCloud.resuming=true;publishedCloud.current={};
+                    publishedCloud.queuePosition=publishedCloud.setupStep=-1;publishedCloud.launchError=false;
+                    std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Looking for the cloud session left running...");
+                }
+                pthread_mutex_unlock(&viewMutex);
                 publish(login.view());
-                pthread_mutex_lock(&viewMutex);publishedLibrary.state=CloudState::loading;publishedCloud.state=CloudState::loading;pthread_mutex_unlock(&viewMutex);
                 cloud.loadPage(CatalogSource::library,0,login.cloudToken(),id);
                 pthread_mutex_lock(&viewMutex);publishedLibrary=cloud.library();pthread_mutex_unlock(&viewMutex);
                 cloud.load(login.cloudToken(),id,"");
                 catalogLoaded=true;
                 if(!skipCatalogRecovery)recoverSession(now/1000000,true);
                 skipCatalogRecovery=false;
+                resuming=resuming&&*cloud.session().id;
             }
             const auto chosen=action==5?store.launch(request.hasSettings,request.settings,opennow::gpu::settingsAvailable):std::optional<opennow::StreamSettings>{};
             if(action==5&&!*cloud.session().id&&request.index>=0&&!chosen) {
@@ -1103,12 +1121,14 @@ void* worker(void*) {
             }
         }
 #endif
+        if(!*cloud.session().id)resuming=false;
         pthread_mutex_lock(&viewMutex);
         if(!publishedStream||++publishTick%50==0){publishedCloud=cloud.view();publishedLibrary=cloud.library();}
         else {
             publishedCloud.state=cloud.view().state;publishedCloud.queuePosition=cloud.view().queuePosition;
             publishedCloud.setupStep=cloud.view().setupStep;std::memcpy(publishedCloud.message,cloud.view().message,sizeof(publishedCloud.message));
         }
+        publishedCloud.resuming=resuming;
         publishedDefaults=store.defaults;publishedSettings=store.info;
         publishedNetwork=cloud.network();publishedNetwork.saveError=regionSaveError;
         publishedNetwork.selectionRequest=regionAcknowledged;
@@ -1825,6 +1845,9 @@ int main(int argc,char** argv) {
     } else if(name=="starting") {
         publishedCloud.state=CloudState::starting;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Starting cloud session...");
+    } else if(name=="resuming") {
+        publishedCloud.state=CloudState::starting;publishedCloud.resuming=true;
+        std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Looking for the cloud session left running...");
     } else if(name=="queued") {
         publishedCloud.state=CloudState::queued;publishedSession=true;publishedCloud.queuePosition=3;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Waiting for server allocation - queue position 3");

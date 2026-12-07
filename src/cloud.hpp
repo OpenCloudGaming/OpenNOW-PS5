@@ -31,6 +31,9 @@ struct CloudView {
     bool sessionConflict=false;
     // True only when ending the session was attempted and failed; a retained session that cannot continue leaves it false.
     bool stopFailed=false;
+    // Set by the worker while it resumes a session left running when OpenNOW was closed (session.bin):
+    // the launch screen then says it is resuming instead of starting.
+    bool resuming=false;
     Game current{};
     char message[192]{};
 };

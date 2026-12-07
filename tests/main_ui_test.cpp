@@ -670,6 +670,10 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         using opennow::ui::launchCopy;
         opennow::CloudView v;v.state=CloudState::starting;
         assert(launchCopy(v,false).active==0&&!std::strcmp(launchCopy(v,false).head,"Starting your session"));
+        // A session left running by a closed app: the same first step, told as a resume.
+        v.resuming=true;
+        assert(launchCopy(v,false).active==0&&!std::strcmp(launchCopy(v,false).head,"Resuming your session")&&std::strstr(launchCopy(v,false).text,"still running"));
+        v.resuming=false;
         v.state=CloudState::queued;v.queuePosition=4;v.setupStep=1;
         assert(launchCopy(v,false).active==1&&std::strstr(launchCopy(v,false).head,"in line")&&std::strstr(launchCopy(v,false).text,"put the controller down"));
         v.queuePosition=-1;

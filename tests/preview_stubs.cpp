@@ -17,6 +17,8 @@ int scePadReadState(int,PS5_PadData* data) {
     return 0;
 }
 int scePadSetVibration(int,const PS5_PadVibration*) {return 0;}
+int scePadSetVibrationMode(int,int) {return 0;}
+void opennow_classic_note(const char*) {}
 unsigned long long sceKernelGetProcessTime() {return previewTimeUs;}
 }
 namespace opennow::gpu {
