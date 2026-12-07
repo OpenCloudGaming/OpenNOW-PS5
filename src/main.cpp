@@ -729,12 +729,15 @@ void* worker(void*) {
         opennow::Session retainedSession;
         const auto loadStatus=opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile);
         const bool retained=loadStatus==opennow::sessionFile::Status::loaded;
+#ifndef OPENNOW_HOST_PREVIEW
+        // Startup resume diagnostics (media.log); the host preview has no media log.
         {
             static const char* const names[]={"missing","loaded","owner-mismatch","corrupt","unreadable"};
             char line[128];std::snprintf(line,sizeof(line),"RESUME check savedOnly=%d record=%s classic=%d resumeAllowed=%d",savedOnly?1:0,
                 names[static_cast<unsigned>(loadStatus)],retained&&retainedProfile.classic?1:0,retained&&retainedProfile.resumeAllowed?1:0);
             opennow_media_note(line);
         }
+#endif
         // A fresh login has no local session to resume. A global region outage
         // must not trap it in recovery; launch responses still enforce conflicts.
         if(savedOnly&&!retained)return;
@@ -745,12 +748,15 @@ void* worker(void*) {
         const auto result=cloud.recover(login.cloudToken(),id,now,store.defaults,audioCapacity,
             retained?&retainedSession:nullptr,!retained||retainedProfile.resumeAllowed,requested);
         resumeAllowed=!retained||std::strcmp(cloud.session().id,retainedSession.id)||retainedProfile.resumeAllowed;
+#ifndef OPENNOW_HOST_PREVIEW
+        // Startup resume diagnostics (media.log); the host preview has no media log.
         {
             static const char* const names[]={"none","pending","conflict","failed"};
             char line[224];std::snprintf(line,sizeof(line),"RESUME result=%s seat=%d classic=%d message=%.150s",names[static_cast<unsigned>(result)],
                 *cloud.session().id?1:0,cloud.session().classic?1:0,cloud.view().message);
             opennow_media_note(line);
         }
+#endif
         if(retained&&result==opennow::RecoveryResult::none){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
         if(*cloud.session().id) {
             launchSettings=cloud.session().settings;
@@ -937,12 +943,14 @@ void* worker(void*) {
                     opennow::classic::Result result;bool ran=false;
                     // session.bin: written by classicSeatReady once a playable seat is ready.
                     ClassicSeatRecord seatRecord{login.userId(),*classicSettings,probeTarget.audioChannels,false};
+                    // HDR not qualified here: the seat streams SDR 10-bit, and that is the profile a resume asks for.
+                    if(!probeTarget.hdr&&seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                     if(classicResume||cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
                         {
                             // The regional endpoint is known now (allocation or recovery): show it while the seat starts.
                             const auto& network=cloud.network();
                             pthread_mutex_lock(&viewMutex);
-                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",*network.endpoint||!classicResume?network.endpoint:cloud.controlBase());publishedNetwork.server[0]=0;
+                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",classicResume?cloud.controlBase():network.endpoint); // resume: the region recovery found the seat inpublishedNetwork.server[0]=0;
                             pthread_mutex_unlock(&viewMutex);
                         }
                         opennow::classic::Environment env;
@@ -982,6 +990,8 @@ void* worker(void*) {
                             char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
                             opennow_classic_note(line);
                             probeTarget.hdr=false;
+                            // session.bin then records the SDR 10-bit profile that this retry streams (a resume has no SDR retry).
+                            if(seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         }
@@ -994,7 +1004,7 @@ void* worker(void*) {
                     }
                     // Released: the classic record goes (a resumed seat also leaves Cloud). Still held
                     // (DELETE failed): the record stays, so the next start or a retry can resume it.
-                    const bool released=ran&&!result.seatHeld();
+                    const bool released=ran&&(classicResume?result.released:!result.seatHeld()); // a recovered seat goes only on a confirmed DELETE
                     if(classicResume)cloud.classicEnded(released);
                     if(released&&(seatRecord.saved||classicResume)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
                     const char* why=ran?(*result.reason?result.reason:result.message):cloud.allocationError();

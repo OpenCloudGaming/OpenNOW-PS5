@@ -672,7 +672,7 @@ same seat; RTSP OPTIONS/DESCRIBE/ANNOUNCE/PLAY answered 200, HDR10 was on screen
   RTSP/stream path and release as `classic::run`). The engine is forced to Classic for it: no SDR
   retry (it would allocate a new seat) and no WebRTC fallback. Released: Cloud forgets the seat
   (`Cloud::classicEnded(true)`) and the record goes. Still held: the seat stays in Cloud as a
-  failed launch with its record (Stop deletes it; retry runs the recovery again).
+  failed launch with its record (Stop deletes it; restarting the app runs the recovery again).
 
 ### Known limits
 

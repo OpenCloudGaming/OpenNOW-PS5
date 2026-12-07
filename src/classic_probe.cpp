@@ -539,19 +539,31 @@ Result resume(const Environment& env,const char* controlBase,const char* keyboar
     {
         // RESUME (action 2) with the full native create body: a thin body turned the seat's
         // connectionInfo into WebRTC signaling (usage 14 / protocol 5, /nvst/) with no RTSPS.
-        char subSession[37];if(!newUuid(subSession)){std::snprintf(result.reason,sizeof(result.reason),"no entropy for the resume identity");std::snprintf(result.message,sizeof(result.message),"not resumed: no entropy");note(env,"CLASSIC-PROBE result %s",result.message);result.allocated=false;return result;}
+        // A RESUME that cannot be sent or fails keeps the seat (allocated, not released): the launcher
+        // then keeps it and its session.bin record, as Cloud::recover does for a failed WebRTC RESUME.
+        auto kept=[&](const char* why){
+            std::snprintf(result.reason,sizeof(result.reason),"the cloud session could not be resumed (%s); it is kept",why);
+            std::snprintf(result.message,sizeof(result.message),"not resumed: %s (seat kept)",why);
+            note(env,"CLASSIC-PROBE result %s",result.message);return result;
+        };
+        char subSession[37];if(!newUuid(subSession))return kept("no entropy for the resume identity");
         ProbeTarget sent=target;if(target.hdr)sent.hdrRequest=HdrRequest::capabilities;
         auto* body=cJSON_Parse(createBody(sent,appId,game.title,game.owned,device,subSession).c_str());
         if(body){cJSON_AddNumberToObject(body,"action",2);cJSON_AddStringToObject(body,"data","RESUME");cJSON_AddNullToObject(body,"metaData");cJSON_AddNullToObject(body,"adUpdates");}
         char* encoded=body?cJSON_PrintUnformatted(body):nullptr;cJSON_Delete(body);
         char putUrl[768];std::snprintf(putUrl,sizeof(putUrl),"%s?keyboardLayout=%s&languageCode=en_US",url,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
         const auto r=encoded?env.request(env.context,"PUT",putUrl,encoded,jwt,device):Response{};
-        if(encoded)cJSON_free(encoded);
+        const bool built=encoded!=nullptr;if(encoded)cJSON_free(encoded);
         Json root(r);const auto* status=obj(root.p,"requestStatus");
         note(env,"CLASSIC-PROBE resume put http=%ld statusCode=%d statusDescription=%.64s%s",r.status,field(status,"statusCode"),str(status,"statusDescription"),r.error?" transport-error":"");
         if(const auto* session=obj(root.p,"session");cJSON_IsObject(session))describeTo(session,env.note,env.noteContext);
+        // As Cloud::recover: SESSION_NOT_PAUSED (34) is not a failure, the seat is already running.
+        const bool notPaused=field(status,"statusCode")==34||std::strstr(str(status,"statusDescription"),"SESSION_NOT_PAUSED");
+        if(!built)return kept("out of memory");
+        if(r.error)return kept("NVIDIA could not be reached");
+        if(!notPaused&&(r.status<200||r.status>=300||field(status,"statusCode")!=1))return kept("NVIDIA refused the resume");
     }
-    result.status=-1;result.rtsps[0]=0; // read the seat afresh after RESUME
+    result.status=result.bitDepth=-1;result.rtsps[0]=0; // read the seat afresh after RESUME (no stale depth from before it)
     return attach(env,control,control,sessionId,jwt,device,target,result,20);
 }
 namespace {

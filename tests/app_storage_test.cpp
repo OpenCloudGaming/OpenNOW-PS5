@@ -88,6 +88,13 @@ extern "C" int sceKernelClose(int fd)
     assert(fd == 7);
     return nativeError(closeError);
 }
+// opennow_classic_log_begin keeps the previous classic log under a second name.
+extern "C" int sceKernelRename(const char *from, const char *to)
+{
+    assert(std::string(from) == "/download0/opennow/classic-stream.log");
+    assert(std::string(to) == "/download0/opennow/classic-stream.prev.log");
+    return 0;
+}
 extern "C" void opennow_network_note(const char *);
 extern "C" void opennow_media_note(const char *);
 

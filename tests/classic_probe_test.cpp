@@ -20,7 +20,7 @@ struct Mock {
     std::vector<const char*> polls;unsigned pollIndex=0;
     long deleteStatus=200,firstDeleteStatus=0;
     unsigned sleeps=0;
-    std::string putUrl,putBody;long putStatus=200;
+    std::string putUrl,putBody;long putStatus=200;const char* putReply=R"({"requestStatus":{"statusCode":1}})";
 };
 Response request(void* p,const char* method,const char* url,const char* body,const char*,const char*) {
     auto& m=*static_cast<Mock*>(p);
@@ -28,7 +28,7 @@ Response request(void* p,const char* method,const char* url,const char* body,con
     if(!std::strcmp(method,"POST")){m.createBody=body;m.createBodies.emplace_back(body);
         const char* answer=m.createIndex<m.creates.size()?m.creates[m.createIndex]:m.created;++m.createIndex;return reply(answer,m.createStatus);}
     if(!std::strcmp(method,"GET")){const char* next=m.polls.empty()?"{}":m.polls[m.pollIndex<m.polls.size()?m.pollIndex:m.polls.size()-1];++m.pollIndex;return reply(next);}
-    if(!std::strcmp(method,"PUT")){m.putUrl=url;m.putBody=body?body:"";return reply(R"({"requestStatus":{"statusCode":1}})",m.putStatus);}
+    if(!std::strcmp(method,"PUT")){m.putUrl=url;m.putBody=body?body:"";return reply(m.putReply,m.putStatus);}
     if(!std::strcmp(method,"DELETE")){if(m.firstDeleteStatus){const long s=m.firstDeleteStatus;m.firstDeleteStatus=0;return reply("{}",s);}return reply("{}",m.deleteStatus);}
     return reply("{}",500);
 }
@@ -320,6 +320,21 @@ int main() {
         Mock never;never.polls={signalingOnly};
         const auto stuck=classic::resume(environment(never),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
         assert(stuck.ready&&!*stuck.rtsps&&stuck.released&&never.pollIndex<=23);
+        // A failed RESUME keeps the seat: no poll, no DELETE, reported held so session.bin stays.
+        for(long status:{500L,200L}) {
+            Mock refused;refused.polls={signalingOnly};refused.putStatus=status;
+            if(status==200)refused.putReply=R"({"requestStatus":{"statusCode":3,"statusDescription":"SESSION_LIMIT"}})";
+            const auto held=classic::resume(environment(refused),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
+            assert(held.seatHeld()&&!held.ready&&!held.released&&std::strstr(held.reason,"kept"));
+            for(const auto& call:refused.calls)assert(call.rfind("DELETE",0)!=0);
+            assert(refused.calls.size()==2);
+        }
+        // SESSION_NOT_PAUSED is not a failure (the seat already runs): it streams on.
+        {
+            Mock running;running.polls={readySeat};running.putReply=R"({"requestStatus":{"statusCode":34,"statusDescription":"SESSION_NOT_PAUSED"}})";
+            const auto ok=classic::resume(environment(running),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
+            assert(ok.ready&&ok.released);
+        }
         Game none;Mock bad;assert(!classic::resume(environment(bad),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",none,target).allocated&&bad.calls.empty());
     }
     std::puts("classic probe: native body, HDR request shapes and echo, grant logging, seat release, resume, conflicts and refusals passed");
