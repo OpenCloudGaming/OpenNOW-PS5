@@ -35,7 +35,7 @@ OpenNOW PS5 lets you sign in to NVIDIA, browse the GeForce NOW catalog, and stre
 
 **[Open Cloud Gaming releases](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases)** is the download location for new versions. Development, issues, and pull requests now live in **[OpenCloudGaming/OpenNOW-PS5](https://github.com/OpenCloudGaming/OpenNOW-PS5)**.
 
-The latest release is **[0.3.0](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.3.0)**, with native content version `00.003.000`. Download `OpenNOW-PS5-0.3.0.zip` and `SHA256SUMS` from that release's Assets section. The manifest is also there.
+The latest release is **[0.4.0](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.0)**, with native content version `00.004.000`. It adds 4K120 and HDR streaming through the native classic streamer, DualSense rumble on that stream, and the touchpad click as Select. Download `OpenNOW-PS5-0.4.0.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
 
 Older releases, up to 0.1, are still available from the [previous repository](https://github.com/Portablelle/OpenNOW-PS5/releases). They come from a separate development history. They do **not** include this repository's newer signaling and sandbox-login fixes, and their controls and setup can differ. Follow the notes attached to the version you download. A matching PS5 content-version number does not mean that two packages contain the same code.
 
@@ -60,20 +60,26 @@ Screenshots come from the host preview renderer (`tools/preview-port.sh`) with l
 - Separate account Library and Store sections, real cover art, search, session allocation, queue progress, and cancellation.
 - Session resume after an app restart, and detection of a session that is already running.
 - Home-screen tiles that launch one game directly (see below).
-- Native H.264 and HEVC Main10 video decoding, GPU presentation, and stereo Opus audio.
-- DualSense gamepad input with rumble, adjustable stick dead zones, vibration and mouse sensitivity, touchpad mouse controls with a touchpad-click Select option, and an in-game keyboard.
-- Streaming presets and custom resolution, FPS, bitrate, codec, and hardware/software decoding settings.
+- Two streaming engines: the native **classic** NVIDIA streamer, which GeForce NOW grants up to **3840 × 2160 at 120 FPS** and HDR on an Ultimate account, and **WebRTC**, which GeForce NOW caps at 1440p120. Auto tries classic first and falls back to WebRTC if classic fails before the first frame. See [the classic streamer](docs/CLASSIC_STREAMER.md).
+- Native H.264 and HEVC Main10 video decoding, HDR output that follows the stream, GPU presentation, and stereo Opus audio.
+- Loss recovery on the classic stream: FEC repair, retransmission requests (NACK), then picture refresh.
+- DualSense gamepad input with rumble on both engines, a vibration test, adjustable stick dead zones, vibration and mouse sensitivity, an optional Cross/Circle swap, touchpad mouse controls with the touchpad click as Select, and an in-game keyboard.
+- A USB or Bluetooth keyboard and mouse forwarded to the game during a stream.
+- Streaming presets and custom resolution, FPS, bitrate, codec, engine, and hardware/software decoding settings.
+- A stream statistics line (Options + R3): resolution, codec, FPS received/decoded/shown, bitrate, losses and HDR/SDR state.
 - Bounded on-disk artwork caching that survives app restarts.
 - Qualified asynchronous UHD Main10 decoding with owned input buffers and GPU surface leases.
 
-One recorded console test received and presented a 3840 × 2160 Main10 SDR stream at approximately **92 FPS and 51–52 Mb/s** for more than 19 minutes, with no recorded RTP/AU loss, queue overflow, decoder reset, or API error. See [stream quality and measurements](docs/STREAM_QUALITY.md) for the test conditions.
+On the classic streamer, console tests ran 3840 × 2160 HEVC Main10 SDR at a steady **120 FPS** with no lost frames or decode errors over 2–3 minute sessions, and HDR (BT.2020/PQ) on Indiana Jones and the Great Circle. An earlier WebRTC test presented 3840 × 2160 Main10 SDR at about 92 FPS and 51–52 Mb/s for more than 19 minutes. See [stream quality and measurements](docs/STREAM_QUALITY.md) and [the classic streamer](docs/CLASSIC_STREAMER.md) for the test conditions.
 
 ### Known limits
 
-- Sustained **120 FPS gameplay and real HDR source content are not validated**. A selected profile or HDMI output mode is not proof of the stream's actual format or frame rate.
-- The server can supply a different frame rate, bitrate, or dynamic range from the requested profile. Some earlier 90 FPS requests received 60 FPS.
+- **120 FPS over long sessions and HDR across many games are not validated yet.** A selected profile or HDMI output mode is not proof of the stream's actual format or frame rate.
+- The server can supply a different resolution, frame rate, bitrate, or dynamic range from the requested profile. `media.log` records the requested and accepted profiles at each stream start.
+- WebRTC streams are capped at 1440p120 by GeForce NOW. The client does not check the account tier: on a non-Ultimate account, Auto relies on GeForce NOW refusing the classic request and falls back to WebRTC.
+- Classic streamer: HDR10 static metadata is not forwarded to the PS5 output, a classic session cannot be resumed after an app restart, and NACK has not yet been seen recovering real losses live.
 - The deeper decode pipeline applies to qualified UHD Main10. H.264 still uses depth one.
-- Audio is stereo only. Surround (5.1 and 7.1) is turned off for now. Broader game, display, firmware, and loader compatibility needs testing.
+- Audio is stereo only. The classic stream can decode 5.1 and 7.1, but the app's output is stereo. Broader game, display, firmware, and loader compatibility needs testing.
 - Software decoding supports H.264 SDR only. Hardware H.264 and HEVC Main10 modes are offered only after startup qualification. AV1 is not implemented; the current [PS5_Vulkan video limitations](https://github.com/mihawk-99/PS5_Vulkan/blob/f3cbf875f89978deae9f855b9be2610cec2818ae/docs/CTS_GAPS.md) do not provide an alternative decoder.
 
 ## Game home-screen tiles
@@ -118,11 +124,11 @@ Move past the edge of a game page to load the next or previous page. In game det
 
 In catalog search, use the D-pad to select a character and Cross to type it. Square deletes a character, Triangle clears the text, Options submits, and Circle cancels.
 
-During streaming, sliding a finger on the touchpad moves the mouse. By default a touchpad click sends gamepad Back/View (Select), since the PS5 keeps the Create button for captures. **Options + L3** switches the click to the mouse for the current stream (a notice shows the mode): one finger is left-click, two fingers right-click; press it again to switch back. The default is **Settings → Controller → Touchpad click sends Select**. In launcher mouse mode the click is always a mouse click. **Options + Triangle** opens or closes the in-game keyboard, and **Options + Square** sends gamepad Back/View. In the keyboard, Cross presses a key, Square is Backspace, Triangle is Space, L1 toggles Shift, and Circle closes the keyboard. The keyboard overlays the video; typed text is not echoed or logged. Options can reach the game before the second button of a shortcut is pressed.
+During streaming, sliding a finger on the touchpad moves the mouse. By default a touchpad click sends gamepad Back/View (Select), since the PS5 keeps the Create button for captures. **Options + L3** switches the click to the mouse for the current stream (a notice shows the mode): one finger is left-click, two fingers right-click; press it again to switch back. The default is **Settings → Input & controllers → Touchpad click sends Select**. In launcher mouse mode the click is always a mouse click. **Options + Triangle** opens or closes the in-game keyboard, and **Options + Square** sends gamepad Back/View. In the keyboard, Cross presses a key, Square is Backspace, Triangle is Space, L1 toggles Shift, and Circle closes the keyboard. The keyboard overlays the video; typed text is not echoed or logged. Options can reach the game before the second button of a shortcut is pressed.
 
 A USB or Bluetooth keyboard and mouse connected to the PS5 reach the game during streaming, at the same time as the DualSense, as with GeForce NOW on a PC: use either at any moment and the game switches on its own. They are not used in the OpenNOW menus. The left, right and middle buttons, motion and the vertical wheel are forwarded. Keys are sent by physical position. A PS5 set to French asks the cloud PC for French AZERTY (`fr-FR`); every other system language keeps US QWERTY, because the in-game on-screen keyboard can type correctly only in those two layouts. On a French console the on-screen keyboard sends AZERTY keys for the characters it shows. The keyboard does not report its layout over USB, so a QWERTY keyboard on a French console types as AZERTY. OpenNOW reads the system language when it starts: after changing it, restart OpenNOW, then start a new session.
 
-**Options + R3** toggles launcher mouse mode. Use the right stick to move, R2/L2 for left/right clicks and dragging, the D-pad to scroll, Square to cycle pointer speed, and Triangle to open the keyboard. The touchpad mouse still works. Launcher mode suppresses ordinary gamepad input until you exit it. The pointer comes from the cloud stream, not a local position estimate.
+**Options + R3** toggles launcher mouse mode, with the stream statistics line at the top of the screen. Use the right stick to move, R2/L2 for left/right clicks and dragging, the D-pad to scroll, Square to cycle pointer speed, and Triangle to open the keyboard. The touchpad mouse still works. Launcher mode suppresses ordinary gamepad input until you exit it. The pointer comes from the cloud stream, not a local position estimate.
 
 ### Custom stream settings and artwork cache
 
@@ -130,25 +136,29 @@ A USB or Bluetooth keyboard and mouse connected to the PS5 reach the game during
 
 The Network pane shows the regional endpoint and the last allocated streaming server. The allocated server also appears while connecting and in the in-game keyboard/mouse overlay. These can be different addresses. Automatic uses NVIDIA's routing; the app does not currently measure or rank region latency.
 
-Development build `00.002.043` adds editable stream settings. In **Settings → Stream**, left/right changes a value; Cross opens a digit editor for resolution, FPS, or bitrate. L1/R1 choose common values inside those editors. Options saves, Square reverts, and unsaved changes remain when leaving the pane. Saved settings apply to the next session, not an already-running game.
+In **Settings → Streaming**, left/right changes a value; Cross opens a digit editor for resolution, FPS, or bitrate. L1/R1 choose common values inside those editors. Options saves, Square reverts, and unsaved changes remain when leaving the pane. Saved settings apply to the next session, not an already-running game.
 
 The application allows even dimensions from 320×180 up to 3840×2160 and integer frame rates from 30–120 with qualified hardware decoding. Software H.264 is limited to 1920×1080 and 30–60 FPS. The bitrate limit is 4–100 Mb/s. Hardware availability and the current output can narrow those ranges; invalid or unqualified combinations cannot be saved. These are request limits, not guarantees of server acceptance or sustained performance. Video keeps its aspect ratio instead of stretching non-16:9 resolutions.
+
+**Streaming engine** chooses Auto, Classic or WebRTC. Classic needs hardware decoding. Auto is the default and suits most uses; choose WebRTC if classic misbehaves on your network.
+
+**Settings → Input & controllers** holds the stick dead zones, vibration and mouse sensitivity, persistent in-game settings, **Swap Cross and Circle in games**, **Touchpad click sends Select**, and **Test vibration**.
 
 Hardware H.264 requires fixed-resolution streaming. When switching from an adaptive configuration, the app asks before changing that policy. HEVC Main10 SDR and HDR have separate runtime qualification paths. Existing preset-only settings files are migrated without changing the saved NVIDIA login.
 
 **Settings → Cover art & cache** controls persistent artwork storage under `/download0/opennow/artwork`. The cache has a 64 MiB budget and at most 128 images, with oldest-access eviction. Larger images can remain memory-only. Turning saving off retains existing disk content; Clear removes only cache files, even while saving is off. It does not remove your login, stream settings, or NVIDIA Library entries.
 
-Development build `00.002.046` streams audio in stereo only. The 5.1 and 7.1 selector from `00.002.045` is turned off for now, and **Settings → Display & audio** shows stereo as a fixed value. A saved Auto, 5.1, or 7.1 choice is kept in the settings file but requests stereo. Sessions now start when NVIDIA's offer includes a separate microphone audio section; `00.002.045` rejected those offers with "Server did not offer supported audio". See [the original PS5 upstream audit](docs/PS5_UPSTREAM_SYNC.md) for the imported functionality and verification limits.
+Audio is stereo only, and **Settings → Display & audio** shows stereo as a fixed value. A saved Auto, 5.1, or 7.1 choice from an older build is kept in the settings file but plays as stereo. See [the original PS5 upstream audit](docs/PS5_UPSTREAM_SYNC.md) for the imported functionality and verification limits.
 
 ## Privacy and saved login
 
-Starting with development build `00.002.039`, the app saves NVIDIA credentials and its device identity in **`/download0/opennow/account.bin`**, inside the title's writable sandbox. Earlier builds attempted to use `/data/opennow`. If an existing legacy account file is readable, the app continues using it without copying or deleting it. Otherwise, sign in once to create the sandbox account file.
+The app saves NVIDIA credentials and its device identity in **`/download0/opennow/account.bin`**, inside the title's writable sandbox. Earlier builds attempted to use `/data/opennow`. If an existing legacy account file is readable, the app continues using it without copying or deleting it. Otherwise, sign in once to create the sandbox account file.
 
 The account file has owner-only permissions but is **not encrypted**. Keep it private. Ordinary app closure and replacement of application files retain the saved login. Removing the title or clearing its download data can erase it. Full console-reboot persistence still needs live validation.
 
 The app restores and renews the login automatically. Temporary network failures retain the credentials and retry. NVIDIA can require sign-in again if credentials expire or are revoked. The UI shows whether the account is saved. **Settings → Account → Sign out** removes the saved login after confirmation; closing the app or stopping a game does not.
 
-Private diagnostics also live under `/download0/opennow`; an explicit local marker enables a short troubleshooting video capture. **Do not upload this directory, account files, or unredacted session logs in an issue.** Public source and release packages exclude credentials, personal configuration, console dumps, and captured gameplay.
+Private diagnostics also live under `/download0/opennow` (`media.log`, and `classic-stream.log` for the classic streamer); an explicit local marker enables a short troubleshooting video capture. **Do not upload this directory, account files, or unredacted session logs in an issue.** Public source and release packages exclude credentials, personal configuration, console dumps, and captured gameplay.
 
 ## Build and test
 
@@ -188,6 +198,7 @@ See [contributing](CONTRIBUTING.md) for the development workflow, [native hardwa
 | Guide | Contents |
 | --- | --- |
 | [Stream quality](docs/STREAM_QUALITY.md) | Profiles, measurements, and validation limits |
+| [Classic streamer](docs/CLASSIC_STREAMER.md) | 4K120 and HDR through the native NVST protocol: design, engine setting, logs, loss recovery and limits |
 | [Port status](docs/PORT_STATUS.md) | Implementation history and console results |
 | [Development builds](docs/DEVELOPMENT_BUILDS.md) | Behavior changes since the original alpha |
 | [Android upstream sync](docs/UPSTREAM_SYNC.md) | Reviewed fixes, ported behavior, and platform-specific exclusions |
