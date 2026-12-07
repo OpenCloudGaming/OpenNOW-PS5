@@ -950,7 +950,7 @@ void* worker(void*) {
                             // The regional endpoint is known now (allocation or recovery): show it while the seat starts.
                             const auto& network=cloud.network();
                             pthread_mutex_lock(&viewMutex);
-                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",classicResume?cloud.controlBase():network.endpoint); // resume: the region recovery found the seat inpublishedNetwork.server[0]=0;
+                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",classicResume?cloud.controlBase():network.endpoint);publishedNetwork.server[0]=0; // resume: the region recovery found the seat in
                             pthread_mutex_unlock(&viewMutex);
                         }
                         opennow::classic::Environment env;
