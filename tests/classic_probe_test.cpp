@@ -20,6 +20,7 @@ struct Mock {
     std::vector<const char*> polls;unsigned pollIndex=0;
     long deleteStatus=200,firstDeleteStatus=0;
     unsigned sleeps=0;
+    std::string putUrl,putBody;long putStatus=200;
 };
 Response request(void* p,const char* method,const char* url,const char* body,const char*,const char*) {
     auto& m=*static_cast<Mock*>(p);
@@ -27,6 +28,7 @@ Response request(void* p,const char* method,const char* url,const char* body,con
     if(!std::strcmp(method,"POST")){m.createBody=body;m.createBodies.emplace_back(body);
         const char* answer=m.createIndex<m.creates.size()?m.creates[m.createIndex]:m.created;++m.createIndex;return reply(answer,m.createStatus);}
     if(!std::strcmp(method,"GET")){const char* next=m.polls.empty()?"{}":m.polls[m.pollIndex<m.polls.size()?m.pollIndex:m.polls.size()-1];++m.pollIndex;return reply(next);}
+    if(!std::strcmp(method,"PUT")){m.putUrl=url;m.putBody=body?body:"";return reply(R"({"requestStatus":{"statusCode":1}})",m.putStatus);}
     if(!std::strcmp(method,"DELETE")){if(m.firstDeleteStatus){const long s=m.firstDeleteStatus;m.firstDeleteStatus=0;return reply("{}",s);}return reply("{}",m.deleteStatus);}
     return reply("{}",500);
 }
@@ -297,5 +299,28 @@ int main() {
         assert(!result.allocated&&!result.seatHeld()&&m.calls.empty()&&*result.reason);
     }
     {Mock m;assert(!classic::resume(environment(m),"","jwt","device","seat-secret-id",classic::ProbeTarget{}).allocated&&m.calls.empty());}
+    // Production resume: GET the seat as left, RESUME (PUT action 2) with the full native create body,
+    // then wait (bounded) until the ready seat offers an RTSPS endpoint again.
+    {
+        const char* signalingOnly=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
+ "connectionInfo":[{"usage":14,"appLevelProtocol":5,"ip":"seat.example","port":443,"resourcePath":"/nvst/"}]}})";
+        Mock m;m.polls={signalingOnly,signalingOnly,signalingOnly,readySeat};
+        classic::ProbeTarget target;
+        const auto result=classic::resume(environment(m),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
+        assert(result.allocated&&result.ready&&result.released&&*result.rtsps&&m.createIndex==0);
+        assert(m.calls[0]=="GET https://203.0.113.50/v2/session/seat-secret-id"&&m.calls[1].rfind("PUT https://203.0.113.50/v2/session/seat-secret-id?keyboardLayout=fr-FR",0)==0);
+        auto* root=cJSON_Parse(m.putBody.c_str());assert(root);const auto* data=item(root,"sessionRequestData");
+        assert(item(root,"action")->valueint==2&&!std::strcmp(item(root,"data")->valuestring,"RESUME"));
+        assert(!std::strcmp(item(data,"clientPlatformName")->valuestring,"Windows")&&!std::strcmp(item(data,"streamerVersion")->valuestring,"14")&&cJSON_IsTrue(item(data,"secureRTSPSupported")));
+        assert(cJSON_IsArray(item(data,"clientRequestMonitorSettings"))&&cJSON_IsObject(item(data,"requestedStreamingFeatures"))&&item(data,"appId")->valueint==100013311);
+        assert(m.putBody.find("WebRTC")==std::string::npos);cJSON_Delete(root);
+        assert(logged(m,"CLASSIC-PROBE resume before http=200 status=2")&&logged(m,"CLASSIC-PROBE resume put http=200 statusCode=1")&&logged(m,"rtsps=1"));
+        for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos);
+        // Never an endpoint: bounded, then the usual "no RTSPS endpoint" ending with the seat released.
+        Mock never;never.polls={signalingOnly};
+        const auto stuck=classic::resume(environment(never),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
+        assert(stuck.ready&&!*stuck.rtsps&&stuck.released&&never.pollIndex<=23);
+        Game none;Mock bad;assert(!classic::resume(environment(bad),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",none,target).allocated&&bad.calls.empty());
+    }
     std::puts("classic probe: native body, HDR request shapes and echo, grant logging, seat release, resume, conflicts and refusals passed");
 }

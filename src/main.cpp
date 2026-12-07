@@ -577,6 +577,11 @@ void classicSeatReady(void* p,const char* sessionId) {
     char line[96];std::snprintf(line,sizeof(line),"CLASSIC-STREAM seat %s for resume (error %d)",error?"not recorded":"recorded",error);
     opennow_classic_note(line);
 }
+// Worker thread, inside classic::run/resume: the launch screen's "Streaming server" line. The worker
+// loop that normally republishes the network view is blocked for the whole classic session.
+void classicServer(void*,const char* address) {
+    pthread_mutex_lock(&viewMutex);std::snprintf(publishedNetwork.server,sizeof(publishedNetwork.server),"%s",address);pthread_mutex_unlock(&viewMutex);
+}
 void classicSinkStop(void*) {
     pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
@@ -722,7 +727,14 @@ void* worker(void*) {
             pthread_mutex_unlock(&viewMutex);
         }
         opennow::Session retainedSession;
-        const bool retained=opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile)==opennow::sessionFile::Status::loaded;
+        const auto loadStatus=opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile);
+        const bool retained=loadStatus==opennow::sessionFile::Status::loaded;
+        {
+            static const char* const names[]={"missing","loaded","owner-mismatch","corrupt","unreadable"};
+            char line[128];std::snprintf(line,sizeof(line),"RESUME check savedOnly=%d record=%s classic=%d resumeAllowed=%d",savedOnly?1:0,
+                names[static_cast<unsigned>(loadStatus)],retained&&retainedProfile.classic?1:0,retained&&retainedProfile.resumeAllowed?1:0);
+            opennow_media_note(line);
+        }
         // A fresh login has no local session to resume. A global region outage
         // must not trap it in recovery; launch responses still enforce conflicts.
         if(savedOnly&&!retained)return;
@@ -733,6 +745,12 @@ void* worker(void*) {
         const auto result=cloud.recover(login.cloudToken(),id,now,store.defaults,audioCapacity,
             retained?&retainedSession:nullptr,!retained||retainedProfile.resumeAllowed,requested);
         resumeAllowed=!retained||std::strcmp(cloud.session().id,retainedSession.id)||retainedProfile.resumeAllowed;
+        {
+            static const char* const names[]={"none","pending","conflict","failed"};
+            char line[224];std::snprintf(line,sizeof(line),"RESUME result=%s seat=%d classic=%d message=%.150s",names[static_cast<unsigned>(result)],
+                *cloud.session().id?1:0,cloud.session().classic?1:0,cloud.view().message);
+            opennow_media_note(line);
+        }
         if(retained&&result==opennow::RecoveryResult::none){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
         if(*cloud.session().id) {
             launchSettings=cloud.session().settings;
@@ -920,6 +938,13 @@ void* worker(void*) {
                     // session.bin: written by classicSeatReady once a playable seat is ready.
                     ClassicSeatRecord seatRecord{login.userId(),*classicSettings,probeTarget.audioChannels,false};
                     if(classicResume||cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
+                        {
+                            // The regional endpoint is known now (allocation or recovery): show it while the seat starts.
+                            const auto& network=cloud.network();
+                            pthread_mutex_lock(&viewMutex);
+                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",*network.endpoint||!classicResume?network.endpoint:cloud.controlBase());publishedNetwork.server[0]=0;
+                            pthread_mutex_unlock(&viewMutex);
+                        }
                         opennow::classic::Environment env;
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;env.verbose=classicVerbose;
@@ -941,11 +966,12 @@ void* worker(void*) {
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
                             env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
+                            env.server=classicServer;
                             pthread_mutex_lock(&viewMutex);publishedLaunch=*classicSettings;pthread_mutex_unlock(&viewMutex);
                         }
                         if(classicResume) {
                             char seat[sizeof(opennow::Session{}.id)];std::snprintf(seat,sizeof(seat),"%s",cloud.session().id);
-                            result=opennow::classic::resume(env,cloud.controlBase(),login.cloudToken(),id,seat,probeTarget);
+                            result=opennow::classic::resume(env,cloud.controlBase(),cloud.keyboardLayout(),login.cloudToken(),id,seat,rejectedGame,probeTarget);
                         } else result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         ran=true;
                         classicHdrResult(result);

@@ -9,6 +9,7 @@
 extern int sceKernelOpen(const char*,int,unsigned);
 extern int64_t sceKernelWrite(int,const void*,size_t);
 extern int sceKernelClose(int);
+extern int sceKernelRename(const char*,const char*);
 static unsigned entries;
 void opennow_network_note(const char* message) {
     if (__atomic_fetch_add(&entries,1,__ATOMIC_RELAXED)>=64) return;
@@ -58,10 +59,12 @@ static int classic_final_line(const char* m) {
     for(unsigned i=0;i<sizeof(prefixes)/sizeof(prefixes[0]);++i)if(!strncmp(m,prefixes[i],strlen(prefixes[i])))return 1;
     return 0;
 }
-// A new classic launch starts a fresh log (the previous one is replaced) with fresh budgets.
+// A new classic launch starts a fresh log with fresh budgets. The previous one is kept as
+// classic-stream.prev.log, so a session that was killed (and then resumed) keeps its log.
 void opennow_classic_log_begin(void) {
     __atomic_store_n(&classic_count,0,__ATOMIC_RELAXED);__atomic_store_n(&classic_priority,0,__ATOMIC_RELAXED);
     __atomic_store_n(&classic_final,0,__ATOMIC_RELAXED);__atomic_store_n(&media_mirrored,0,__ATOMIC_RELAXED);
+    sceKernelRename(opennow_storage_file("classic-stream.log"),opennow_storage_file("classic-stream.prev.log"));
     int fd=sceKernelOpen(opennow_storage_file("classic-stream.log"),O_WRONLY|O_CREAT|O_TRUNC,0644);
     if(fd>=0)sceKernelClose(fd);
 }

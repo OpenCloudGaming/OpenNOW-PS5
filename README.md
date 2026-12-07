@@ -77,7 +77,7 @@ On the classic streamer, console tests ran 3840 × 2160 HEVC Main10 SDR at a ste
 - **120 FPS over long sessions and HDR across many games are not validated yet.** A selected profile or HDMI output mode is not proof of the stream's actual format or frame rate.
 - The server can supply a different resolution, frame rate, bitrate, or dynamic range from the requested profile. `media.log` records the requested and accepted profiles at each stream start.
 - WebRTC streams are capped at 1440p120 by GeForce NOW. The client does not check the account tier: on a non-Ultimate account, Auto relies on GeForce NOW refusing the classic request and falls back to WebRTC.
-- Classic streamer: HDR10 static metadata is not forwarded to the PS5 output, resuming a classic session after an app restart is implemented but not yet tested live, and NACK has not yet been seen recovering real losses live.
+- Classic streamer: HDR10 static metadata is not forwarded to the PS5 output, and NACK has not yet been seen recovering real losses live.
 - The deeper decode pipeline applies to qualified UHD Main10. H.264 still uses depth one.
 - Audio is stereo only. The classic stream can decode 5.1 and 7.1, but the app's output is stereo. Broader game, display, firmware, and loader compatibility needs testing.
 - Software decoding supports H.264 SDR only. Hardware H.264 and HEVC Main10 modes are offered only after startup qualification. AV1 is not implemented; the current [PS5_Vulkan video limitations](https://github.com/mihawk-99/PS5_Vulkan/blob/f3cbf875f89978deae9f855b9be2610cec2818ae/docs/CTS_GAPS.md) do not provide an alternative decoder.

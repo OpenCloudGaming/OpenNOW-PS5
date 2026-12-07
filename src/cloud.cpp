@@ -769,27 +769,20 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
     }
     session_.classic=classic;
     allocationSettings_=session_.settings;const unsigned channels=session_.audioChannels;const int hdr=session_.settings.hdr()?1:0;
-    if(status>=2&&status<=5) {
+    // Classic: classic::resume sends the RESUME itself, with the full native create body.
+    if(!classic&&status>=2&&status<=5) {
         char subSession[37];if(!newSubSession(subSession))return failed("Could not create resume identity. The session is retained");
         auto* body=cJSON_CreateObject();cJSON_AddNumberToObject(body,"action",2);cJSON_AddStringToObject(body,"data","RESUME");cJSON_AddNullToObject(body,"metaData");cJSON_AddNullToObject(body,"adUpdates");
-        auto* data=cJSON_AddObjectToObject(body,"sessionRequestData");cJSON_AddNumberToObject(data,"appId",existingApp);cJSON_AddNumberToObject(data,"audioMode",2);cJSON_AddNumberToObject(data,"remoteControllersBitmap",classic?0:1);cJSON_AddNumberToObject(data,"sdrHdrMode",hdr);
+        auto* data=cJSON_AddObjectToObject(body,"sessionRequestData");cJSON_AddNumberToObject(data,"appId",existingApp);cJSON_AddNumberToObject(data,"audioMode",2);cJSON_AddNumberToObject(data,"remoteControllersBitmap",1);cJSON_AddNumberToObject(data,"sdrHdrMode",hdr);
         for(const char* key:{"networkTestSessionId","internalTitle","parentSessionId"})cJSON_AddNullToObject(data,key);
         cJSON_AddItemToArray(cJSON_AddArrayToObject(data,"availableSupportedControllers"),cJSON_CreateNumber(2));cJSON_AddNumberToObject(data,"preferredController",2);
         cJSON_AddStringToObject(data,"clientVersion","30.0");cJSON_AddStringToObject(data,"deviceHashId",device);cJSON_AddNumberToObject(data,"surroundAudioInfo",0);cJSON_AddNumberToObject(data,"clientTimezoneOffset",0);cJSON_AddStringToObject(data,"clientIdentification","GFN-PC");
-        if(classic) {
-            // Native identity, as classic::createBody (upstream build_create_body; resume cm:1920-1980).
-            cJSON_AddStringToObject(data,"clientPlatformName","Windows");cJSON_AddStringToObject(data,"streamerVersion","14");cJSON_AddBoolToObject(data,"secureRTSPSupported",true);
-            cJSON_AddStringToObject(data,"sdkVersion","2.0");cJSON_AddNumberToObject(data,"enhancedStreamMode",0);cJSON_AddBoolToObject(data,"useOps",true);
-        } else {
-            cJSON_AddStringToObject(data,"clientPlatformName","browser");cJSON_AddNumberToObject(data,"streamerVersion",1);cJSON_AddBoolToObject(data,"secureRTSPSupported",false);
-            cJSON_AddStringToObject(data,"sdkVersion","1.0");cJSON_AddNumberToObject(data,"enhancedStreamMode",1);
-        }
+        cJSON_AddStringToObject(data,"clientPlatformName","browser");cJSON_AddNumberToObject(data,"streamerVersion",1);cJSON_AddBoolToObject(data,"secureRTSPSupported",false);
+        cJSON_AddStringToObject(data,"sdkVersion","1.0");cJSON_AddNumberToObject(data,"enhancedStreamMode",1);
         for(const char* key:{"appLaunchMode","enablePersistingInGameSettings"})if(const auto* original=obj(request,key))cJSON_AddItemToObject(data,key,cJSON_Duplicate(original,true));
-        // Native: createBody's metaData (no GSStreamerType) and its surround audio format.
         auto* entries=cJSON_AddArrayToObject(data,"metaData");const auto count=std::to_string(channels);
         const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo","GSStreamerType"};const char* values[]={"1",subSession,count.c_str(),"WebRTC"};
-        for(unsigned i=0;i<(classic?3u:4u);++i){auto* entry=cJSON_CreateObject();cJSON_AddStringToObject(entry,"key",keys[i]);cJSON_AddStringToObject(entry,"value",values[i]);cJSON_AddItemToArray(entries,entry);}
-        if(classic&&channels>2)cJSON_AddNumberToObject(data,"requestedAudioFormat",channels==8?3:2);
+        for(unsigned i=0;i<4;++i){auto* entry=cJSON_CreateObject();cJSON_AddStringToObject(entry,"key",keys[i]);cJSON_AddStringToObject(entry,"value",values[i]);cJSON_AddItemToArray(entries,entry);}
         char* encoded=cJSON_PrintUnformatted(body);cJSON_Delete(body);if(!encoded)return failed("Out of memory resuming the existing session");
         std::snprintf(url,sizeof(url),"%sv2/session/%s?keyboardLayout=%s&languageCode=en_US",controlBase_,session_.id,keyboardLayout_);
         auto resumed=request_(context_,"PUT",url,encoded,jwt,device);cJSON_free(encoded);Json result(resumed);const auto* statusData=obj(result.p,"requestStatus");

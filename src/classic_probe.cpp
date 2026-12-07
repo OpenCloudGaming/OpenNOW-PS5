@@ -237,6 +237,7 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
     std::snprintf(result.reason,sizeof(result.reason),"the RTSP handshake failed");
     if(!*result.rtsps||!rtsp::urls(result.rtsps,websocket,target)){note(env,"CLASSIC-RTSP skipped: no RTSPS endpoint in connectionInfo");std::snprintf(result.reason,sizeof(result.reason),"the seat offered no RTSPS endpoint");return;}
     note(env,"CLASSIC-RTSP connect %s",websocket.c_str());
+    if(env.server)env.server(env.serverContext,target.substr(8).c_str());
     char error[160]{};
     if(!channel.open(channel.context,websocket.c_str(),sessionId,error,sizeof(error))){note(env,"CLASSIC-RTSP connect failed: %s",error);return;}
     const rtsp::Headers common{{"X-GS-Version","14.2"},{"Host",target.substr(8)},{"x-nv-sessionid",sessionId}};
@@ -315,7 +316,7 @@ bool conflict(const cJSON* root) {
     return field(status,"statusCode")==11||std::strstr(str(status,"statusDescription"),"SESSION_LIMIT")!=nullptr;
 }
 // Shared by run() and resume() once the seat exists: poll until ready, RTSP/stream, release.
-Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result);
+Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result,unsigned endpointPolls=0);
 }
 const char* hdrRequestName(HdrRequest shape) noexcept {
     return shape==HdrRequest::capabilities?"capabilities":"upstream";
@@ -515,8 +516,46 @@ Result resume(const Environment& env,const char* controlBase,const char* jwt,con
     char control[512];std::snprintf(control,sizeof(control),"%s",controlBase);
     return attach(env,control,control,sessionId,jwt,device,target,result);
 }
+Result resume(const Environment& env,const char* controlBase,const char* keyboardLayout,const char* jwt,const char* device,const char* sessionId,const Game& game,const ProbeTarget& target) {
+    Result result;
+    const int appId=std::atoi(game.id);
+    if(!env.request||!controlBase||!*controlBase||!sessionId||!safeId(sessionId)||appId<=0) {
+        std::snprintf(result.reason,sizeof(result.reason),"the resumed classic session has no usable seat");
+        std::snprintf(result.message,sizeof(result.message),"not resumed: missing endpoint, session or game");
+        note(env,"CLASSIC-PROBE result %s",result.message);return result;
+    }
+    note(env,"CLASSIC-PROBE resume target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC (existing seat, RESUME with the create body)",
+         target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit,appId);
+    result.allocated=true;result.hdrRequested=target.hdr;result.hdrShape=target.hdr?HdrRequest::capabilities:HdrRequest::upstream;
+    char control[512];std::snprintf(control,sizeof(control),"%s",controlBase);
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session/%s",control,sessionId);
+    {
+        // The seat as the killed client left it (before RESUME): does it still offer RTSPS?
+        const auto r=env.request(env.context,"GET",url,nullptr,jwt,device);
+        Json root(r);const auto* session=obj(root.p,"session");
+        note(env,"CLASSIC-PROBE resume before http=%ld status=%d%s",r.status,field(session,"status"),r.error?" transport-error":"");
+        if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
+    }
+    {
+        // RESUME (action 2) with the full native create body: a thin body turned the seat's
+        // connectionInfo into WebRTC signaling (usage 14 / protocol 5, /nvst/) with no RTSPS.
+        char subSession[37];if(!newUuid(subSession)){std::snprintf(result.reason,sizeof(result.reason),"no entropy for the resume identity");std::snprintf(result.message,sizeof(result.message),"not resumed: no entropy");note(env,"CLASSIC-PROBE result %s",result.message);result.allocated=false;return result;}
+        ProbeTarget sent=target;if(target.hdr)sent.hdrRequest=HdrRequest::capabilities;
+        auto* body=cJSON_Parse(createBody(sent,appId,game.title,game.owned,device,subSession).c_str());
+        if(body){cJSON_AddNumberToObject(body,"action",2);cJSON_AddStringToObject(body,"data","RESUME");cJSON_AddNullToObject(body,"metaData");cJSON_AddNullToObject(body,"adUpdates");}
+        char* encoded=body?cJSON_PrintUnformatted(body):nullptr;cJSON_Delete(body);
+        char putUrl[768];std::snprintf(putUrl,sizeof(putUrl),"%s?keyboardLayout=%s&languageCode=en_US",url,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
+        const auto r=encoded?env.request(env.context,"PUT",putUrl,encoded,jwt,device):Response{};
+        if(encoded)cJSON_free(encoded);
+        Json root(r);const auto* status=obj(root.p,"requestStatus");
+        note(env,"CLASSIC-PROBE resume put http=%ld statusCode=%d statusDescription=%.64s%s",r.status,field(status,"statusCode"),str(status,"statusDescription"),r.error?" transport-error":"");
+        if(const auto* session=obj(root.p,"session");cJSON_IsObject(session))describeTo(session,env.note,env.noteContext);
+    }
+    result.status=-1;result.rtsps[0]=0; // read the seat afresh after RESUME
+    return attach(env,control,control,sessionId,jwt,device,target,result,20);
+}
 namespace {
-Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result) {
+Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result,unsigned endpointPolls) {
     auto done=[&]{note(env,"CLASSIC-PROBE result %s",result.message);return result;};
 #define FINISH(...) do{std::snprintf(result.message,sizeof(result.message),__VA_ARGS__);return done();}while(0)
     // Release on the learned control origin first, then the allocation origin.
@@ -555,6 +594,18 @@ Result attach(const Environment& env,const char* control,const char* allocationB
             describeTo(session,env.note,env.noteContext);lastStatus=result.status;
             if(target.hdr&&(result.status==2||result.status==3)){hdrEcho(env,session,"ready",result.hdrShape);result.hdrEcho=seatHdr(session);}
         }
+    }
+    // Resume: a seat can report ready before it offers an RTSPS endpoint again (live, the first poll
+    // after RESUME listed only a usage 14 / protocol 5 entry). Keep polling a bounded while for one.
+    for(unsigned poll=0;poll<endpointPolls&&!cancelled&&(result.status==2||result.status==3)&&!*result.rtsps;++poll) {
+        if(env.sleep)env.sleep(env.sleepContext,env.pollIntervalMs);
+        if(env.cancelled&&env.cancelled(env.cancelContext)){cancelled=result.userQuit=true;note(env,"CLASSIC-PROBE cancelled by the user while waiting for the RTSPS endpoint (poll %u)",poll);break;}
+        char pollUrl[768];std::snprintf(pollUrl,sizeof(pollUrl),"%sv2/session/%s",control,sessionId);
+        const auto r=env.request(env.context,"GET",pollUrl,nullptr,jwt,device);
+        Json root(r);const auto* session=obj(root.p,"session");
+        if(r.error||r.status<200||r.status>=300||!cJSON_IsObject(session)){note(env,"CLASSIC-PROBE endpoint poll http=%ld%s",r.status,r.error?" transport-error":"");if(r.status==404)break;continue;}
+        capture(session,result);
+        if(*result.rtsps||poll%5==4){note(env,"CLASSIC-PROBE endpoint poll %u status=%d rtsps=%d",poll,result.status,*result.rtsps?1:0);describeTo(session,env.note,env.noteContext);}
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
     if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);

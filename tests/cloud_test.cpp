@@ -315,7 +315,6 @@ static std::string classicSeat(int status=4) {
  char* encoded=cJSON_PrintUnformatted(root);std::string seat=encoded;cJSON_free(encoded);cJSON_Delete(root);return seat;
 }
 static void classicRecoveryTests() {
- const cJSON* (*item)(const cJSON*,const char*)=[](const cJSON* j,const char* k)->const cJSON*{return cJSON_GetObjectItemCaseSensitive(j,k);};
  // Only a retained classic record with the same ID makes a native seat resumable; anything else keeps the refusal.
  for(int kind:{0,1,2,3}) {
   Mock mock;const auto seat=classicSeat(),listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();
@@ -324,21 +323,10 @@ static void classicRecoveryTests() {
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},2,kind?&saved:nullptr)==(kind==1?RecoveryResult::pending:RecoveryResult::failed));
   assert(mock.posts==0&&mock.deletes==0);
   if(kind!=1){assert(mock.puts==0&&std::strstr(client.view().message,"unsupported transport")&&!client.session().classic);assert(client.stop("fixture-jwt","fixture-device"));continue;}
-  assert(mock.puts==1&&client.session().classic&&client.session().recovered&&!client.session().signalingReconnect);
+  // Cloud sends no RESUME for a classic seat: classic::resume sends it with the full native create body.
+  assert(mock.puts==0&&client.session().classic&&client.session().recovered&&!client.session().signalingReconnect);
   assert(client.session().settings==saved.settings&&client.session().audioChannels==2&&client.view().state==CloudState::queued);
-  assert(!std::strcmp(client.controlBase(),"https://203.0.113.50/")&&mock.urls.back().starts_with("https://203.0.113.50/v2/session/fixture-id?keyboardLayout="));
-  // RESUME with the native fields of classic::createBody, never the browser/WebRTC ones.
-  auto* root=cJSON_Parse(mock.putBody.c_str());assert(root);const auto* data=item(root,"sessionRequestData");
-  assert(item(root,"action")->valueint==2&&!std::strcmp(item(root,"data")->valuestring,"RESUME"));
-  assert(!std::strcmp(item(data,"clientPlatformName")->valuestring,"Windows")&&!std::strcmp(item(data,"streamerVersion")->valuestring,"14"));
-  assert(cJSON_IsTrue(item(data,"secureRTSPSupported"))&&!std::strcmp(item(data,"sdkVersion")->valuestring,"2.0")&&cJSON_IsTrue(item(data,"useOps")));
-  assert(!std::strcmp(item(data,"clientIdentification")->valuestring,"GFN-PC")&&!std::strcmp(item(data,"clientVersion")->valuestring,"30.0")&&!std::strcmp(item(data,"deviceHashId")->valuestring,"fixture-device"));
-  assert(item(data,"enhancedStreamMode")->valueint==0&&item(data,"remoteControllersBitmap")->valueint==0&&item(data,"sdrHdrMode")->valueint==1&&item(data,"appId")->valueint==42);
-  assert(item(data,"appLaunchMode")->valueint==1&&!item(data,"requestedAudioFormat"));
-  const cJSON* entry;unsigned entries=0;
-  cJSON_ArrayForEach(entry,item(data,"metaData")){++entries;assert(std::strcmp(item(entry,"key")->valuestring,"GSStreamerType"));if(!std::strcmp(item(entry,"key")->valuestring,"surroundAudioInfo"))assert(!std::strcmp(item(entry,"value")->valuestring,"2"));}
-  assert(entries==3&&mock.putBody.find("WebRTC")==std::string::npos&&mock.putBody.find("browser")==std::string::npos);
-  cJSON_Delete(root);
+  assert(!std::strcmp(client.controlBase(),"https://203.0.113.50/"));
   // tick() never polls a classic seat (the classic engine does); launches stay blocked by the session.
   const auto requests=mock.urls.size();client.tick("fixture-jwt","fixture-device",100);client.launch("fixture-jwt","fixture-device",100);
   assert(mock.urls.size()==requests&&client.view().state==CloudState::queued&&mock.posts==0);
@@ -351,8 +339,7 @@ static void classicRecoveryTests() {
   Mock mock;const auto seat=classicSeat(2),listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();
   Session saved;std::strcpy(saved.id,"fixture-id");saved.settings=settingsFor(StreamProfile::native_4k120);saved.classic=true;
   Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
-  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},2,&saved)==RecoveryResult::pending&&mock.puts==1);
-  assert(mock.putBody.find("\"sdrHdrMode\":0")!=std::string::npos);
+  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},2,&saved)==RecoveryResult::pending&&mock.puts==0);
   client.classicEnded(false);
   assert(*client.session().id&&client.session().classic&&client.recoveryRequired()&&client.view().state==CloudState::failed&&std::strstr(client.view().message,"not released"));
   assert(client.stop("fixture-jwt","fixture-device")&&mock.deleteUrl=="https://203.0.113.50/v2/session/fixture-id"&&!client.session().classic);
@@ -360,15 +347,12 @@ static void classicRecoveryTests() {
   client.classicEnded(true);assert(client.view().state==CloudState::catalog);
  }
  for(unsigned channels:{6u,8u}) {
-  // Surround: createBody's requestedAudioFormat and channel count.
+  // Surround: the recorded channel count is kept for classic::resume (its RESUME carries createBody's audio format).
   Mock mock;const auto seat=classicSeat(),listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();
   Session saved;std::strcpy(saved.id,"fixture-id");saved.settings=settingsFor(StreamProfile::native_4k120);saved.audioChannels=channels;saved.classic=true;
   Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
-  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},channels,&saved)==RecoveryResult::pending&&client.session().audioChannels==channels);
-  auto* root=cJSON_Parse(mock.putBody.c_str());const auto* data=item(root,"sessionRequestData");
-  assert(item(data,"requestedAudioFormat")->valueint==(channels==8?3:2));
-  const cJSON* entry;bool found=false;cJSON_ArrayForEach(entry,item(data,"metaData"))if(!std::strcmp(item(entry,"key")->valuestring,"surroundAudioInfo"))found=std::stoul(item(entry,"value")->valuestring)==channels;
-  assert(found);cJSON_Delete(root);assert(client.stop("fixture-jwt","fixture-device"));
+  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{},channels,&saved)==RecoveryResult::pending&&client.session().audioChannels==channels&&mock.puts==0);
+  assert(client.stop("fixture-jwt","fixture-device"));
  }
  for(int status:{1,6}) {
   // Queued or still setting up: nothing to resume yet, the classic engine polls it.

@@ -164,8 +164,8 @@ large `SO_RCVBUF` (upstream 8 MiB, `nvst:233`).
 RTSP `TEARDOWN`, close sockets, then CloudMatch `DELETE /v2/session/{id}` as today. Resume
 (`PUT action 2 RESUME`) must replay the native request fields (`cm:1920-1980`): clientPlatformName,
 streamerVersion, secureRTSPSupported. **Implemented (section 8, "Resume after a restart")**:
-`Cloud::recover` has a native variant of the RESUME body for seats recorded as classic in
-`session.bin`, and `classic::resume` streams the existing seat without a create. Not tested live yet.
+`Cloud::recover` accepts seats recorded as classic in
+`session.bin`, and `classic::resume` sends the RESUME with the full native create body and streams the existing seat without a create. Works live.
 
 ## 3. Effort and order
 
@@ -177,7 +177,7 @@ streamerVersion, secureRTSPSupported. **Implemented (section 8, "Resume after a 
 | 4 | SRTP-GCM decrypt, NV packet + assembler, feed `Media`, SRTCP RR — **implemented** | ~1,200 | host vectors + live picture |
 | 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; DTLS-SRTP Opus audio, gamepad/keyboard/mouse input, rumble, quit — **implemented (level 4, section 7)** | ~700 | live: playable |
 | 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS, Cauchy Reed-Solomon FEC repair, NACK v2 (`0x0317`, section 10) — **implemented** | ~900 | live: loss resilience |
-| 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume after a restart (session.bin version 2, native RESUME, `classic::resume`) — **implemented, host-tested, live test pending** | ~300 | host + live |
+| 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume after a restart (session.bin version 2, native RESUME, `classic::resume`) — **implemented, works live** | ~300 | host + live |
 
 Total ≈ 4.5k lines of C++; roughly 3–5 weeks of focused work with live access. Steps 3–4 are
 the go/no-go: if video packets arrive and decrypt, the rest is engineering.
@@ -642,7 +642,10 @@ Lines to check in a live session:
 
 ### Resume after a restart
 
-**Status: implemented and host-tested; live test pending.**
+**Status: works live** (2026-12-07, Indiana Jones and the Great Circle, 3840x2160@120 HEVC Main10 HDR):
+the app was closed with PS → Close application during a classic stream, relaunched, and resumed the
+same seat; RTSP OPTIONS/DESCRIBE/ANNOUNCE/PLAY answered 200, HDR10 was on screen at 5 s with
+`lostFrames=0`.
 
 * **Record**: `session.bin` is now record version 2 (1228 bytes: the version 1 layout, a classic
   flag at offset 1220, the FNV-1a checksum at 1224). Version 1 records (1224 bytes) still load,
@@ -654,14 +657,18 @@ Lines to check in a live session:
 * **Recovery**: on the next start (or the next launch that meets the seat), `Cloud::recover`
   accepts a native seat (secureRTSPSupported, streamerVersion 14, no `GSStreamerType=WebRTC`)
   only when the record says classic and its session ID matches; any other native seat keeps the
-  "unsupported transport" / "older OpenNOW version" refusal. The RESUME `PUT` (seat status 2–5)
-  carries `classic::createBody`'s identity: clientPlatformName `Windows`, streamerVersion `"14"`,
-  secureRTSPSupported true, sdkVersion `2.0`, clientIdentification `GFN-PC`, clientVersion `30.0`,
-  useOps true, enhancedStreamMode 0, remoteControllersBitmap 0, metaData without `GSStreamerType`
-  (surround: `requestedAudioFormat` 2/3). The recorded profile is kept as is (no accepted-profile
-  check: the create echo is not a reliable HDR answer).
+  "unsupported transport" / "older OpenNOW version" refusal. Cloud sends no RESUME for it. The
+  recorded profile is kept as is (no accepted-profile check: the create echo is not a reliable HDR
+  answer).
+* **RESUME**: `classic::resume` logs the seat as the killed client left it
+  (`CLASSIC-PROBE resume before ...`), then sends the RESUME `PUT` (action 2) with the **full**
+  `classic::createBody` (`CLASSIC-PROBE resume put http=.. statusCode=..`). A first build sent only
+  the native identity fields: CloudMatch accepted it, but the ready seat then listed only a usage 14 /
+  appLevelProtocol 5 entry (WebRTC signaling, `/nvst/` on 443) and no RTSPS endpoint, so the stream
+  could not start. With the full body the seat keeps its appLevelProtocol 6 `rtsps://…:322` entries.
+  If a ready seat still lists no RTSPS endpoint, up to 20 more polls wait for one.
 * **Stream**: `Cloud::tick` never polls the classic seat; the launcher hands it to
-  `classic::resume` (no create; polls the control origin until status 2/3, then the same
+  `classic::resume` (no create; RESUME, polls the control origin until status 2/3, then the same
   RTSP/stream path and release as `classic::run`). The engine is forced to Classic for it: no SDR
   retry (it would allocate a new seat) and no WebRTC fallback. Released: Cloud forgets the seat
   (`Cloud::classicEnded(true)`) and the record goes. Still held: the seat stays in Cloud as a
@@ -676,10 +683,9 @@ Lines to check in a live session:
 * RTT is measured from STUN answers for the NACK timing (`CLASSIC-NACK` lines) but not shown on the overlay (`n/a`).
 * Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
   client is stereo only, so the server's surround packet layout on classic is unverified.
-* Classic resume after a restart (see "Resume after a restart") is host-tested only: whether a
-  resumed seat accepts a fresh RTSP handshake (OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY on a seat
-  that already streamed to another client instance) and which native RESUME fields CloudMatch
-  really needs are unverified live. A failed resume releases the seat (no WebRTC fallback).
+* A failed classic resume releases the seat (no WebRTC fallback). Closing the app from OpenNOW's
+  own quit (Options + touchpad, or Circle on the home screen) releases the seat as before; only a
+  kill or PS → Close application leaves it to resume.
 * No client-side Ultimate check: a refused CloudMatch request costs one round trip before
   the WebRTC fallback.
 
