@@ -902,33 +902,34 @@ DraftStatus draftStatus(const Model& m) {
 }
 void draftCard(Canvas& c, const Model& m) {
     const StreamSettings& d=m.draft;
-    const float x=119, y=508, w=314, h=392, ix=x+22, iw=w-44;
+    // Below the last sidebar entry (168 + i*58, highlight 27 above and below), down to the panel's inner edge.
+    const float x=119, y=168+(settingsPanes-1)*58.0f+27+14, w=314, h=900-y, ix=x+22, iw=w-44;
     c.roundRect(x,y,w,h,26,face,10);
     c.roundRectStroke(x,y,w,h,26,1,face,seamAlpha);
     char text[96];
     float at=y+30;
     const bool input=m.pane==SettingsPane::controller;
-    eyebrow(c,ix,at,input?"Next stream":"Requested",accent,13);at+=30;
+    eyebrow(c,ix,at,input?"Next stream":"Requested",accent,13);at+=26;
     if(input) {
         std::snprintf(text,sizeof(text),"Dead zones L %d%% \xC2\xB7 R %d%%",d.controller_left_deadzone,d.controller_right_deadzone);
-        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=26;
+        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=24;
         std::snprintf(text,sizeof(text),"Vibration %d%%",d.vibration_intensity);
-        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=26;
+        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=24;
         std::snprintf(text,sizeof(text),"Mouse speed %d%%",d.mouse_sensitivity);
-        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=26;
+        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=24;
         fitted(c,Face::mono,15,ix,at,d.persist_game_settings?"Keep game settings":"Fresh game settings",iw,face);at+=22;
-        rule(c,ix,at,iw);at+=26;
+        rule(c,ix,at,iw);at+=22;
         eyebrow(c,ix,at,"Applies to",muted,13);at+=14;
         at+=drawWrapped(c,Face::semibold,14,ix,at,22,"Every controller on this PS5, from the next stream",iw,2,muted)*22.0f+12;
     } else {
         std::snprintf(text,sizeof(text),"%d\xC3\x97%d \xC2\xB7 %d FPS",d.width,d.height,d.fps);
-        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=26;
+        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=24;
         std::snprintf(text,sizeof(text),"%s \xC2\xB7 %s \xC2\xB7 %d Mb/s",d.tenBit()?"HEVC":"H.264",d.hdr()?"HDR":"SDR",d.bitrate_kbps/1000);
-        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=26;
-        fitted(c,Face::mono,15,ix,at,d.hardware()?"Hardware decoding":"Software decoding",iw,face);at+=26;
+        fitted(c,Face::mono,15,ix,at,text,iw,face);at+=24;
+        fitted(c,Face::mono,15,ix,at,d.hardware()?"Hardware decoding":"Software decoding",iw,face);at+=24;
         std::snprintf(text,sizeof(text),"%s audio",d.audio_mode==audio::Mode::automatic?"Auto":d.audio_mode==audio::Mode::stereo?"Stereo":audio::modeLabel(d.audio_mode));
         fitted(c,Face::mono,15,ix,at,text,iw,face);at+=22;
-        rule(c,ix,at,iw);at+=26;
+        rule(c,ix,at,iw);at+=22;
         eyebrow(c,ix,at,"This PS5 output",muted,13);at+=14;
         at+=drawWrapped(c,Face::mono,14,ix,at,22,outputLabel(m),iw,2,muted)*22.0f+12;
     }
