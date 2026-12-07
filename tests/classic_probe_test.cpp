@@ -251,5 +251,51 @@ int main() {
         assert(logged(m,"CLASSIC-HDR echo ready shape=capabilities")&&result.hdrEcho==1);
         for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos);
     }
-    std::puts("classic probe: native body, HDR request shapes and echo, grant logging, seat release, conflicts and refusals passed");
+    // Seat recorded for resume once ready, before RTSP; never when the seat never got ready.
+    {
+        Mock m;m.polls={readySeat};auto env=environment(m);std::vector<std::string> recorded;
+        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
+        assert(classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).released);
+        assert(recorded.size()==1&&recorded[0]=="seat-secret-id");
+        Mock never;never.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1}})"};env=environment(never);recorded.clear();
+        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
+        assert(!classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).ready&&recorded.empty());
+    }
+    // Resume an existing classic seat: no create, paused then ready on the control origin, the same release.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":4}})",readySeat};
+        auto env=environment(m);std::vector<std::string> recorded;
+        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
+        classic::ProbeTarget target;target.hdr=false;
+        const auto result=classic::resume(env,"https://203.0.113.50/","jwt","device","seat-secret-id",target);
+        assert(result.allocated&&result.ready&&result.released&&!result.seatHeld()&&!result.conflict&&m.createIndex==0);
+        assert(m.calls.size()==3&&m.calls[0]=="GET https://203.0.113.50/v2/session/seat-secret-id"&&m.calls[1]==m.calls[0]);
+        assert(m.calls[2]=="DELETE https://203.0.113.50/v2/session/seat-secret-id"&&recorded.size()==1);
+        assert(result.width==3840&&result.height==2160&&result.fps==120&&!std::strcmp(result.codec,"H265"));
+        assert(logged(m,"CLASSIC-PROBE resume target=3840x2160@120")&&logged(m,"existing seat, no create")&&logged(m,"CLASSIC-PROBE result granted"));
+        for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos);
+    }
+    // Resumed seat whose DELETE fails: one attempt (no separate allocation origin), the seat is reported held.
+    {
+        Mock m;m.polls={readySeat};m.deleteStatus=503;
+        const auto result=classic::resume(environment(m),"https://203.0.113.50/","jwt","device","seat-secret-id",classic::ProbeTarget{});
+        unsigned deletes=0;for(const auto& call:m.calls)if(call.rfind("DELETE",0)==0)++deletes;
+        assert(result.ready&&!result.released&&result.seatHeld()&&deletes==1);
+    }
+    // The seat ended meanwhile (404) or the user quit while it resumed: not ready, released.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":7}})"};
+        auto result=classic::resume(environment(m),"https://203.0.113.50/","jwt","device","seat-secret-id",classic::ProbeTarget{});
+        assert(!result.ready&&result.released&&m.pollIndex==1&&std::strstr(result.reason,"did not become ready"));
+        Mock quit;quit.polls={readySeat};auto env=environment(quit);env.cancelled=[](void*){return true;};
+        result=classic::resume(env,"https://203.0.113.50/","jwt","device","seat-secret-id",classic::ProbeTarget{});
+        assert(result.userQuit&&!result.ready&&result.released&&quit.pollIndex==0);
+    }
+    // No usable seat: nothing is called, nothing is held.
+    for(const char* bad:{"","bad/id","seat?x"}) {
+        Mock m;const auto result=classic::resume(environment(m),"https://203.0.113.50/","jwt","device",bad,classic::ProbeTarget{});
+        assert(!result.allocated&&!result.seatHeld()&&m.calls.empty()&&*result.reason);
+    }
+    {Mock m;assert(!classic::resume(environment(m),"","jwt","device","seat-secret-id",classic::ProbeTarget{}).allocated&&m.calls.empty());}
+    std::puts("classic probe: native body, HDR request shapes and echo, grant logging, seat release, resume, conflicts and refusals passed");
 }

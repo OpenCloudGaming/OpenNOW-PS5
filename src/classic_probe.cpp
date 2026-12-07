@@ -314,6 +314,8 @@ bool conflict(const cJSON* root) {
     const auto* status=obj(root,"requestStatus");
     return field(status,"statusCode")==11||std::strstr(str(status,"statusDescription"),"SESSION_LIMIT")!=nullptr;
 }
+// Shared by run() and resume() once the seat exists: poll until ready, RTSP/stream, release.
+Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result);
 }
 const char* hdrRequestName(HdrRequest shape) noexcept {
     return shape==HdrRequest::capabilities?"capabilities":"upstream";
@@ -454,17 +456,6 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
          game.catalogFeatures,game.catalogHdr,*game.catalogHdrKey?" key=":"",game.catalogHdrKey,target.hdr?1:0);
     char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
     char sessionId[128]{},control[512];std::snprintf(control,sizeof(control),"%s",allocationBase);
-    // Release on the learned control origin first, then the allocation origin.
-    auto release=[&]{
-        for(const char* base:{static_cast<const char*>(control),allocationBase}) {
-            char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
-            const auto r=env.request(env.context,"DELETE",deleteUrl,nullptr,jwt,device);
-            note(env,"CLASSIC-PROBE release http=%ld%s",r.status,r.error?" transport-error":"");
-            if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410))return true;
-            if(base==allocationBase||!std::strcmp(control,allocationBase))break;
-        }
-        return false;
-    };
     // HDR (docs/CLASSIC_STREAMER.md section 9): one request with the capabilities shape, and the
     // first seat is kept whatever its create answer says. Live, CloudMatch answers sdrHdrMode 0 at
     // create while the seat streams HDR10 once the ANNOUNCE asks for it: the echo is logged only.
@@ -507,6 +498,38 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     }
     result.hdrShape=sent.hdrRequest;
     result.allocated=true;
+    return attach(env,control,allocationBase,sessionId,jwt,device,target,result);
+#undef FINISH
+}
+Result resume(const Environment& env,const char* controlBase,const char* jwt,const char* device,const char* sessionId,const ProbeTarget& target) {
+    Result result;
+    if(!env.request||!controlBase||!*controlBase||!sessionId||!safeId(sessionId)) {
+        std::snprintf(result.reason,sizeof(result.reason),"the resumed classic session has no usable seat");
+        std::snprintf(result.message,sizeof(result.message),"not resumed: missing endpoint or session");
+        note(env,"CLASSIC-PROBE result %s",result.message);return result;
+    }
+    note(env,"CLASSIC-PROBE resume target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d identity=NATIVE/NVIDIA-CLASSIC (existing seat, no create)",
+         target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit);
+    // The seat exists: no create, release it at the end as run() does (control origin only).
+    result.allocated=true;result.hdrRequested=target.hdr;result.hdrShape=target.hdr?HdrRequest::capabilities:HdrRequest::upstream;
+    char control[512];std::snprintf(control,sizeof(control),"%s",controlBase);
+    return attach(env,control,control,sessionId,jwt,device,target,result);
+}
+namespace {
+Result attach(const Environment& env,const char* control,const char* allocationBase,const char* sessionId,const char* jwt,const char* device,const ProbeTarget& target,Result& result) {
+    auto done=[&]{note(env,"CLASSIC-PROBE result %s",result.message);return result;};
+#define FINISH(...) do{std::snprintf(result.message,sizeof(result.message),__VA_ARGS__);return done();}while(0)
+    // Release on the learned control origin first, then the allocation origin.
+    auto release=[&]{
+        for(const char* base:{control,allocationBase}) {
+            char deleteUrl[768];std::snprintf(deleteUrl,sizeof(deleteUrl),"%sv2/session/%s",base,sessionId);
+            const auto r=env.request(env.context,"DELETE",deleteUrl,nullptr,jwt,device);
+            note(env,"CLASSIC-PROBE release http=%ld%s",r.status,r.error?" transport-error":"");
+            if(!r.error&&((r.status>=200&&r.status<300)||r.status==404||r.status==410))return true;
+            if(base==allocationBase||!std::strcmp(control,allocationBase))break;
+        }
+        return false;
+    };
     int lastStatus=result.status;
     bool cancelled=false;
     for(unsigned poll=0;poll<env.maxPolls&&result.status!=2&&result.status!=3&&result.status!=7;++poll) {
@@ -535,6 +558,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
     if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
+    if(result.ready&&env.seatReady)env.seatReady(env.seatContext,sessionId);
     if(result.ready&&env.stage){SeatProgress connecting;connecting.stage=Stage::connecting;env.stage(env.progressContext,connecting);}
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.
@@ -547,5 +571,6 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
                   result.width,result.height,result.fps,*result.codec?result.codec:"?",result.bitDepth,result.hdr,result.status,
                   result.rtspOptions,result.rtspDescribe,result.released?1:0);
 #undef FINISH
+}
 }
 }

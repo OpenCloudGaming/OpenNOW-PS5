@@ -69,9 +69,9 @@ already `rtsps://` (`cm:2386-2420`). Media/bundle peer: `usage 2|17` (`cm:2436`)
 RTSPS port 322 (`rtsp:2112`).
 
 PS5: **done (probe)** — `src/classic_probe.cpp` `createBody()` reproduces the body,
-`Http::requestNative` (`src/http.cpp:146`) the headers. Polling, resume and session.bin
-retention for a real classic session will extend `Cloud` (`src/cloud.cpp:551`,
-`parseSession` `src/cloud.cpp:755`) with a transport flag (~150 lines).
+`Http::requestNative` (`src/http.cpp:146`) the headers. Polling stays in `classic::run` /
+`classic::resume`; session.bin retention and resume use a `Session::classic` flag in `Cloud`
+(section 8, "Resume after a restart").
 
 ### 2.2 RTSP over WebSocket handshake (`rtsp:1192-1518`)
 
@@ -163,8 +163,9 @@ large `SO_RCVBUF` (upstream 8 MiB, `nvst:233`).
 
 RTSP `TEARDOWN`, close sockets, then CloudMatch `DELETE /v2/session/{id}` as today. Resume
 (`PUT action 2 RESUME`) must replay the native request fields (`cm:1920-1980`): clientPlatformName,
-streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a native variant.
-~80 lines.
+streamerVersion, secureRTSPSupported. **Implemented (section 8, "Resume after a restart")**:
+`Cloud::recover` has a native variant of the RESUME body for seats recorded as classic in
+`session.bin`, and `classic::resume` streams the existing seat without a create. Not tested live yet.
 
 ## 3. Effort and order
 
@@ -176,7 +177,7 @@ streamerVersion, secureRTSPSupported — `src/cloud.cpp` resume builder needs a 
 | 4 | SRTP-GCM decrypt, NV packet + assembler, feed `Media`, SRTCP RR — **implemented** | ~1,200 | host vectors + live picture |
 | 5 | Bundle ICE/DTLS/SCTP and data channels, control keepalive — **implemented (own DTLS + minimal SCTP)**; DTLS-SRTP Opus audio, gamepad/keyboard/mouse input, rumble, quit — **implemented (level 4, section 7)** | ~700 | live: playable |
 | 6 | RFI/IDR recovery, receiver reports, frame ACKs, QoS, Cauchy Reed-Solomon FEC repair, NACK v2 (`0x0317`, section 10) — **implemented** | ~900 | live: loss resilience |
-| 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume / session.bin not yet | ~300 | host + live |
+| 7 | Settings UI (engine), WebRTC fallback, error mapping, log hygiene — **implemented (section 8)**; resume after a restart (session.bin version 2, native RESUME, `classic::resume`) — **implemented, host-tested, live test pending** | ~300 | host + live |
 
 Total ≈ 4.5k lines of C++; roughly 3–5 weeks of focused work with live access. Steps 3–4 are
 the go/no-go: if video packets arrive and decrypt, the rest is engineering.
@@ -639,6 +640,33 @@ Lines to check in a live session:
   `CLASSIC-PROBE result ...`, then `CLASSIC-STREAM session ended by the user` /
   `CLASSIC-STREAM session ended: <reason>` / `CLASSIC-STREAM fallback to WebRTC: <reason>`.
 
+### Resume after a restart
+
+**Status: implemented and host-tested; live test pending.**
+
+* **Record**: `session.bin` is now record version 2 (1228 bytes: the version 1 layout, a classic
+  flag at offset 1220, the FNV-1a checksum at 1224). Version 1 records (1224 bytes) still load,
+  as WebRTC sessions; WebRTC sessions are written as version 2 with the flag 0.
+* **When**: a playable classic launch writes the record once the seat is ready, before RTSP
+  (`CLASSIC-STREAM seat recorded for resume (error 0)`). When the run ends and the seat was
+  released (DELETE answered), the record is removed. A crash or kill therefore leaves the seat
+  and its record; a seat whose DELETE failed also keeps its record.
+* **Recovery**: on the next start (or the next launch that meets the seat), `Cloud::recover`
+  accepts a native seat (secureRTSPSupported, streamerVersion 14, no `GSStreamerType=WebRTC`)
+  only when the record says classic and its session ID matches; any other native seat keeps the
+  "unsupported transport" / "older OpenNOW version" refusal. The RESUME `PUT` (seat status 2–5)
+  carries `classic::createBody`'s identity: clientPlatformName `Windows`, streamerVersion `"14"`,
+  secureRTSPSupported true, sdkVersion `2.0`, clientIdentification `GFN-PC`, clientVersion `30.0`,
+  useOps true, enhancedStreamMode 0, remoteControllersBitmap 0, metaData without `GSStreamerType`
+  (surround: `requestedAudioFormat` 2/3). The recorded profile is kept as is (no accepted-profile
+  check: the create echo is not a reliable HDR answer).
+* **Stream**: `Cloud::tick` never polls the classic seat; the launcher hands it to
+  `classic::resume` (no create; polls the control origin until status 2/3, then the same
+  RTSP/stream path and release as `classic::run`). The engine is forced to Classic for it: no SDR
+  retry (it would allocate a new seat) and no WebRTC fallback. Released: Cloud forgets the seat
+  (`Cloud::classicEnded(true)`) and the record goes. Still held: the seat stays in Cloud as a
+  failed launch with its record (Stop deletes it; retry runs the recovery again).
+
 ### Known limits
 
 * HDR on classic works live (section 9); HDR static metadata (SEI) is logged but not forwarded to the PS5 scanout.
@@ -648,8 +676,10 @@ Lines to check in a live session:
 * RTT is measured from STUN answers for the NACK timing (`CLASSIC-NACK` lines) but not shown on the overlay (`n/a`).
 * Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
   client is stereo only, so the server's surround packet layout on classic is unverified.
-* No classic resume: a classic seat is always released at the end (no `session.bin` entry),
-  so a crash leaves a seat for the existing recovery to stop.
+* Classic resume after a restart (see "Resume after a restart") is host-tested only: whether a
+  resumed seat accepts a fresh RTSP handshake (OPTIONS/DESCRIBE/SETUP/ANNOUNCE/PLAY on a seat
+  that already streamed to another client instance) and which native RESUME fields CloudMatch
+  really needs are unverified live. A failed resume releases the seat (no WebRTC fallback).
 * No client-side Ultimate check: a refused CloudMatch request costs one round trip before
   the WebRTC fallback.
 

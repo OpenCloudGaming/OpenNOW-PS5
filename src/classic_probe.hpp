@@ -118,6 +118,9 @@ struct Environment {
     // Optional, same context as progress: the launch stage, on each seat poll that is not ready
     // and once when the seat is ready (connecting: RTSP, ICE, DTLS, PLAY until the first picture).
     void (*stage)(void*,const SeatProgress&)=nullptr;
+    // Optional: once the seat is ready, before RTSP (the launcher records it in session.bin, so a
+    // crash or kill leaves a resumable seat). The session ID is never logged.
+    void (*seatReady)(void*,const char* sessionId)=nullptr;void* seatContext=nullptr;
     // Debug builds (OPENNOW_CLASSIC_DEBUG): the DESCRIBE attribute dump and per-packet traces.
     bool verbose=false;
 };
@@ -126,4 +129,8 @@ struct Environment {
 void describe(const cJSON* session,const Note note,void* context);
 Result run(const Environment& env,const char* allocationBase,const char* keyboardLayout,
            const char* jwt,const char* device,const Game& game,const ProbeTarget& target);
+// An existing classic seat (recovered after an app restart, RESUME already sent by Cloud::recover):
+// no create, poll it on controlBase until ready, then the same RTSP/stream path and release as run().
+Result resume(const Environment& env,const char* controlBase,const char* jwt,const char* device,
+              const char* sessionId,const ProbeTarget& target);
 }
