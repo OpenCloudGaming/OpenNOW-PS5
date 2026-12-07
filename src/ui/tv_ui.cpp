@@ -1660,11 +1660,14 @@ LaunchCopy launchCopy(const CloudView& cv,bool connecting) noexcept {
     const bool waiting=queued&&!queue&&cv.setupStep==1;
     LaunchCopy copy;
     copy.active=connecting?3:queue||waiting?1:queued?2:0;
-    copy.head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":waiting?"Waiting for a rig":setup?"Preparing your game":queued?"Almost ready":"Starting your session";
+    copy.head=connecting?"Connecting stream":queue?"You\xE2\x80\x99re in line":waiting?"Waiting for a rig":setup?"Preparing your game":queued?"Almost ready":
+        cv.resuming?"Resuming your session":"Starting your session";
     copy.text=connecting?"Your cloud rig is ready. The picture appears as soon as the first video frame arrives.":
         queue?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself, so you can put the controller down.":
         waiting?"NVIDIA is finding a cloud rig for your session. This screen moves on by itself.":
-        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":"Asking NVIDIA for a cloud session. This usually takes a few seconds.";
+        queued?"NVIDIA is getting the server ready. This screen moves on by itself.":
+        cv.resuming?"OpenNOW was closed while your cloud session was still running. Looking it up to reconnect you, this usually takes a few seconds.":
+        "Asking NVIDIA for a cloud session. This usually takes a few seconds.";
     return copy;
 }
 namespace {
@@ -1677,8 +1680,8 @@ void progress(Canvas& c, const Model& m) {
     pageLayer(c,m);
     if(game)gameHeader(c,*game);
     const Color tone=queue?yellow:accent;
-    statusPill(c,1800,93,connecting?"CONNECTING":queue?"IN QUEUE":queued?"PREPARING":"STARTING",tone);
-    eyebrow(c,120,223,connecting?"Connecting your stream":"Starting your session",tone,16);
+    statusPill(c,1800,93,connecting?"CONNECTING":queue?"IN QUEUE":queued?"PREPARING":cv.resuming?"RESUMING":"STARTING",tone);
+    eyebrow(c,120,223,connecting?"Connecting your stream":cv.resuming?"Resuming your session":"Starting your session",tone,16);
     const auto copy=launchCopy(cv,connecting);const char* head=copy.head;const char* text=copy.text;
     const bool dial=queue||setup;
     fitted(c,Face::black,80,120,293,head,dial?1060:1680,face,-0.02f);
@@ -1697,7 +1700,7 @@ void progress(Canvas& c, const Model& m) {
         const float filled=std::clamp(rail-static_cast<float>(i),0.0f,1.0f)*length;
         if(filled>0)c.roundRect(139,top,2,filled,1,mint);
     }
-    stageLine(c,m,663,1,"Session requested",nullptr,active>0?2:1,tone);
+    stageLine(c,m,663,1,cv.resuming?"Finding your session":"Session requested",nullptr,active>0?2:1,tone);
     stageLine(c,m,729,2,"Waiting for a rig","Position comes from GeForce NOW",active>1?2:active==1?1:0,tone);
     stageLine(c,m,795,3,"Setting up the rig",nullptr,active>2?2:active==2?1:0,tone);
     stageLine(c,m,861,4,"Connecting the stream",nullptr,active==3?1:0,tone);
