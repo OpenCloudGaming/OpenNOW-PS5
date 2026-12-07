@@ -10,8 +10,13 @@ struct StreamStore {
     settingsFile::Saved saved;
     StreamSettings best, defaults;
     SettingsInfo info;
-    bool artworkSaved=true;
-    bool confirmCloseSaved=true;
+    bool artworkSaved=true;      // value in settings.bin
+    bool confirmCloseSaved=true; // value in settings.bin
+    // A preference whose write fails is tried again a few times, then only when the choice changes
+    // (or retry() is called), so a lasting storage error does not rewrite the file on every worker loop.
+    static constexpr unsigned saveAttempts=3;
+    struct Retry { bool wanted=false; unsigned attempts=0; };
+    Retry artworkRetry, closeRetry;
     void load(const char* path,const StreamSettings& fallback,bool artwork,Available available) noexcept {
         best=fallback;info={};
         const auto status=settingsFile::load(path,saved);
@@ -28,6 +33,7 @@ struct StreamStore {
             defaults.engine=saved.settings.engine;
         }
         artworkSaved=saved.artworkCache;confirmCloseSaved=saved.confirmClose;
+        artworkRetry=closeRetry={};
         info.revision=1;
     }
     bool accept(const StreamSettings& s,Available available) const noexcept {return validateSettings(s)==SettingsError::none&&available(s);}
@@ -47,18 +53,26 @@ struct StreamStore {
         info.saved=info.savedUnavailable=info.loadCorrupt=info.loadUnreadable=false;
     }
     void artwork(const char* path,bool wanted) noexcept {
-        if(wanted==artworkSaved)return;
-        artworkSaved=wanted;
+        if(wanted==artworkSaved){info.cacheSaveError=0;artworkRetry={};return;}
+        if(!due(artworkRetry,wanted))return;
         auto next=saved;next.artworkCache=wanted;
         info.cacheSaveError=settingsFile::save(path,next);
-        if(!info.cacheSaveError)saved=next;
+        if(!info.cacheSaveError){saved=next;artworkSaved=wanted;artworkRetry={};}
     }
     void confirmClose(const char* path,bool wanted) noexcept {
-        if(wanted==confirmCloseSaved)return;
-        confirmCloseSaved=wanted;
+        if(wanted==confirmCloseSaved){info.closeSaveError=0;closeRetry={};return;}
+        if(!due(closeRetry,wanted))return;
         auto next=saved;next.confirmClose=wanted;
         info.closeSaveError=settingsFile::save(path,next);
-        if(!info.closeSaveError)saved=next;
+        if(!info.closeSaveError){saved=next;confirmCloseSaved=wanted;closeRetry={};}
+    }
+    // Allows the pending preference writes another round of attempts (before OpenNOW closes).
+    void retry() noexcept {artworkRetry.attempts=closeRetry.attempts=0;}
+    static bool due(Retry& retry,bool wanted) noexcept {
+        if(retry.wanted!=wanted)retry={wanted,0};
+        if(retry.attempts>=saveAttempts)return false;
+        ++retry.attempts;
+        return true;
     }
     int region(const char* path,const char* name) noexcept {
         if(!validRegionName(name))return EINVAL;

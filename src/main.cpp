@@ -810,7 +810,7 @@ void* worker(void*) {
             if(action==10) {
                 // "Close, don't ask again" sets the choice just before this request: save it before leaving.
                 pthread_mutex_lock(&viewMutex);const bool ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
-                store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
+                store.retry();store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
                 ps5::demo::requestStop();return nullptr;
             }
             if(stopped||action==11) {
@@ -1317,6 +1317,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::View v;
     static opennow::CloudView cv,lv;
     bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,askBeforeClose=true;
+    // Changes the shared preference and this frame's copy, so the frame drawn after the press shows it.
+    const auto setAskBeforeClose=[&askBeforeClose](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);askBeforeClose=ask;};
     opennow::RumbleNotice rumbleNotice;
     std::uint64_t rumbleSession=0;
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
@@ -1523,7 +1525,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         pressed=0;
     } else if(confirmClose) {
         if(pressed&(PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_SQUARE)) {
-            if(pressed&PS5_PAD_BUTTON_SQUARE){pthread_mutex_lock(&viewMutex);closeConfirmWanted=false;pthread_mutex_unlock(&viewMutex);}
+            if(pressed&PS5_PAD_BUTTON_SQUARE)setAskBeforeClose(false);
             confirmClose=false;
             if(activeHttp){activeHttp->cancelled.store(true);submit(10,{});}
         } else if(pressed&PS5_PAD_BUTTON_CIRCLE)confirmClose=false;
@@ -1637,9 +1639,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_CROSS)&&!regionPending)submit(21,{});
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_LEFT))settingsContent=false;
                     } else if(settingsPane==SettingsPane::about) {
-                        const auto setAsk=[](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);};
-                        if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setAsk(pressed&PS5_PAD_BUTTON_RIGHT);
-                        if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS)){pthread_mutex_lock(&viewMutex);closeConfirmWanted=!closeConfirmWanted;pthread_mutex_unlock(&viewMutex);}
+                        if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setAskBeforeClose(pressed&PS5_PAD_BUTTON_RIGHT);
+                        if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS))setAskBeforeClose(!askBeforeClose);
                     } else if(settingsPane==SettingsPane::cache) {
                         if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setArtwork(pressed&PS5_PAD_BUTTON_RIGHT);
                         if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS))setArtwork(!artworkWanted);
@@ -1721,7 +1722,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::ui::AudioInfo previousAudio;
     static opennow::NetworkView previousNetwork;
     static opennow::art::DiskStats previousDisk;
-    static bool first=true,previousReady=false,previousKeyboard=false;
+    static bool first=true,previousReady=false,previousKeyboard=false,previousAsk=true;
     static opennow::ui::Motion uiMotion;
     const unsigned artGeneration=artCache?artCache->generation():0;
     const auto disk=artCache?artCache->diskStats():opennow::art::DiskStats{};
@@ -1731,12 +1732,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if(!first&&!input&&!uiMotion.animating()&&artGeneration==previousArt&&std::memcmp(&previous,&v,sizeof(v))==0&&
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
-       previousReady==inputReady&&previousKeyboard==keyboard.open&&diskSame&&previousTile==tile.revision&&
+       previousReady==inputReady&&previousKeyboard==keyboard.open&&previousAsk==askBeforeClose&&diskSame&&previousTile==tile.revision&&
        std::memcmp(&previousNetwork,&network,sizeof(network))==0)
         return false;
     first=false;previous=v;previousCloud=cv;previousLibrary=lv;previousDefaults=defaults;previousLaunch=launch;previousDisk=disk;
     previousSettings=settings;previousAudio=audio;previousArt=artGeneration;previousTile=tile.revision;previousReady=inputReady;previousKeyboard=keyboard.open;
-    previousNetwork=network;
+    previousNetwork=network;previousAsk=askBeforeClose;
 #ifndef OPENNOW_HOST_PREVIEW
     const char* output=opennow::gpu::outputLabel();
 #else

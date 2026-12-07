@@ -119,6 +119,25 @@ void storeChecks() {
     store.artwork(path,false);
     assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&file.settings==custom&&file.hasSettings&&!file.artworkCache);
     assert(store.info.revision==2&&!store.info.cacheSaveError);
+    {
+        // A failed preference write is retried a bounded number of times, then on a new choice or retry().
+        const char* missing="build/host-tests/no-such-folder/settings.bin";
+        opennow::ui::StreamStore failing=store;
+        for(unsigned i=0;i<5;++i)failing.confirmClose(missing,false);
+        assert(failing.info.closeSaveError&&failing.confirmCloseSaved&&failing.closeRetry.attempts==opennow::ui::StreamStore::saveAttempts);
+        failing.confirmClose(missing,true); // back to the saved value: nothing to write, no error left
+        assert(!failing.info.closeSaveError&&failing.closeRetry.attempts==0);
+        failing.confirmClose(missing,false);assert(failing.closeRetry.attempts==1);
+        failing.retry();assert(failing.closeRetry.attempts==0);
+        failing.confirmClose(path,false); // storage works again: saved at once
+        assert(!failing.info.closeSaveError&&!failing.confirmCloseSaved&&failing.closeRetry.attempts==0);
+        assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&!file.confirmClose);
+        for(unsigned i=0;i<4;++i)failing.artwork(missing,true);
+        assert(failing.info.cacheSaveError&&!failing.artworkSaved&&failing.artworkRetry.attempts==opennow::ui::StreamStore::saveAttempts);
+        failing.confirmClose(path,true);
+        assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&file.confirmClose&&!file.artworkCache);
+        store=failing;store.artwork(path,false);assert(!store.info.cacheSaveError);
+    }
     assert(*store.launch(true,smooth,available)==smooth&&*store.launch(false,smooth,available)==custom);
     assert(!store.launch(true,invalid,available)&&!store.launch(true,hardware,available)&&store.defaults==custom);
     const char* broken="build/host-tests/missing-ui-store-directory/settings.bin";
