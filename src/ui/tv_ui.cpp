@@ -1132,6 +1132,13 @@ void aboutPane(Canvas& c, const Model& m) {
     rowText(c,rowsX,y,84,"Version","OpenNOW for PS5 \xC2\xB7 beta build");
     infoValue(c,rowsX+rowsW-22,y+42,OPENNOW_VERSION,face);
     y+=88;
+    rowFrame(c,m,rowsX,y,rowsW,84,m.settingsContent&&m.settingsRow==0);
+    char closeLine[96];
+    if(m.settings.closeSaveError)std::snprintf(closeLine,sizeof(closeLine),"Couldn\xE2\x80\x99t save this choice on this PS5 \xC2\xB7 error %d",m.settings.closeSaveError);
+    rowText(c,rowsX,y,84,"Ask before closing",m.settings.closeSaveError?closeLine:
+        m.askBeforeClose?"Circle asks for confirmation before closing OpenNOW.":"Circle closes OpenNOW right away.",m.settings.closeSaveError?coral:muted);
+    toggle(c,m,1,rowsX+rowsW-22,y+42,m.askBeforeClose);
+    y+=88;
     const float h=136;
     rowFrame(c,m,rowsX,y,rowsW,h,false);
     label(c,Face::black,21,rowsX+22,y+32,"Credits & licenses",face);
@@ -1200,7 +1207,7 @@ const char* paneName(SettingsPane pane) {
     constexpr const char* names[]={"Streaming","Display & audio","Input & controllers","Cover art & cache","Account","About","Network"};
     return names[static_cast<unsigned>(pane)];
 }
-bool settingsDialog(const Model& m) {return m.edit.open()||m.confirmClear||m.confirmFixed||m.confirmSignOut;}
+bool settingsDialog(const Model& m) {return m.edit.open()||m.confirmClear||m.confirmFixed||m.confirmSignOut||m.confirmClose;}
 void settingsSidebar(Canvas& c, const Model& m) {
     panel(c,96,124,360,792,40);
     const float activeY=follow(m,motionKey(paneAnim,1),168+static_cast<float>(m.pane)*58.0f,36);
@@ -1263,7 +1270,7 @@ void controllerPane(Canvas& c, const Model& m) {
     rowText(c,rowsX,y,h,"Test vibration",refused?m.vibrationTest:"Press Cross to feel a strong half-second pulse on the controller.",muted,false,face,1000);
 }
 
-enum class Sheet : std::uint32_t { signOut=1, clear, fixed, editor, tile, search };
+enum class Sheet : std::uint32_t { signOut=1, clear, fixed, editor, tile, search, close };
 void sheetBackdrop(Canvas& c, const Model& m, Sheet kind, bool left) {
     const float p=reveal(m,motionKey(sheetAnim,static_cast<std::uint32_t>(kind)),26);
     layer(c,1,0,0);
@@ -1295,6 +1302,15 @@ void signOutConfirm(Canvas& c, const Model& m) {
     confirmSheet(c,m,Sheet::signOut,coral,"Sign out","Sign out of NVIDIA on this PS5?",
         "The saved login is deleted from this PS5. Signing out doesn\xE2\x80\x99t remove games from your GeForce NOW library or change purchases on Steam, Epic or other stores.");
     sheetActions(c,m,{Glyph::cross,"Sign out",true},{Glyph::circle,"Cancel"});
+}
+void closeConfirm(Canvas& c, const Model& m) {
+    confirmSheet(c,m,Sheet::close,coral,"Close app","Close OpenNOW?",
+        "You go back to the PS5 home screen. Your NVIDIA login and settings stay saved on this PS5.");
+    actionButton(c,{Glyph::cross,"Close OpenNOW",true},81,692,80,553,22,34);
+    focusRing(c,m,1,81,692,553,80,26);
+    actionButton(c,{Glyph::square,"Close, don\xE2\x80\x99t ask again"},81,784,72,553,20,30);
+    actionButton(c,{Glyph::circle,"Cancel"},81,868,72,553,20,30);
+    label(c,Face::semibold,15,81,968,"Turn the question back on in Settings \xC2\xB7 About.",muted);
 }
 void clearConfirm(Canvas& c, const Model& m) {
     char head[64],removed[48];
@@ -1929,7 +1945,8 @@ unsigned settingsRows(SettingsPane pane) noexcept {
     case SettingsPane::cache: return 2;
     case SettingsPane::network: return 2;
     case SettingsPane::account: return 1;
-    case SettingsPane::display: case SettingsPane::about: return 0;
+    case SettingsPane::about: return 1;
+    case SettingsPane::display: return 0;
     }
     return 0;
 }
@@ -1970,5 +1987,6 @@ void render(Canvas& c, const Model& m) noexcept {
     case Screen::keyboard: streamKeyboard(c,m);break;
     }
     c.resetClip();layer(c,1,0,0);
+    if(m.confirmClose){closeConfirm(c,m);c.resetClip();layer(c,1,0,0);}
 }
 }

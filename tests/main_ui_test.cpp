@@ -639,8 +639,14 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==11&&http.cancelled&&!confirmSignOut);
     http.cancelled=false;
+    // Circle asks before closing: Circle again cancels, Cross closes.
     press(PS5_PAD_BUTTON_CIRCLE);
-    assert(take()==10&&http.cancelled);
+    assert(confirmClose&&command.load()==0&&!http.cancelled);
+    press(PS5_PAD_BUTTON_CIRCLE);
+    assert(!confirmClose&&command.load()==0);
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take()==10&&http.cancelled&&!confirmClose&&closeConfirmWanted);
     http.cancelled=false;
     section=Section::library;
 
@@ -692,7 +698,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
     assert(take()==2&&http.cancelled);
     http.cancelled=false;
-    press(PS5_PAD_BUTTON_CIRCLE);
+    press(PS5_PAD_BUTTON_CIRCLE);press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
 
@@ -1047,7 +1053,8 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
 
     published.state=State::failed;publishedSession=true;
     assert(current()==Screen::signIn);
-    press(PS5_PAD_BUTTON_CIRCLE);
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose&&command.load()==0);
+    press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
     press(PS5_PAD_BUTTON_CROSS);
@@ -1056,8 +1063,20 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_R1);
     assert(command.load()==0&&section==Section::library);
     published.state=State::authenticated;
+    // Square closes and stops asking; the next Circle closes at once. Settings > About turns it back on.
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose);
+    press(PS5_PAD_BUTTON_SQUARE);
+    assert(take()==10&&http.cancelled&&!confirmClose&&!closeConfirmWanted);
+    http.cancelled=false;
     press(PS5_PAD_BUTTON_CIRCLE);
-    assert(take()==10&&http.cancelled);
+    assert(take()==10&&http.cancelled&&!confirmClose);
+    http.cancelled=false;
+    section=Section::settings;settingsPane=SettingsPane::about;settingsContent=true;settingsRow=0;
+    assert(opennow::ui::settingsRows(SettingsPane::about)==1);
+    press(PS5_PAD_BUTTON_CROSS);assert(closeConfirmWanted);
+    press(PS5_PAD_BUTTON_LEFT);assert(!closeConfirmWanted);
+    press(PS5_PAD_BUTTON_RIGHT);assert(closeConfirmWanted);
+    settingsContent=false;section=Section::library;
     http.cancelled=false;testButtons=0;draw(canvas);
     activeHttp=nullptr;
     std::puts("Native draw controller scenarios passed");

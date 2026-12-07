@@ -111,6 +111,7 @@ std::uint64_t publishedStreamGeneration=0;
 opennow::StreamSettings publishedDefaults{};
 opennow::StreamSettings publishedLaunch{};
 bool artworkWanted=true;
+bool closeConfirmWanted=true; // viewMutex: Circle asks before closing (settings.bin)
 opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
@@ -168,6 +169,7 @@ opennow::Game tileGame;
 std::atomic_bool tileCancel{false};
 std::atomic_bool tileRunning{false};
 bool confirmSignOut=false;
+bool confirmClose=false; // the "Close OpenNOW?" sheet is open (render thread only)
 opennow::StreamSettings draft{};
 opennow::StreamSettings proposal{};
 unsigned draftRevision=0;
@@ -789,7 +791,12 @@ void* worker(void*) {
             const bool stopped=(action==11&&!hadSession)||cloud.stop(login.cloudToken(),id);
             if(hadSession&&stopped)signOutCleanupFailed=false;
             if((stopped||action==11)&&(hadSession||action==11)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}
-            if(action==10){ps5::demo::requestStop();return nullptr;}
+            if(action==10) {
+                // "Close, don't ask again" sets the choice just before this request: save it before leaving.
+                pthread_mutex_lock(&viewMutex);const bool ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
+                store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
+                ps5::demo::requestStop();return nullptr;
+            }
             if(stopped||action==11) {
                 if(action==11&&hadSession&&!stopped)signOutCleanupFailed=true;
                 if(action!=18)login.cancel();
@@ -820,8 +827,9 @@ void* worker(void*) {
         if(action==16&&request.hasSettings)store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);
         if(action==17)store.reset(OPENNOW_SETTINGS_PATH);
         {
-            pthread_mutex_lock(&viewMutex);const bool wanted=artworkWanted;pthread_mutex_unlock(&viewMutex);
+            pthread_mutex_lock(&viewMutex);const bool wanted=artworkWanted,ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
             store.artwork(OPENNOW_SETTINGS_PATH,wanted);
+            store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
         }
         const auto now=sceKernelGetProcessTime();
         login.tickAsync(now/1000000,opennow::Http::request,&refreshHttp);
@@ -1292,7 +1300,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else {lastButtons=0;data=PS5_PadData{};}
     static opennow::View v;
     static opennow::CloudView cv,lv;
-    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false;
+    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,askBeforeClose=true;
     opennow::RumbleNotice rumbleNotice;
     std::uint64_t rumbleSession=0;
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
@@ -1307,7 +1315,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
-    network=publishedNetwork;
+    network=publishedNetwork;askBeforeClose=closeConfirmWanted;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0;
     std::memcpy(stats,publishedStats,sizeof(stats));
     cancelledRegion=supersededRegion;
@@ -1330,6 +1338,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     syncBrowser(Section::library,lv);
     syncBrowser(Section::browse,cv);
     if(v.state!=State::authenticated||streaming||sessionOwned){searchInput.open=false;detailOpen=false;confirmSignOut=false;}
+    if(streaming)confirmClose=false;
     const bool typing=keyboard.open, pointing=launcher.active;
     const bool padLost=padConnected&&!data.connected;
     padConnected=data.connected;
@@ -1496,6 +1505,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             submit(8,{});searchInput.open=false;section=Section::browse;
         }
         pressed=0;
+    } else if(confirmClose) {
+        if(pressed&(PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_SQUARE)) {
+            if(pressed&PS5_PAD_BUTTON_SQUARE){pthread_mutex_lock(&viewMutex);closeConfirmWanted=false;pthread_mutex_unlock(&viewMutex);}
+            confirmClose=false;
+            if(activeHttp){activeHttp->cancelled.store(true);submit(10,{});}
+        } else if(pressed&PS5_PAD_BUTTON_CIRCLE)confirmClose=false;
+        pressed=0;
     } else if(confirmSignOut) {
         if(pressed&PS5_PAD_BUTTON_CROSS){confirmSignOut=false;settingsContent=false;if(activeHttp)activeHttp->cancelled.store(true);submit(11,{});}
         else if(pressed&PS5_PAD_BUTTON_CIRCLE)confirmSignOut=false;
@@ -1529,7 +1545,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         searchInput.open=true;section=Section::browse;pressed=0;
     }
     if(!streaming&&(pressed&PS5_PAD_BUTTON_CIRCLE)&&activeHttp) {
-        activeHttp->cancelled.store(true);submit(10,{});pressed=0;
+        pthread_mutex_lock(&viewMutex);const bool ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
+        if(ask)confirmClose=true;
+        else{activeHttp->cancelled.store(true);submit(10,{});}
+        pressed=0;
     } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
@@ -1599,6 +1618,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         }
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_CROSS)&&!regionPending)submit(21,{});
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_LEFT))settingsContent=false;
+                    } else if(settingsPane==SettingsPane::about) {
+                        const auto setAsk=[](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);};
+                        if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setAsk(pressed&PS5_PAD_BUTTON_RIGHT);
+                        if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS)){pthread_mutex_lock(&viewMutex);closeConfirmWanted=!closeConfirmWanted;pthread_mutex_unlock(&viewMutex);}
                     } else if(settingsPane==SettingsPane::cache) {
                         if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setArtwork(pressed&PS5_PAD_BUTTON_RIGHT);
                         if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS))setArtwork(!artworkWanted);
@@ -1702,7 +1725,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -1816,7 +1839,8 @@ int main(int argc,char** argv) {
         if(name=="settings-display-negotiated")publishedAudio={2,2,2,false};
         if(name=="settings-account"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
         if(name=="settings-signout")confirmSignOut=true;
-        if(name=="settings-about")settingsPane=SettingsPane::about;
+        if(name.rfind("settings-about",0)==0)settingsPane=SettingsPane::about;
+        if(name=="settings-about-quiet"){closeConfirmWanted=false;settingsContent=true;settingsRow=0;}
         if(name=="settings-network"||name=="settings-network-error") {
             settingsPane=SettingsPane::network;settingsContent=true;
             publishedNetwork.count=2;
@@ -1842,6 +1866,8 @@ int main(int argc,char** argv) {
         if(name=="settings-stream-fixed"){draft=opennow::settingsFor(StreamProfile::experimental);proposal=opennow::ui::withHardware(draft,true,streamCaps());proposal.network=opennow::NetworkPolicy::fixed;confirmFixed=true;settingsRow=static_cast<unsigned>(StreamRow::decoding);}
         if(name.rfind("settings-cache",0)==0){settingsPane=SettingsPane::cache;settingsContent=true;settingsRow=1;}
         if(name=="settings-cache-clear")confirmClear=true;
+    } else if(name=="close-confirm") {
+        confirmClose=true;
     } else if(name=="starting") {
         publishedCloud.state=CloudState::starting;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Starting cloud session...");
@@ -1911,7 +1937,7 @@ int main(int argc,char** argv) {
     static opennow::art::Cache cache(opennow::art::httpsFetch,nullptr,storageError?nullptr:OPENNOW_ARTWORK_CACHE_PATH);
     {
         opennow::settingsFile::Saved saved;
-        if(opennow::settingsFile::load(OPENNOW_SETTINGS_PATH,saved)==opennow::settingsFile::Status::loaded)artworkWanted=saved.artworkCache;
+        if(opennow::settingsFile::load(OPENNOW_SETTINGS_PATH,saved)==opennow::settingsFile::Status::loaded){artworkWanted=saved.artworkCache;closeConfirmWanted=saved.confirmClose;}
         cache.setDiskEnabled(artworkWanted);
     }
     void* thread=nullptr;

@@ -11,6 +11,7 @@ struct StreamStore {
     StreamSettings best, defaults;
     SettingsInfo info;
     bool artworkSaved=true;
+    bool confirmCloseSaved=true;
     void load(const char* path,const StreamSettings& fallback,bool artwork,Available available) noexcept {
         best=fallback;info={};
         const auto status=settingsFile::load(path,saved);
@@ -26,7 +27,7 @@ struct StreamStore {
             defaults.swap_cross_circle=saved.settings.swap_cross_circle;defaults.touchpad_select=saved.settings.touchpad_select;
             defaults.engine=saved.settings.engine;
         }
-        artworkSaved=saved.artworkCache;
+        artworkSaved=saved.artworkCache;confirmCloseSaved=saved.confirmClose;
         info.revision=1;
     }
     bool accept(const StreamSettings& s,Available available) const noexcept {return validateSettings(s)==SettingsError::none&&available(s);}
@@ -51,6 +52,13 @@ struct StreamStore {
         auto next=saved;next.artworkCache=wanted;
         info.cacheSaveError=settingsFile::save(path,next);
         if(!info.cacheSaveError)saved=next;
+    }
+    void confirmClose(const char* path,bool wanted) noexcept {
+        if(wanted==confirmCloseSaved)return;
+        confirmCloseSaved=wanted;
+        auto next=saved;next.confirmClose=wanted;
+        info.closeSaveError=settingsFile::save(path,next);
+        if(!info.closeSaveError)saved=next;
     }
     int region(const char* path,const char* name) noexcept {
         if(!validRegionName(name))return EINVAL;

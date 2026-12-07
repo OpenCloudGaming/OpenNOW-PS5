@@ -114,7 +114,7 @@ Bytes version7(const settingsFile::Saved& saved) {
     return bytes;
 }
 
-Bytes current(const settingsFile::Saved& saved) {
+Bytes version8(const settingsFile::Saved& saved) {
     auto bytes=version7(saved);
     bytes.resize(204);
     set32(bytes,4,8);
@@ -123,8 +123,17 @@ Bytes current(const settingsFile::Saved& saved) {
     return bytes;
 }
 
+Bytes current(const settingsFile::Saved& saved) {
+    auto bytes=version8(saved);
+    bytes.resize(208);
+    set32(bytes,4,9);
+    append32(bytes,saved.confirmClose?1U:0U);
+    append32(bytes,0);sign(bytes);
+    return bytes;
+}
+
 void assertDefault(const settingsFile::Saved& saved) {
-    assert(!saved.hasSettings&&saved.settings==StreamSettings{}&&saved.artworkCache&&!*saved.region);
+    assert(!saved.hasSettings&&saved.settings==StreamSettings{}&&saved.artworkCache&&!*saved.region&&saved.confirmClose);
 }
 
 void assertCorrupt(const std::string& path,const Bytes& bytes) {
@@ -140,9 +149,10 @@ void assertRoundtrip(const std::string& path,const settingsFile::Saved& expected
     settingsFile::Saved saved;
     assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
     assert(saved.hasSettings==expected.hasSettings&&saved.settings==expected.settings&&saved.artworkCache==expected.artworkCache);
+    assert(saved.confirmClose==expected.confirmClose);
     assert(!std::strcmp(saved.region,expected.region));
     struct stat info{};
-    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==212);
+    assert(::stat(path.c_str(),&info)==0&&(info.st_mode&0777)==0600&&info.st_size==216);
     assert(::lstat((path+".tmp").c_str(),&info)==-1&&errno==ENOENT);
 }
 }
@@ -251,8 +261,9 @@ int main() {
     const auto v5=version5(custom);
     const auto v6=version6(custom);
     const auto v7=version7(custom);
-    const auto v8=current(custom);
-    for(const auto& bytes:{v2,v3,v4,v5,v6,v7}) {
+    const auto v8=version8(custom);
+    const auto v9=current(custom);
+    for(const auto& bytes:{v2,v3,v4,v5,v6,v7,v8}) {
         writeRaw(path,bytes);
         assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded);
         assert(saved.settings==custom.settings);
@@ -282,6 +293,14 @@ int main() {
         writeRaw(path,version7(mouse));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.touchpad_select);
         writeRaw(path,current(mouse));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&!saved.settings.touchpad_select);
     }
+    for(bool ask:{false,true}){auto tuned=custom;tuned.confirmClose=ask;assertRoundtrip(path,tuned);}
+    for(std::uint32_t ask:{2U,0xffffffffU}){auto bytes=v9;set32(bytes,208,ask);sign(bytes);assertCorrupt(path,bytes);}
+    {
+        // Records before v9 have no close choice: Circle asks first.
+        auto quiet=custom;quiet.confirmClose=false;
+        writeRaw(path,version8(quiet));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.confirmClose);
+        writeRaw(path,current(quiet));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&!saved.confirmClose);
+    }
     for(auto engine:{StreamEngine::automatic,StreamEngine::classic,StreamEngine::webrtc}){auto tuned=custom;tuned.settings.engine=engine;assertRoundtrip(path,tuned);}
     for(std::uint32_t engine:{3U,0xffffffffU}){auto bytes=v8;set32(bytes,200,engine);sign(bytes);assertCorrupt(path,bytes);}
     {
@@ -297,7 +316,7 @@ int main() {
         writeRaw(path,version6(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
         writeRaw(path,current(swapped));assert(settingsFile::load(path.c_str(),saved)==settingsFile::Status::loaded&&saved.settings.swap_cross_circle);
     }
-    for(const auto& valid:{v1,v2,v3,v4,v5,v6,v7,v8}) {
+    for(const auto& valid:{v1,v2,v3,v4,v5,v6,v7,v8,v9}) {
 #ifdef __linux__
         drainNotifications();
 #endif
@@ -317,13 +336,13 @@ int main() {
         bytes[0]='X';
         sign(bytes);
         assertCorrupt(path,bytes);
-        for(auto version:{0U,9U,0xffffffffU}) {
+        for(auto version:{0U,10U,0xffffffffU}) {
             bytes=valid;
             set32(bytes,4,version);
             sign(bytes);
             assertCorrupt(path,bytes);
         }
-        for(auto version:{1U,2U,3U,4U,5U,6U,7U,8U}) {
+        for(auto version:{1U,2U,3U,4U,5U,6U,7U,8U,9U}) {
             if(version==valid[4])continue;
             bytes=valid;
             set32(bytes,4,version);

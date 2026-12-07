@@ -14,9 +14,11 @@ struct Saved {
     StreamSettings settings{};
     bool artworkCache=true;
     char region[regionNameSize]{};
+    bool confirmClose=true; // Circle asks before closing OpenNOW
 };
-// Version 8: 212 bytes, touchpad click mode at 204 (1 = Select), checksum at 208.
-using Record=std::array<unsigned char,212>;
+// Version 9: 216 bytes, close confirmation at 208 (1 = ask), checksum at 212.
+// Version 8 (212 bytes) put the checksum at 208; older records load with the confirmation on.
+using Record=std::array<unsigned char,216>;
 inline std::uint32_t read32(const unsigned char* bytes) noexcept {
     return std::uint32_t(bytes[0])|(std::uint32_t(bytes[1])<<8)|
            (std::uint32_t(bytes[2])<<16)|(std::uint32_t(bytes[3])<<24);
@@ -45,7 +47,7 @@ inline Status load(const char* path,Saved& out) noexcept {
     }
     if(accountFile::close(fd)!=0&&!error)error=errno;
     if(error){errno=error;return Status::unreadable;}
-    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212)||std::memcmp(record.data(),"ONST",4)!=0||
+    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212&&offset!=216)||std::memcmp(record.data(),"ONST",4)!=0||
        read32(record.data()+offset-4)!=checksum(record.data(),offset-4))
         return Status::corrupt;
     const auto version=read32(record.data()+4);
@@ -59,7 +61,7 @@ inline Status load(const char* path,Saved& out) noexcept {
         out.settings.audio_mode=audio::Mode::stereo;
         return Status::loaded;
     }
-    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)))return Status::corrupt;
+    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)||(version==9&&offset==216)))return Status::corrupt;
     const auto hasSettings=read32(record.data()+8);
     const auto artworkCache=read32(record.data()+12);
     const auto mode=read32(record.data()+32);
@@ -98,6 +100,7 @@ inline Status load(const char* path,Saved& out) noexcept {
         if(read32(record.data()+204)>1)return Status::corrupt;
         settings.touchpad_select=read32(record.data()+204)==1;
     }
+    if(version>=9&&read32(record.data()+208)>1)return Status::corrupt;
     if(validateSettings(settings)!=SettingsError::none)return Status::corrupt;
     out={hasSettings==1,settings,artworkCache==1};
     if(version>=5) {
@@ -105,6 +108,7 @@ inline Status load(const char* path,Saved& out) noexcept {
         if(!validRegionName(region)){out={};return Status::corrupt;}
         std::snprintf(out.region,sizeof(out.region),"%s",region);
     }
+    out.confirmClose=version<9||read32(record.data()+208)==1;
     return Status::loaded;
 }
 inline int save(const char* path,const Saved& saved) noexcept {
@@ -112,7 +116,7 @@ inline int save(const char* path,const Saved& saved) noexcept {
     char temporary[1024];
     if(std::snprintf(temporary,sizeof(temporary),"%s.tmp",path)>=static_cast<int>(sizeof(temporary)))return ENAMETOOLONG;
     Record record{'O','N','S','T'};
-    write32(record.data()+4,8);
+    write32(record.data()+4,9);
     write32(record.data()+8,saved.hasSettings?1:0);
     write32(record.data()+12,saved.artworkCache?1:0);
     write32(record.data()+16,static_cast<std::uint32_t>(saved.settings.width));
@@ -132,7 +136,8 @@ inline int save(const char* path,const Saved& saved) noexcept {
     write32(record.data()+196,saved.settings.swap_cross_circle?1:0);
     write32(record.data()+200,static_cast<std::uint32_t>(saved.settings.engine));
     write32(record.data()+204,saved.settings.touchpad_select?1:0);
-    write32(record.data()+208,checksum(record.data(),208));
+    write32(record.data()+208,saved.confirmClose?1:0);
+    write32(record.data()+212,checksum(record.data(),212));
     const int fd=accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
     if(fd<0)return errno;
     int error=accountFile::permissions(fd,0600)==0?0:errno;
