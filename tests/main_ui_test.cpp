@@ -119,6 +119,25 @@ void storeChecks() {
     store.artwork(path,false);
     assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&file.settings==custom&&file.hasSettings&&!file.artworkCache);
     assert(store.info.revision==2&&!store.info.cacheSaveError);
+    {
+        // A failed preference write is retried a bounded number of times, then on a new choice or retry().
+        const char* missing="build/host-tests/no-such-folder/settings.bin";
+        opennow::ui::StreamStore failing=store;
+        for(unsigned i=0;i<5;++i)failing.confirmClose(missing,false);
+        assert(failing.info.closeSaveError&&failing.confirmCloseSaved&&failing.closeRetry.attempts==opennow::ui::StreamStore::saveAttempts);
+        failing.confirmClose(missing,true); // back to the saved value: nothing to write, no error left
+        assert(!failing.info.closeSaveError&&failing.closeRetry.attempts==0);
+        failing.confirmClose(missing,false);assert(failing.closeRetry.attempts==1);
+        failing.retry();assert(failing.closeRetry.attempts==0);
+        failing.confirmClose(path,false); // storage works again: saved at once
+        assert(!failing.info.closeSaveError&&!failing.confirmCloseSaved&&failing.closeRetry.attempts==0);
+        assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&!file.confirmClose);
+        for(unsigned i=0;i<4;++i)failing.artwork(missing,true);
+        assert(failing.info.cacheSaveError&&!failing.artworkSaved&&failing.artworkRetry.attempts==opennow::ui::StreamStore::saveAttempts);
+        failing.confirmClose(path,true);
+        assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&file.confirmClose&&!file.artworkCache);
+        store=failing;store.artwork(path,false);assert(!store.info.cacheSaveError);
+    }
     assert(*store.launch(true,smooth,available)==smooth&&*store.launch(false,smooth,available)==custom);
     assert(!store.launch(true,invalid,available)&&!store.launch(true,hardware,available)&&store.defaults==custom);
     const char* broken="build/host-tests/missing-ui-store-directory/settings.bin";
@@ -168,7 +187,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     publishedCloud.launchError=false;
 
     publishedLibrary.state=CloudState::loading;publishedCloud.state=CloudState::catalog;
-    for(unsigned i=0;i<14;++i)game(publishedCloud,i,"Browse Game","STEAM",i==3);
+    for(unsigned i=0;i<14;++i){char name[32];std::snprintf(name,sizeof(name),"Browse Game %u",i);game(publishedCloud,i,name,"STEAM",i==3);}
     publishedCloud.count=14;publishedCloud.hasNext=true;publishedCloud.revision=1;
     testButtons=0;draw(canvas);
     assert(section==Section::library&&current()==Screen::catalogLoading);
@@ -204,16 +223,28 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_LEFT);assert(browsers[0].focus==0&&command.load()==0);
     press(PS5_PAD_BUTTON_UP);assert(browsers[0].focus==0&&command.load()==0);
     assert(opennow::ui::gridColumns(Section::library)==7&&opennow::ui::gridColumns(Section::browse)==10);
+    // Dungeons II is on Xbox (2) and Steam (7): one poster in slot 2, so 7 posters fill one row.
+    {
+        unsigned entries[opennow::ui::maxGames];
+        assert(opennow::ui::gameSlots(publishedLibrary,entries,opennow::ui::maxGames)==7&&entries[2]==2&&entries[3]==3&&entries[6]==6);
+        assert(opennow::ui::gameSlot(publishedLibrary,7)==2&&opennow::ui::gameSlot(publishedLibrary,6)==6&&opennow::ui::gameSlot(publishedLibrary,8)==8);
+        unsigned siblings[4];
+        assert(opennow::ui::storeSiblings(publishedLibrary,2,siblings,4)==2&&siblings[0]==2&&siblings[1]==7);
+    }
     press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==1);
-    press(PS5_PAD_BUTTON_DOWN);assert(browsers[0].focus==7);
-    press(PS5_PAD_BUTTON_DOWN);assert(browsers[0].focus==7&&command.load()==0);
-    press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==7&&command.load()==0);
-    press(PS5_PAD_BUTTON_UP);assert(browsers[0].focus==0);
-    press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_RIGHT);
-    assert(browsers[0].focus==3);
-    press(PS5_PAD_BUTTON_DOWN);assert(browsers[0].focus==7);
-    press(PS5_PAD_BUTTON_LEFT);assert(browsers[0].focus==6);
-    press(PS5_PAD_BUTTON_UP);assert(browsers[0].focus==6&&command.load()==0);
+    press(PS5_PAD_BUTTON_DOWN);assert(browsers[0].focus==1&&command.load()==0);
+    press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==2);
+    press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==3);
+    press(PS5_PAD_BUTTON_LEFT);assert(browsers[0].focus==2);
+    for(unsigned i=0;i<4;++i)press(PS5_PAD_BUTTON_RIGHT);
+    assert(browsers[0].focus==6);
+    press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==6&&command.load()==0);
+    press(PS5_PAD_BUTTON_DOWN);assert(browsers[0].focus==6&&command.load()==0);
+    // Focus on the Steam variant (as the detail page's store choice leaves it) moves from Dungeons II's poster.
+    browsers[0].focus=7;
+    press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==3);
+    browsers[0].focus=7;
+    press(PS5_PAD_BUTTON_LEFT);assert(browsers[0].focus==1);
     for(unsigned i=0;i<6;++i)press(PS5_PAD_BUTTON_LEFT);
     assert(browsers[0].focus==0);
     assert(command.load()==0&&!http.cancelled);
@@ -257,7 +288,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(take(request)==7&&request.index==1&&!detailOpen);
     }
     publishedCloud.state=CloudState::catalog;publishedCloud.page=1;publishedCloud.hasNext=false;publishedCloud.count=5;
-    for(unsigned i=0;i<5;++i)game(publishedCloud,i,"Second Page","EPIC",false);
+    for(unsigned i=0;i<5;++i){char name[32];std::snprintf(name,sizeof(name),"Second Page %u",i);game(publishedCloud,i,name,"EPIC",false);}
     publishedCloud.revision=2;
     testButtons=0;draw(canvas);
     assert(browsers[1].focus==0&&browsers[1].target==0);
@@ -271,7 +302,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(take(request)==7&&request.index==0&&request.direction==-1&&browsers[1].target==2);
     }
     publishedCloud.page=0;publishedCloud.hasNext=true;publishedCloud.count=14;
-    for(unsigned i=0;i<14;++i)game(publishedCloud,i,"Browse Game","STEAM",i==3);
+    for(unsigned i=0;i<14;++i){char name[32];std::snprintf(name,sizeof(name),"Browse Game %u",i);game(publishedCloud,i,name,"STEAM",i==3);}
     publishedCloud.revision=3;
     testButtons=0;draw(canvas);
     assert(browsers[1].focus==13);
@@ -293,6 +324,37 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     assert(detailOpen&&current()==Screen::detail&&detailSection==Section::library&&command.load()==0);
     press(PS5_PAD_BUTTON_CIRCLE);
     assert(!detailOpen&&command.load()==0&&!http.cancelled&&current()==Screen::grid);
+    {
+        // Dungeons II owned on Steam (7) only: Steam comes first and the detail page opens on it.
+        publishedLibrary.games[2].owned=false;
+        unsigned siblings[4];
+        assert(opennow::ui::storeSiblings(publishedLibrary,2,siblings,4)==2&&siblings[0]==7&&siblings[1]==2);
+        assert(opennow::ui::storeSiblings(publishedLibrary,7,siblings,4)==2&&siblings[0]==7&&siblings[1]==2);
+        assert(browsers[0].focus==2&&!storeChoices.find("Dungeons II"));
+        press(PS5_PAD_BUTTON_CROSS);assert(detailOpen&&browsers[0].focus==7);
+        press(PS5_PAD_BUTTON_LEFT);assert(browsers[0].focus==7&&!storeChoices.find("Dungeons II"));
+        // Picking Xbox is remembered: the poster opens on Xbox from then on.
+        press(PS5_PAD_BUTTON_RIGHT);assert(browsers[0].focus==2&&!std::strcmp(storeChoices.find("Dungeons II"),"XBOX"));
+        press(PS5_PAD_BUTTON_CIRCLE);browsers[0].focus=7;
+        press(PS5_PAD_BUTTON_CROSS);assert(detailOpen&&browsers[0].focus==2);
+        press(PS5_PAD_BUTTON_CIRCLE);assert(!detailOpen&&command.load()==0);
+        publishedLibrary.games[2].owned=true;
+        // The choice survives a relaunch through stores.bin; the most recent choice per title wins.
+        char path[]="/tmp/opennow-stores-XXXXXX";
+        const int fd=mkstemp(path);assert(fd>=0);close(fd);
+        opennow::storeChoices::Choices saved,loaded;
+        assert(saved.remember("Dungeons II","STEAM")&&saved.remember("Golf","EPIC")&&saved.remember("Dungeons II","XBOX"));
+        assert(!saved.remember("Golf","EPIC")&&!saved.remember("Bad\tTitle","STEAM")&&!saved.remember("","STEAM"));
+        assert(opennow::storeChoices::save(path,saved)==0&&opennow::storeChoices::load(path,loaded));
+        assert(loaded.count==2&&!std::strcmp(loaded.find("Dungeons II"),"XBOX")&&!std::strcmp(loaded.find("Golf"),"EPIC")&&!loaded.find("Alpha"));
+        assert(!std::strcmp(loaded.items[1].title,"Dungeons II"));
+        for(unsigned i=0;i<200;++i){char title[32];std::snprintf(title,sizeof(title),"Game %u",i);assert(loaded.remember(title,"STEAM"));}
+        assert(loaded.count==opennow::storeChoices::Choices::capacity&&!loaded.find("Dungeons II")&&loaded.find("Game 199")&&!loaded.find("Game 71")&&loaded.find("Game 72"));
+        std::FILE* bad=std::fopen(path,"w");std::fputs("ONSC0\nSTEAM\tAlpha\n",bad);std::fclose(bad);
+        assert(!opennow::storeChoices::load(path,loaded)&&loaded.count==0);
+        std::remove(path);
+        assert(!opennow::storeChoices::load(path,loaded)&&loaded.count==0);
+    }
     press(PS5_PAD_BUTTON_CROSS);
     press(PS5_PAD_BUTTON_OPTIONS);press(PS5_PAD_BUTTON_SQUARE);press(PS5_PAD_BUTTON_R1);press(PS5_PAD_BUTTON_TRIANGLE);
     assert(command.load()==0&&detailOpen&&section==Section::library&&!searchInput.open);
@@ -639,8 +701,14 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==11&&http.cancelled&&!confirmSignOut);
     http.cancelled=false;
+    // Circle asks before closing: Circle again cancels, Cross closes.
     press(PS5_PAD_BUTTON_CIRCLE);
-    assert(take()==10&&http.cancelled);
+    assert(confirmClose&&command.load()==0&&!http.cancelled);
+    press(PS5_PAD_BUTTON_CIRCLE);
+    assert(!confirmClose&&command.load()==0);
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take()==10&&http.cancelled&&!confirmClose&&closeConfirmWanted);
     http.cancelled=false;
     section=Section::library;
 
@@ -692,7 +760,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
     assert(take()==2&&http.cancelled);
     http.cancelled=false;
-    press(PS5_PAD_BUTTON_CIRCLE);
+    press(PS5_PAD_BUTTON_CIRCLE);press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
 
@@ -1047,7 +1115,8 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
 
     published.state=State::failed;publishedSession=true;
     assert(current()==Screen::signIn);
-    press(PS5_PAD_BUTTON_CIRCLE);
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose&&command.load()==0);
+    press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
     press(PS5_PAD_BUTTON_CROSS);
@@ -1056,8 +1125,20 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_R1);
     assert(command.load()==0&&section==Section::library);
     published.state=State::authenticated;
+    // Square closes and stops asking; the next Circle closes at once. Settings > About turns it back on.
+    press(PS5_PAD_BUTTON_CIRCLE);assert(confirmClose);
+    press(PS5_PAD_BUTTON_SQUARE);
+    assert(take()==10&&http.cancelled&&!confirmClose&&!closeConfirmWanted);
+    http.cancelled=false;
     press(PS5_PAD_BUTTON_CIRCLE);
-    assert(take()==10&&http.cancelled);
+    assert(take()==10&&http.cancelled&&!confirmClose);
+    http.cancelled=false;
+    section=Section::settings;settingsPane=SettingsPane::about;settingsContent=true;settingsRow=0;
+    assert(opennow::ui::settingsRows(SettingsPane::about)==1);
+    press(PS5_PAD_BUTTON_CROSS);assert(closeConfirmWanted);
+    press(PS5_PAD_BUTTON_LEFT);assert(!closeConfirmWanted);
+    press(PS5_PAD_BUTTON_RIGHT);assert(closeConfirmWanted);
+    settingsContent=false;section=Section::library;
     http.cancelled=false;testButtons=0;draw(canvas);
     activeHttp=nullptr;
     std::puts("Native draw controller scenarios passed");

@@ -7,6 +7,7 @@
 #define OPENNOW_ACCOUNT_PATH opennow_storage_file("account.bin")
 #define OPENNOW_SETTINGS_PATH opennow_storage_file("settings.bin")
 #define OPENNOW_SESSION_PATH opennow_storage_file("session.bin")
+#define OPENNOW_STORE_CHOICES_PATH opennow_storage_file("stores.bin")
 #define OPENNOW_ARTWORK_CACHE_PATH opennow_storage_file("artwork")
 #define OPENNOW_CACERT_PATH opennow_app_file("assets/cacert.pem")
 #define OPENNOW_LEGACY_ACCOUNT_PATH "/data/opennow/account.bin"

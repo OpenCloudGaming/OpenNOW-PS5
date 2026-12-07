@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/branding/opennow-icon-alpha.png" width="128" height="128" alt="OpenNOW PS5 app icon" />
+  <img src="docs/branding/opennow-icon-beta.png" width="128" height="128" alt="OpenNOW PS5 app icon" />
 </p>
 
 <h1 align="center">OpenNOW PS5</h1>
@@ -22,20 +22,20 @@
   <a href="https://github.com/OpenCloudGaming/OpenNOW-PS5/actions/workflows/tooling.yml"><img src="https://github.com/OpenCloudGaming/OpenNOW-PS5/actions/workflows/tooling.yml/badge.svg" alt="Host validation" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-PS5-006FCD" alt="Platform: PS5" />
-  <img src="https://img.shields.io/badge/status-experimental_alpha-orange" alt="Status: experimental alpha" />
+  <img src="https://img.shields.io/badge/status-beta-brightgreen" alt="Status: beta" />
 </p>
 
 OpenNOW PS5 lets you sign in to NVIDIA, browse the GeForce NOW catalog, and stream games with native hardware video decoding, GPU presentation, and DualSense controls. It builds on the public [OpenNOW](https://github.com/OpenCloudGaming/OpenNOW) projects.
 
 **Credit for the original PS5 port and the base this repository builds on goes to [Portablelle](https://github.com/Portablelle).** He started the project in [Portablelle/OpenNOW-PS5](https://github.com/Portablelle/OpenNOW-PS5). This repository continues his work under Open Cloud Gaming.
 
-**This is an experimental, console-tested alpha.** It requires a PS5 that can run native homebrew. It is not a retail PlayStation application and is not affiliated with Sony or NVIDIA. Expect bugs, incomplete features, and limited firmware and loader coverage.
+**This is a fully functional, console-tested beta.** It requires a PS5 that can run native homebrew. It is not a retail PlayStation application and is not affiliated with Sony or NVIDIA. Firmware and loader coverage is still limited; please report any problem you hit.
 
 ## Downloads
 
 **[Open Cloud Gaming releases](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases)** is the download location for new versions. Development, issues, and pull requests now live in **[OpenCloudGaming/OpenNOW-PS5](https://github.com/OpenCloudGaming/OpenNOW-PS5)**.
 
-The latest release is **[0.4.0](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.0)**, with native content version `00.004.000`. It adds 4K120 and HDR streaming through the native classic streamer, DualSense rumble on that stream, and the touchpad click as Select. Download `OpenNOW-PS5-0.4.0.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
+The latest release is **[0.4.1](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.1)**, with native content version `00.004.001`. It is the first beta: a relaunch after closing OpenNOW mid-stream shows "Resuming your session" at once, Circle asks before closing the app, and a game sold on several stores shows one poster with the logos of its stores (up to four; Library lists only the stores where you own it), owned stores first. Download `OpenNOW-PS5-0.4.1.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
 
 Older releases, up to 0.1, are still available from the [previous repository](https://github.com/Portablelle/OpenNOW-PS5/releases). They come from a separate development history. They do **not** include this repository's newer signaling and sandbox-login fixes, and their controls and setup can differ. Follow the notes attached to the version you download. A matching PS5 content-version number does not mean that two packages contain the same code.
 

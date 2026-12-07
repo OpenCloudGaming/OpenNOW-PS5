@@ -2,6 +2,7 @@
 #include "demo_renderer.hpp"
 #include "gfn.hpp"
 #include "app_storage.h"
+#include "store_choices.hpp"
 #include "settings_file.hpp"
 #include "session_file.hpp"
 #include "ui/stream_store.hpp"
@@ -111,6 +112,7 @@ std::uint64_t publishedStreamGeneration=0;
 opennow::StreamSettings publishedDefaults{};
 opennow::StreamSettings publishedLaunch{};
 bool artworkWanted=true;
+bool closeConfirmWanted=true; // viewMutex: Circle asks before closing (settings.bin)
 opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
@@ -168,6 +170,22 @@ opennow::Game tileGame;
 std::atomic_bool tileCancel{false};
 std::atomic_bool tileRunning{false};
 bool confirmSignOut=false;
+bool confirmClose=false; // the "Close OpenNOW?" sheet is open (render thread only)
+// Store chosen on a game's detail page, by title, kept across launches in stores.bin (render thread only).
+opennow::storeChoices::Choices storeChoices;
+void rememberStore(const opennow::Game& game) noexcept {
+    // Best effort: an unsaved choice still holds until OpenNOW closes.
+    if(storeChoices.remember(game.title,game.store))(void)opennow::storeChoices::save(OPENNOW_STORE_CHOICES_PATH,storeChoices);
+}
+// The entry a game's poster stands for: the store last chosen for it, else the first store where it is owned.
+unsigned preferredEntry(const opennow::CloudView& view,unsigned index) noexcept {
+    unsigned siblings[16];
+    const unsigned count=opennow::ui::storeSiblings(view,index,siblings,16);
+    if(!count)return index;
+    if(const char* store=storeChoices.find(view.games[index].title))
+        for(unsigned i=0;i<count;++i)if(!std::strcmp(view.games[siblings[i]].store,store))return siblings[i];
+    return siblings[0];
+}
 opennow::StreamSettings draft{};
 opennow::StreamSettings proposal{};
 unsigned draftRevision=0;
@@ -789,7 +807,12 @@ void* worker(void*) {
             const bool stopped=(action==11&&!hadSession)||cloud.stop(login.cloudToken(),id);
             if(hadSession&&stopped)signOutCleanupFailed=false;
             if((stopped||action==11)&&(hadSession||action==11)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}
-            if(action==10){ps5::demo::requestStop();return nullptr;}
+            if(action==10) {
+                // "Close, don't ask again" sets the choice just before this request: save it before leaving.
+                pthread_mutex_lock(&viewMutex);const bool ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
+                store.retry();store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
+                ps5::demo::requestStop();return nullptr;
+            }
             if(stopped||action==11) {
                 if(action==11&&hadSession&&!stopped)signOutCleanupFailed=true;
                 if(action!=18)login.cancel();
@@ -820,8 +843,9 @@ void* worker(void*) {
         if(action==16&&request.hasSettings)store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);
         if(action==17)store.reset(OPENNOW_SETTINGS_PATH);
         {
-            pthread_mutex_lock(&viewMutex);const bool wanted=artworkWanted;pthread_mutex_unlock(&viewMutex);
+            pthread_mutex_lock(&viewMutex);const bool wanted=artworkWanted,ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
             store.artwork(OPENNOW_SETTINGS_PATH,wanted);
+            store.confirmClose(OPENNOW_SETTINGS_PATH,ask);
         }
         const auto now=sceKernelGetProcessTime();
         login.tickAsync(now/1000000,opennow::Http::request,&refreshHttp);
@@ -1292,7 +1316,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else {lastButtons=0;data=PS5_PadData{};}
     static opennow::View v;
     static opennow::CloudView cv,lv;
-    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false;
+    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,askBeforeClose=true;
+    // Changes the shared preference and this frame's copy, so the frame drawn after the press shows it.
+    const auto setAskBeforeClose=[&askBeforeClose](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);askBeforeClose=ask;};
     opennow::RumbleNotice rumbleNotice;
     std::uint64_t rumbleSession=0;
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
@@ -1307,7 +1333,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
-    network=publishedNetwork;
+    network=publishedNetwork;askBeforeClose=closeConfirmWanted;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0;
     std::memcpy(stats,publishedStats,sizeof(stats));
     cancelledRegion=supersededRegion;
@@ -1330,6 +1356,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     syncBrowser(Section::library,lv);
     syncBrowser(Section::browse,cv);
     if(v.state!=State::authenticated||streaming||sessionOwned){searchInput.open=false;detailOpen=false;confirmSignOut=false;}
+    if(streaming)confirmClose=false;
     const bool typing=keyboard.open, pointing=launcher.active;
     const bool padLost=padConnected&&!data.connected;
     padConnected=data.connected;
@@ -1496,6 +1523,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             submit(8,{});searchInput.open=false;section=Section::browse;
         }
         pressed=0;
+    } else if(confirmClose) {
+        if(pressed&(PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_SQUARE)) {
+            if(pressed&PS5_PAD_BUTTON_SQUARE)setAskBeforeClose(false);
+            confirmClose=false;
+            if(activeHttp){activeHttp->cancelled.store(true);submit(10,{});}
+        } else if(pressed&PS5_PAD_BUTTON_CIRCLE)confirmClose=false;
+        pressed=0;
     } else if(confirmSignOut) {
         if(pressed&PS5_PAD_BUTTON_CROSS){confirmSignOut=false;settingsContent=false;if(activeHttp)activeHttp->cancelled.store(true);submit(11,{});}
         else if(pressed&PS5_PAD_BUTTON_CIRCLE)confirmSignOut=false;
@@ -1529,7 +1563,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         searchInput.open=true;section=Section::browse;pressed=0;
     }
     if(!streaming&&(pressed&PS5_PAD_BUTTON_CIRCLE)&&activeHttp) {
-        activeHttp->cancelled.store(true);submit(10,{});pressed=0;
+        pthread_mutex_lock(&viewMutex);const bool ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
+        if(ask)confirmClose=true;
+        else{activeHttp->cancelled.store(true);submit(10,{});}
+        pressed=0;
     } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
@@ -1550,8 +1587,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             unsigned siblings[16];
             const unsigned siblingCount=opennow::ui::storeSiblings(view,b.focus,siblings,16);
             for(unsigned i=0;i<siblingCount;++i)if(siblings[i]==b.focus) {
+                const unsigned before=b.focus;
                 if((pressed&PS5_PAD_BUTTON_LEFT)&&i>0)b.focus=siblings[i-1];
                 else if((pressed&PS5_PAD_BUTTON_RIGHT)&&i+1<siblingCount)b.focus=siblings[i+1];
+                if(b.focus!=before)rememberStore(view.games[b.focus]);
                 break;
             }
             if(pressed&PS5_PAD_BUTTON_CROSS)launchFocused(detailSection,choices[detailChoice]);
@@ -1599,6 +1638,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         }
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_CROSS)&&!regionPending)submit(21,{});
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_LEFT))settingsContent=false;
+                    } else if(settingsPane==SettingsPane::about) {
+                        if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setAskBeforeClose(pressed&PS5_PAD_BUTTON_RIGHT);
+                        if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS))setAskBeforeClose(!askBeforeClose);
                     } else if(settingsPane==SettingsPane::cache) {
                         if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT)))setArtwork(pressed&PS5_PAD_BUTTON_RIGHT);
                         if(settingsRow==0&&(pressed&PS5_PAD_BUTTON_CROSS))setArtwork(!artworkWanted);
@@ -1615,15 +1657,19 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                 Browser& b=browserFor(section);
                 const unsigned columns=opennow::ui::gridColumns(section);
                 if(view.state==CloudState::catalog&&view.count) {
-                    const unsigned rows=(view.count+columns-1)/columns;
-                    if(pressed&PS5_PAD_BUTTON_LEFT){if(b.focus>0)--b.focus;else if(view.page>0)requestPage(section,view.page-1,2,-1);}
-                    if(pressed&PS5_PAD_BUTTON_RIGHT){if(b.focus+1<view.count)++b.focus;else if(view.hasNext)requestPage(section,view.page+1,1);}
-                    if(pressed&PS5_PAD_BUTTON_UP){if(b.focus>=columns)b.focus-=columns;else if(view.page>0)requestPage(section,view.page-1,2,-1);}
+                    // The grid shows one poster per game (store variants share it): move between posters.
+                    unsigned entries[opennow::ui::maxGames];
+                    const unsigned games=opennow::ui::gameSlots(view,entries,opennow::ui::maxGames);
+                    const unsigned slot=std::min(opennow::ui::gameSlot(view,b.focus),games-1);
+                    const unsigned rows=(games+columns-1)/columns;
+                    if(pressed&PS5_PAD_BUTTON_LEFT){if(slot>0)b.focus=entries[slot-1];else if(view.page>0)requestPage(section,view.page-1,2,-1);}
+                    if(pressed&PS5_PAD_BUTTON_RIGHT){if(slot+1<games)b.focus=entries[slot+1];else if(view.hasNext)requestPage(section,view.page+1,1);}
+                    if(pressed&PS5_PAD_BUTTON_UP){if(slot>=columns)b.focus=entries[slot-columns];else if(view.page>0)requestPage(section,view.page-1,2,-1);}
                     if(pressed&PS5_PAD_BUTTON_DOWN){
-                        if(b.focus/columns+1<rows)b.focus=std::min(b.focus+columns,view.count-1);
+                        if(slot/columns+1<rows)b.focus=entries[std::min(slot+columns,games-1)];
                         else if(view.hasNext)requestPage(section,view.page+1,1);
                     }
-                    if(pressed&PS5_PAD_BUTTON_CROSS){detailOpen=true;detailSection=section;detailChoice=0;}
+                    if(pressed&PS5_PAD_BUTTON_CROSS){b.focus=preferredEntry(view,b.focus);detailOpen=true;detailSection=section;detailChoice=0;}
                 } else if(pressed&PS5_PAD_BUTTON_CROSS) {
                     if(view.state==CloudState::failed)requestPage(section,b.pending>=0?static_cast<unsigned>(b.pending):view.page,view.count?1:0);
                     else if(screen==Screen::catalogEmpty&&view.hasNext)requestPage(section,view.page+1,1);
@@ -1676,7 +1722,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::ui::AudioInfo previousAudio;
     static opennow::NetworkView previousNetwork;
     static opennow::art::DiskStats previousDisk;
-    static bool first=true,previousReady=false,previousKeyboard=false;
+    static bool first=true,previousReady=false,previousKeyboard=false,previousAsk=true;
     static opennow::ui::Motion uiMotion;
     const unsigned artGeneration=artCache?artCache->generation():0;
     const auto disk=artCache?artCache->diskStats():opennow::art::DiskStats{};
@@ -1686,12 +1732,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if(!first&&!input&&!uiMotion.animating()&&artGeneration==previousArt&&std::memcmp(&previous,&v,sizeof(v))==0&&
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
-       previousReady==inputReady&&previousKeyboard==keyboard.open&&diskSame&&previousTile==tile.revision&&
+       previousReady==inputReady&&previousKeyboard==keyboard.open&&previousAsk==askBeforeClose&&diskSame&&previousTile==tile.revision&&
        std::memcmp(&previousNetwork,&network,sizeof(network))==0)
         return false;
     first=false;previous=v;previousCloud=cv;previousLibrary=lv;previousDefaults=defaults;previousLaunch=launch;previousDisk=disk;
     previousSettings=settings;previousAudio=audio;previousArt=artGeneration;previousTile=tile.revision;previousReady=inputReady;previousKeyboard=keyboard.open;
-    previousNetwork=network;
+    previousNetwork=network;previousAsk=askBeforeClose;
 #ifndef OPENNOW_HOST_PREVIEW
     const char* output=opennow::gpu::outputLabel();
 #else
@@ -1702,7 +1748,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -1754,8 +1800,10 @@ int main(int argc,char** argv) {
     game(publishedLibrary,5,"Dungeons II","STEAM","","",true);
     publishedLibrary.state=CloudState::catalog;publishedLibrary.count=6;publishedLibrary.revision=1;
     for(unsigned i=0;i<4;++i)game(publishedCloud,i,covers[i][0],covers[i][1],covers[i][2],covers[i][3],i==0);
-    for(unsigned i=0;i<10;++i)game(publishedCloud,4+i,extra[i][0],extra[i][1],"","",false);
-    publishedCloud.state=CloudState::catalog;publishedCloud.count=14;publishedCloud.revision=1;publishedCloud.hasNext=true;
+    for(unsigned i=0;i<10;++i)game(publishedCloud,4+i,extra[i][0],extra[i][1],"","",i==1);
+    // Cyberpunk 2077 also on GOG and Epic; Dungeons II owned on Steam only, so Steam's logo comes first.
+    game(publishedCloud,14,"Cyberpunk 2077","GOG","","",false);game(publishedCloud,15,"Cyberpunk 2077","EPIC","","",false);
+    publishedCloud.state=CloudState::catalog;publishedCloud.count=16;publishedCloud.revision=1;publishedCloud.hasNext=true;
     publishedCloud.current=publishedLibrary.games[0];
     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Choose a game and store");
     if(name.rfind("signin",0)==0) {
@@ -1816,7 +1864,8 @@ int main(int argc,char** argv) {
         if(name=="settings-display-negotiated")publishedAudio={2,2,2,false};
         if(name=="settings-account"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
         if(name=="settings-signout")confirmSignOut=true;
-        if(name=="settings-about")settingsPane=SettingsPane::about;
+        if(name.rfind("settings-about",0)==0)settingsPane=SettingsPane::about;
+        if(name=="settings-about-quiet"){closeConfirmWanted=false;settingsContent=true;settingsRow=0;}
         if(name=="settings-network"||name=="settings-network-error") {
             settingsPane=SettingsPane::network;settingsContent=true;
             publishedNetwork.count=2;
@@ -1842,6 +1891,8 @@ int main(int argc,char** argv) {
         if(name=="settings-stream-fixed"){draft=opennow::settingsFor(StreamProfile::experimental);proposal=opennow::ui::withHardware(draft,true,streamCaps());proposal.network=opennow::NetworkPolicy::fixed;confirmFixed=true;settingsRow=static_cast<unsigned>(StreamRow::decoding);}
         if(name.rfind("settings-cache",0)==0){settingsPane=SettingsPane::cache;settingsContent=true;settingsRow=1;}
         if(name=="settings-cache-clear")confirmClear=true;
+    } else if(name=="close-confirm") {
+        confirmClose=true;
     } else if(name=="starting") {
         publishedCloud.state=CloudState::starting;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Starting cloud session...");
@@ -1911,7 +1962,8 @@ int main(int argc,char** argv) {
     static opennow::art::Cache cache(opennow::art::httpsFetch,nullptr,storageError?nullptr:OPENNOW_ARTWORK_CACHE_PATH);
     {
         opennow::settingsFile::Saved saved;
-        if(opennow::settingsFile::load(OPENNOW_SETTINGS_PATH,saved)==opennow::settingsFile::Status::loaded)artworkWanted=saved.artworkCache;
+        if(opennow::settingsFile::load(OPENNOW_SETTINGS_PATH,saved)==opennow::settingsFile::Status::loaded){artworkWanted=saved.artworkCache;closeConfirmWanted=saved.confirmClose;}
+        opennow::storeChoices::load(OPENNOW_STORE_CHOICES_PATH,storeChoices);
         cache.setDiskEnabled(artworkWanted);
     }
     void* thread=nullptr;
