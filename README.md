@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/branding/opennow-icon-alpha.png" width="128" height="128" alt="OpenNOW PS5 app icon" />
+  <img src="docs/branding/opennow-icon-beta.png" width="128" height="128" alt="OpenNOW PS5 app icon" />
 </p>
 
 <h1 align="center">OpenNOW PS5</h1>
@@ -22,14 +22,14 @@
   <a href="https://github.com/OpenCloudGaming/OpenNOW-PS5/actions/workflows/tooling.yml"><img src="https://github.com/OpenCloudGaming/OpenNOW-PS5/actions/workflows/tooling.yml/badge.svg" alt="Host validation" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-PS5-006FCD" alt="Platform: PS5" />
-  <img src="https://img.shields.io/badge/status-experimental_alpha-orange" alt="Status: experimental alpha" />
+  <img src="https://img.shields.io/badge/status-beta-brightgreen" alt="Status: beta" />
 </p>
 
 OpenNOW PS5 lets you sign in to NVIDIA, browse the GeForce NOW catalog, and stream games with native hardware video decoding, GPU presentation, and DualSense controls. It builds on the public [OpenNOW](https://github.com/OpenCloudGaming/OpenNOW) projects.
 
 **Credit for the original PS5 port and the base this repository builds on goes to [Portablelle](https://github.com/Portablelle).** He started the project in [Portablelle/OpenNOW-PS5](https://github.com/Portablelle/OpenNOW-PS5). This repository continues his work under Open Cloud Gaming.
 
-**This is an experimental, console-tested alpha.** It requires a PS5 that can run native homebrew. It is not a retail PlayStation application and is not affiliated with Sony or NVIDIA. Expect bugs, incomplete features, and limited firmware and loader coverage.
+**This is a fully functional, console-tested beta.** It requires a PS5 that can run native homebrew. It is not a retail PlayStation application and is not affiliated with Sony or NVIDIA. Firmware and loader coverage is still limited; please report any problem you hit.
 
 ## Downloads
 

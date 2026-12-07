@@ -292,7 +292,7 @@ void chrome(Canvas& c, const Model& m, string_view title, bool nav, const Hint* 
         label(c,Face::mono,13,x+10,66,tag,violet,0.08f);
     }
     const char* status=signedIn?(m.login.sessionSaved?"Login saved":"Login not saved"):"Not signed in";
-    const char* build="PS5 \xC2\xB7 ALPHA";
+    const char* build="PS5 \xC2\xB7 BETA";
     const float statusRow=9+8+textWidth(Face::mono,15,status)+18+1+18+textWidth(Face::mono,15,build);
     const float sw=statusRow+50, sx=1856-sw;
     panel(c,sx,36,sw,60,30,true);
@@ -1128,7 +1128,7 @@ void accountPane(Canvas& c, const Model& m) {
 void aboutPane(Canvas& c, const Model& m) {
     float y=rowsTop;
     rowFrame(c,m,rowsX,y,rowsW,84,false);
-    rowText(c,rowsX,y,84,"Version","OpenNOW for PS5 \xC2\xB7 alpha build");
+    rowText(c,rowsX,y,84,"Version","OpenNOW for PS5 \xC2\xB7 beta build");
     infoValue(c,rowsX+rowsW-22,y+42,OPENNOW_VERSION,face);
     y+=88;
     const float h=136;
