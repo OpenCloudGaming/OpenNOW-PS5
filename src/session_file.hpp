@@ -12,8 +12,12 @@ struct Saved {
     StreamSettings settings{};
     unsigned audioChannels=2;
     bool resumeAllowed=true;
+    bool classic=false; // the seat was created by the classic (native NVST) engine
 };
-using Record=std::array<unsigned char,1224>;
+// Version 2 (current): the version 1 layout, then the classic flag at 1220 and the checksum at
+// 1224. Version 1 records (1224 bytes, checksum at 1220) still load, as WebRTC sessions.
+using Record=std::array<unsigned char,1228>;
+constexpr std::size_t recordV1Size=1224;
 inline std::uint32_t read32(const unsigned char* bytes) noexcept {
     return std::uint32_t(bytes[0])|(std::uint32_t(bytes[1])<<8)|
            (std::uint32_t(bytes[2])<<16)|(std::uint32_t(bytes[3])<<24);
@@ -71,8 +75,11 @@ inline Status load(const char* path,const char* owner,Saved& out) noexcept {
     }
     if(accountFile::close(fd)!=0&&!error)error=errno;
     if(error){errno=error;return Status::unreadable;}
-    if(offset!=Record{}.size()||std::memcmp(record.data(),"ONSP",4)!=0||read32(record.data()+4)!=1||
-       read32(record.data()+1220)!=checksum(record.data(),1220))return Status::corrupt;
+    const std::uint32_t version=offset>=8?read32(record.data()+4):0;
+    const std::size_t signedSize=version==1?recordV1Size-4:Record{}.size()-4;
+    if((version!=1&&version!=2)||offset!=signedSize+4||std::memcmp(record.data(),"ONSP",4)!=0||
+       read32(record.data()+signedSize)!=checksum(record.data(),signedSize))return Status::corrupt;
+    if(version==2&&read32(record.data()+1220)>1)return Status::corrupt;
     if(!record[8]||!record[1032]||!std::memchr(record.data()+8,0,1024)||
        !std::memchr(record.data()+1032,0,128))return Status::corrupt;
     const auto* fields=record.data()+1160;
@@ -92,6 +99,7 @@ inline Status load(const char* path,const char* owner,Saved& out) noexcept {
         static_cast<int>(read32(fields+40)),static_cast<int>(read32(fields+44)),read32(fields+48)==1};
     saved.audioChannels=read32(fields+52);
     saved.resumeAllowed=read32(fields+56)==1;
+    saved.classic=version==2&&read32(record.data()+1220)==1;
     if(validateSettings(saved.settings)!=SettingsError::none||
        (saved.audioChannels!=2&&saved.audioChannels!=6&&saved.audioChannels!=8))return Status::corrupt;
     if(std::strcmp(reinterpret_cast<const char*>(record.data()+8),owner)!=0)return Status::ownerMismatch;
@@ -111,7 +119,7 @@ inline int save(const char* path,const char* owner,const Session& session,bool r
     if(existing>=0&&accountFile::close(existing)!=0)error=errno;
     if(error){accountFile::close(parent);return error;}
     Record record{'O','N','S','P'};
-    write32(record.data()+4,1);
+    write32(record.data()+4,2);
     std::memcpy(record.data()+8,owner,std::strlen(owner));
     std::memcpy(record.data()+1032,session.id,std::strlen(session.id));
     const auto& s=session.settings;
@@ -124,7 +132,8 @@ inline int save(const char* path,const char* owner,const Session& session,bool r
         static_cast<std::uint32_t>(s.vibration_intensity),static_cast<std::uint32_t>(s.mouse_sensitivity),
         s.persist_game_settings?1u:0u,session.audioChannels,resumeAllowed?1u:0u};
     for(unsigned i=0;i<fields.size();++i)write32(record.data()+1160+i*4,fields[i]);
-    write32(record.data()+1220,checksum(record.data(),1220));
+    write32(record.data()+1220,session.classic?1u:0u);
+    write32(record.data()+1224,checksum(record.data(),1224));
     char temporary[1024];
     std::snprintf(temporary,sizeof(temporary),"%s.tmp",path);
     const int fd=accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);

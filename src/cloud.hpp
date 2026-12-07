@@ -43,6 +43,9 @@ struct Session {
     bool recovered=false;
     // Set when resuming a seat this console already streamed: signaling then registers with reconnect=1.
     bool signalingReconnect=false;
+    // A classic (native NVST) seat: recovered from a classic session.bin record and resumed with
+    // the native identity. The classic engine streams it; Cloud never polls it for WebRTC.
+    bool classic=false;
 };
 static_assert(std::is_trivially_copyable_v<Session> && std::is_standard_layout_v<Session>);
 class Cloud {
@@ -73,6 +76,12 @@ public:
     const CloudView& view() const {return view_;}
     const CloudView& library() const {return library_;}
     const Session& session() const {return session_;}
+    // Origin that polls, resumes and deletes the current session (the classic engine's control base).
+    const char* controlBase() const noexcept {return *controlBase_?controlBase_:base_;}
+    // The classic engine is done with the recovered classic seat. Released: forget it and go back
+    // to the catalog. Still held (DELETE failed): keep it, fail with message; Stop ends it and
+    // retrying the launch checks it again (recovery).
+    void classicEnded(bool released,const char* message=nullptr) noexcept;
     bool recoveryRequired() const {return recoveryBlocked_;}
     // The GeForce NOW keyboardLayout id the next session asks for (en-US_qwerty, fr-FR...).
     void setKeyboardLayout(const char* layout) noexcept {std::snprintf(keyboardLayout_,sizeof(keyboardLayout_),"%s",layout&&*layout?layout:"en-US_qwerty");}

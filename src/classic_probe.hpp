@@ -118,6 +118,11 @@ struct Environment {
     // Optional, same context as progress: the launch stage, on each seat poll that is not ready
     // and once when the seat is ready (connecting: RTSP, ICE, DTLS, PLAY until the first picture).
     void (*stage)(void*,const SeatProgress&)=nullptr;
+    // Optional: once the seat is ready, before RTSP (the launcher records it in session.bin, so a
+    // crash or kill leaves a resumable seat). The session ID is never logged.
+    void (*seatReady)(void*,const char* sessionId)=nullptr;void* seatContext=nullptr;
+    // Optional: the streaming server ("host:port" of the RTSPS endpoint) once the seat offers it (UI only).
+    void (*server)(void*,const char* address)=nullptr;void* serverContext=nullptr;
     // Debug builds (OPENNOW_CLASSIC_DEBUG): the DESCRIBE attribute dump and per-packet traces.
     bool verbose=false;
 };
@@ -126,4 +131,12 @@ struct Environment {
 void describe(const cJSON* session,const Note note,void* context);
 Result run(const Environment& env,const char* allocationBase,const char* keyboardLayout,
            const char* jwt,const char* device,const Game& game,const ProbeTarget& target);
+// An existing classic seat with no RESUME sent (tests and debug probes; production uses the overload below):
+// no create, poll it on controlBase until ready, then the same RTSP/stream path and release as run().
+Result resume(const Environment& env,const char* controlBase,const char* jwt,const char* device,
+              const char* sessionId,const ProbeTarget& target);
+// Production resume after a restart: logs the seat before, sends RESUME (action 2) with the full
+// native create body, then polls until ready with an RTSPS endpoint (bounded) and streams as run().
+Result resume(const Environment& env,const char* controlBase,const char* keyboardLayout,const char* jwt,const char* device,
+              const char* sessionId,const Game& game,const ProbeTarget& target);
 }

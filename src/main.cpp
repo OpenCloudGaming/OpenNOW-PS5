@@ -564,6 +564,24 @@ void classicStageReset(const char* message) {
     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",message);
     pthread_mutex_unlock(&viewMutex);
 }
+// Worker thread, inside classic::run/resume once the seat is ready: a classic session.bin record
+// (version 2), so a crash or kill leaves a seat the next start resumes on the classic engine.
+// The launcher removes it once the run released the seat. The session ID is never logged.
+struct ClassicSeatRecord {const char* owner=nullptr;opennow::StreamSettings settings{};unsigned audioChannels=2;bool saved=false;};
+void classicSeatReady(void* p,const char* sessionId) {
+    auto& record=*static_cast<ClassicSeatRecord*>(p);
+    opennow::Session seat;std::snprintf(seat.id,sizeof(seat.id),"%s",sessionId);
+    seat.settings=record.settings;seat.audioChannels=record.audioChannels;seat.classic=true;
+    const int error=record.owner&&*record.owner?opennow::sessionFile::save(OPENNOW_SESSION_PATH,record.owner,seat):EINVAL;
+    record.saved=record.saved||!error;
+    char line[96];std::snprintf(line,sizeof(line),"CLASSIC-STREAM seat %s for resume (error %d)",error?"not recorded":"recorded",error);
+    opennow_classic_note(line);
+}
+// Worker thread, inside classic::run/resume: the launch screen's "Streaming server" line. The worker
+// loop that normally republishes the network view is blocked for the whole classic session.
+void classicServer(void*,const char* address) {
+    pthread_mutex_lock(&viewMutex);std::snprintf(publishedNetwork.server,sizeof(publishedNetwork.server),"%s",address);pthread_mutex_unlock(&viewMutex);
+}
 void classicSinkStop(void*) {
     pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
@@ -678,12 +696,12 @@ void* worker(void*) {
         if(!*session.id||(cloud.view().state!=CloudState::queued&&cloud.view().state!=CloudState::ready))return true;
         if(!*login.userId())return false;
         // session.bin does not store the button swap nor the touchpad click (both applied live from the saved
-        // defaults) nor the engine (a retained session is a WebRTC session; resuming it uses WebRTC), so ignore them here.
+        // defaults) nor the engine (the record's classic flag picks the engine on resume), so ignore them here.
         auto retainedSettings=retainedProfile.settings;retainedSettings.swap_cross_circle=session.settings.swap_cross_circle;
         retainedSettings.touchpad_select=session.settings.touchpad_select;
         retainedSettings.engine=session.settings.engine;
         if(!std::strcmp(retainedProfile.owner,login.userId())&&!std::strcmp(retainedProfile.sessionId,session.id)&&
-           retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed)return true;
+           retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed&&retainedProfile.classic==session.classic)return true;
         return opennow::sessionFile::save(OPENNOW_SESSION_PATH,login.userId(),session,resumeAllowed)==0&&
             opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile)==opennow::sessionFile::Status::loaded;
     };
@@ -709,17 +727,36 @@ void* worker(void*) {
             pthread_mutex_unlock(&viewMutex);
         }
         opennow::Session retainedSession;
-        const bool retained=opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile)==opennow::sessionFile::Status::loaded;
+        const auto loadStatus=opennow::sessionFile::load(OPENNOW_SESSION_PATH,login.userId(),retainedProfile);
+        const bool retained=loadStatus==opennow::sessionFile::Status::loaded;
+#ifndef OPENNOW_HOST_PREVIEW
+        // Startup resume diagnostics (media.log); the host preview has no media log.
+        {
+            static const char* const names[]={"missing","loaded","owner-mismatch","corrupt","unreadable"};
+            char line[128];std::snprintf(line,sizeof(line),"RESUME check savedOnly=%d record=%s classic=%d resumeAllowed=%d",savedOnly?1:0,
+                names[static_cast<unsigned>(loadStatus)],retained&&retainedProfile.classic?1:0,retained&&retainedProfile.resumeAllowed?1:0);
+            opennow_media_note(line);
+        }
+#endif
         // A fresh login has no local session to resume. A global region outage
         // must not trap it in recovery; launch responses still enforce conflicts.
         if(savedOnly&&!retained)return;
         if(retained) {
             std::snprintf(retainedSession.id,sizeof(retainedSession.id),"%s",retainedProfile.sessionId);
-            retainedSession.settings=retainedProfile.settings;retainedSession.audioChannels=retainedProfile.audioChannels;
+            retainedSession.settings=retainedProfile.settings;retainedSession.audioChannels=retainedProfile.audioChannels;retainedSession.classic=retainedProfile.classic;
         }
         const auto result=cloud.recover(login.cloudToken(),id,now,store.defaults,audioCapacity,
             retained?&retainedSession:nullptr,!retained||retainedProfile.resumeAllowed,requested);
         resumeAllowed=!retained||std::strcmp(cloud.session().id,retainedSession.id)||retainedProfile.resumeAllowed;
+#ifndef OPENNOW_HOST_PREVIEW
+        // Startup resume diagnostics (media.log); the host preview has no media log.
+        {
+            static const char* const names[]={"none","pending","conflict","failed"};
+            char line[224];std::snprintf(line,sizeof(line),"RESUME result=%s seat=%d classic=%d message=%.150s",names[static_cast<unsigned>(result)],
+                *cloud.session().id?1:0,cloud.session().classic?1:0,cloud.view().message);
+            opennow_media_note(line);
+        }
+#endif
         if(retained&&result==opennow::RecoveryResult::none){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
         if(*cloud.session().id) {
             launchSettings=cloud.session().settings;
@@ -859,32 +896,63 @@ void* worker(void*) {
                 }
             }
             if(action==5)classicNotice[0]=0;
-            if(classicLaunch) {
+            // A classic seat recovered after a restart (session.bin version 2): the classic engine
+            // streams it (no create, never WebRTC) and releases it at the end like a launch.
+            opennow::StreamSettings resumeSettings{};
+            const bool classicResume=!classicLaunch&&cloud.session().classic&&cloud.view().state==CloudState::queued;
+            if(classicResume) {
+                resumeSettings=cloud.session().settings;resumeSettings.engine=opennow::StreamEngine::classic;
+                const char* skip=nullptr;
+                classicLaunch=opennow::classic::targetFor(resumeSettings,probeTarget,skip);
+                if(classicLaunch&&probeTarget.hdr&&!acceptSettings(resumeSettings)) {
+                    probeTarget.hdr=false;opennow_classic_note("CLASSIC-HDR not requested: HEVC Main10 HDR output is not qualified on this PS5 (SDR 10-bit)");
+                }
+                probeTarget.audioChannels=cloud.session().audioChannels;
+                if(!classicLaunch) {
+                    char line[160];std::snprintf(line,sizeof(line),"CLASSIC-STREAM resume not possible: %s (seat kept)",skip?skip:"not available");opennow_classic_note(line);
+                    cloud.classicEnded(false,"This classic session cannot be resumed on this console. Stop it to launch again");
+                }
+            }
+            const opennow::StreamSettings* classicSettings=classicResume?&resumeSettings:chosen?&*chosen:nullptr;
+            if(classicLaunch&&classicSettings) {
                 streamFailure[0]=0;rejected[0]=0;
                 const auto& entries=request.source==1?cloud.library():cloud.view();
-                if(static_cast<unsigned>(request.index)<entries.count) {
-                    rejectedGame=entries.games[request.index];
+                const opennow::Game* game=classicResume?&cloud.view().current:static_cast<unsigned>(request.index)<entries.count?&entries.games[request.index]:nullptr;
+                if(game) {
+                    rejectedGame=*game;
                     // Keep game settings: the same effective value as the WebRTC create request.
-                    probeTarget.persistGameSettings=chosen->persist_game_settings&&rejectedGame.supportsPersistence;
+                    probeTarget.persistGameSettings=classicSettings->persist_game_settings&&rejectedGame.supportsPersistence;
                     const bool play=probeTarget.play;
                     opennow_classic_log_begin();classicRumbleLogs=0;
                     pthread_mutex_lock(&viewMutex);rumbleStats.reset();pthread_mutex_unlock(&viewMutex);
                     {
                         char line[200];
                         std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch%s",
-                            opennow::ui::engineName(chosen->engine),probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.h264?"h264":probeTarget.tenBit?"hevc-main10":"hevc",
-                            probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,classicDebug?" (debug probe)":"");
+                            opennow::ui::engineName(classicSettings->engine),probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.h264?"h264":probeTarget.tenBit?"hevc-main10":"hevc",
+                            probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,classicResume?" (resume)":classicDebug?" (debug probe)":"");
                         opennow_classic_note(line);
                     }
                     pthread_mutex_lock(&viewMutex);publishedCloud.current=rejectedGame;publishedCloud.launchError=false;pthread_mutex_unlock(&viewMutex);
                     {
                         char line[sizeof(publishedCloud.message)];
-                        std::snprintf(line,sizeof(line),"%s: asking NVIDIA for %dx%d@%d%s...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.hdr?" HDR":"");
+                        if(classicResume)std::snprintf(line,sizeof(line),"Classic stream: resuming your cloud session...");
+                        else std::snprintf(line,sizeof(line),"%s: asking NVIDIA for %dx%d@%d%s...",play?"Classic stream":"Classic probe",probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.hdr?" HDR":"");
                         classicStageReset(line);
                     }
-                    char origin[512];
+                    char origin[512]{};
                     opennow::classic::Result result;bool ran=false;
-                    if(cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
+                    // session.bin: written by classicSeatReady once a playable seat is ready.
+                    ClassicSeatRecord seatRecord{login.userId(),*classicSettings,probeTarget.audioChannels,false};
+                    // HDR not qualified here: the seat streams SDR 10-bit, and that is the profile a resume asks for.
+                    if(!probeTarget.hdr&&seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
+                    if(classicResume||cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
+                        {
+                            // The regional endpoint is known now (allocation or recovery): show it while the seat starts.
+                            const auto& network=cloud.network();
+                            pthread_mutex_lock(&viewMutex);
+                            std::snprintf(publishedNetwork.endpoint,sizeof(publishedNetwork.endpoint),"%s",classicResume?cloud.controlBase():network.endpoint);publishedNetwork.server[0]=0; // resume: the region recovery found the seat in
+                            pthread_mutex_unlock(&viewMutex);
+                        }
                         opennow::classic::Environment env;
                         env.request=opennow::Http::requestNative;env.context=&http;env.trust=opennow::Http::allowCloudEndpoint;
                         env.note=classicProbeNote;env.sleep=classicProbeSleep;env.verbose=classicVerbose;
@@ -901,21 +969,29 @@ void* worker(void*) {
                             // Until the user quits; a queue may take a while (up to 30 min of polls).
                             env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
-                            classicPlay.settings={chosen->controller_left_deadzone,chosen->controller_right_deadzone,chosen->mouse_sensitivity,store.defaults.swap_cross_circle};
+                            classicPlay.settings={classicSettings->controller_left_deadzone,classicSettings->controller_right_deadzone,classicSettings->mouse_sensitivity,store.defaults.swap_cross_circle};
                             env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
-                            pthread_mutex_lock(&viewMutex);publishedLaunch=*chosen;pthread_mutex_unlock(&viewMutex);
+                            env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
+                            env.server=classicServer;
+                            pthread_mutex_lock(&viewMutex);publishedLaunch=*classicSettings;pthread_mutex_unlock(&viewMutex);
                         }
-                        result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
+                        if(classicResume) {
+                            char seat[sizeof(opennow::Session{}.id)];std::snprintf(seat,sizeof(seat),"%s",cloud.session().id);
+                            result=opennow::classic::resume(env,cloud.controlBase(),cloud.keyboardLayout(),login.cloudToken(),id,seat,rejectedGame,probeTarget);
+                        } else result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         ran=true;
                         classicHdrResult(result);
-                        if(play&&!classicDebug&&result.hdrAnnounced&&!result.pictureShown()&&!result.userQuit&&!result.conflict&&!result.seatHeld()) {
+                        // A resumed seat keeps its profile: no SDR retry (it would allocate a new seat).
+                        if(play&&!classicDebug&&!classicResume&&result.hdrAnnounced&&!result.pictureShown()&&!result.userQuit&&!result.conflict&&!result.seatHeld()) {
                             // The HDR attempt never showed a frame (the seat may refuse an HDR ANNOUNCE):
                             // keep the classic stream, once more in SDR 10-bit, before any WebRTC fallback.
                             char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
                             opennow_classic_note(line);
                             probeTarget.hdr=false;
+                            // session.bin then records the SDR 10-bit profile that this retry streams (a resume has no SDR retry).
+                            if(seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
                             result=opennow::classic::run(env,origin,cloud.keyboardLayout(),login.cloudToken(),id,rejectedGame,probeTarget);
                         }
@@ -926,13 +1002,18 @@ void* worker(void*) {
                             opennow_classic_note(line);
                         }
                     }
+                    // Released: the classic record goes (a resumed seat also leaves Cloud). Still held
+                    // (DELETE failed): the record stays, so the next start or a retry can resume it.
+                    const bool released=ran&&(classicResume?result.released:!result.seatHeld()); // a recovered seat goes only on a confirmed DELETE
+                    if(classicResume)cloud.classicEnded(released);
+                    if(released&&(seatRecord.saved||classicResume)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
                     const char* why=ran?(*result.reason?result.reason:result.message):cloud.allocationError();
                     if(ran&&result.userQuit)opennow_classic_note("CLASSIC-STREAM session ended by the user");
                     else if(ran&&result.seatHeld()&&!result.pictureShown()) {
                         // DELETE failed: a replacement (SDR retry, WebRTC) would meet the seat still held.
                         std::snprintf(rejected,sizeof(rejected),"Classic stream: %.70s (the cloud seat was not released; try again shortly)",why);
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started, seat not released (no fallback): %.150s",why);opennow_classic_note(line);
-                    } else if(!classicDebug&&chosen->engine==opennow::StreamEngine::automatic&&!(ran&&result.pictureShown())) {
+                    } else if(!classicDebug&&!classicResume&&classicSettings->engine==opennow::StreamEngine::automatic&&!(ran&&result.pictureShown())) {
                         // Nothing was shown yet and the seat is released: start the same game on WebRTC.
                         std::snprintf(fallback,sizeof(fallback),"Classic stream unavailable (%.100s). Starting WebRTC...",why);
                         std::snprintf(classicNotice,sizeof(classicNotice),"%.95s",why);

@@ -750,21 +750,35 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
     copy(view_.current.title,*str(request,"internalTitle")?str(request,"internalTitle"):"Existing cloud game");
     for(const auto* catalog:{&view_,&library_})for(unsigned i=0;i<catalog->count;++i)if(!std::strcmp(catalog->games[i].id,view_.current.id))view_.current=catalog->games[i];
     bool webrtc=false;const cJSON* metadata;cJSON_ArrayForEach(metadata,obj(request,"metaData"))if(!std::strcmp(str(metadata,"key"),"GSStreamerType")&&!std::strcmp(str(metadata,"value"),"WebRTC"))webrtc=true;
-    if((!webrtc&&!hasRetained)||cJSON_IsTrue(obj(request,"secureRTSPSupported"))||number(request,"streamerVersion")==14)return failed("Existing session uses an unsupported transport. Stop it explicitly to launch again");
-    // Since 2026-10-27 only browser-identity seats get a WebRTC streamer. A seat created
-    // with the old native identity (0.3.1 and earlier) never sends an SDP offer after RESUME.
-    {const char* platform=str(request,"clientPlatformName");
-     if(*platform&&!(std::strlen(platform)==7&&containsInsensitive(platform,"BROWSER")))return failed("This session was started by an older OpenNOW version and cannot stream. Stop it explicitly to launch again");}
-    Session baseline=hasRetained?saved:Session{};if(!hasRetained){baseline.settings=settings;baseline.audioChannels=audioChannels;}
-    if(const char* error=acceptedProfile(session,baseline,hasRetained,audioChannels,nullptr,session_))return failed(error);
+    // A classic seat this console recorded (session.bin version 2, same ID) resumes with the native
+    // identity and streams on the classic engine. Any other native seat keeps the refusal below.
+    const bool classic=hasRetained&&retained->classic&&!webrtc;
+    if(!classic) {
+        if((!webrtc&&!hasRetained)||cJSON_IsTrue(obj(request,"secureRTSPSupported"))||number(request,"streamerVersion")==14)return failed("Existing session uses an unsupported transport. Stop it explicitly to launch again");
+        // Since 2026-10-27 only browser-identity seats get a WebRTC streamer. A seat created
+        // with the old native identity (0.3.1 and earlier) never sends an SDP offer after RESUME.
+        const char* platform=str(request,"clientPlatformName");
+        if(*platform&&!(std::strlen(platform)==7&&containsInsensitive(platform,"BROWSER")))return failed("This session was started by an older OpenNOW version and cannot stream. Stop it explicitly to launch again");
+        Session baseline=hasRetained?saved:Session{};if(!hasRetained){baseline.settings=settings;baseline.audioChannels=audioChannels;}
+        if(const char* error=acceptedProfile(session,baseline,hasRetained,audioChannels,nullptr,session_))return failed(error);
+    } else {
+        // The classic engine reads the seat's geometry from its own polls and settles HDR at
+        // ANNOUNCE: keep the recorded profile (the create echo is not a reliable HDR answer).
+        if(saved.audioChannels!=2&&saved.audioChannels!=6&&saved.audioChannels!=8)return failed("Invalid recorded classic session profile");
+        session_.settings=saved.settings;session_.audioChannels=saved.audioChannels;
+    }
+    session_.classic=classic;
     allocationSettings_=session_.settings;const unsigned channels=session_.audioChannels;const int hdr=session_.settings.hdr()?1:0;
-    if(status>=2&&status<=5) {
+    // Classic: classic::resume sends the RESUME itself, with the full native create body.
+    if(!classic&&status>=2&&status<=5) {
         char subSession[37];if(!newSubSession(subSession))return failed("Could not create resume identity. The session is retained");
         auto* body=cJSON_CreateObject();cJSON_AddNumberToObject(body,"action",2);cJSON_AddStringToObject(body,"data","RESUME");cJSON_AddNullToObject(body,"metaData");cJSON_AddNullToObject(body,"adUpdates");
         auto* data=cJSON_AddObjectToObject(body,"sessionRequestData");cJSON_AddNumberToObject(data,"appId",existingApp);cJSON_AddNumberToObject(data,"audioMode",2);cJSON_AddNumberToObject(data,"remoteControllersBitmap",1);cJSON_AddNumberToObject(data,"sdrHdrMode",hdr);
         for(const char* key:{"networkTestSessionId","internalTitle","parentSessionId"})cJSON_AddNullToObject(data,key);
         cJSON_AddItemToArray(cJSON_AddArrayToObject(data,"availableSupportedControllers"),cJSON_CreateNumber(2));cJSON_AddNumberToObject(data,"preferredController",2);
-        cJSON_AddStringToObject(data,"clientVersion","30.0");cJSON_AddStringToObject(data,"deviceHashId",device);cJSON_AddStringToObject(data,"clientPlatformName","browser");cJSON_AddNumberToObject(data,"surroundAudioInfo",0);cJSON_AddNumberToObject(data,"clientTimezoneOffset",0);cJSON_AddStringToObject(data,"clientIdentification","GFN-PC");cJSON_AddNumberToObject(data,"streamerVersion",1);cJSON_AddBoolToObject(data,"secureRTSPSupported",false);cJSON_AddStringToObject(data,"sdkVersion","1.0");cJSON_AddNumberToObject(data,"enhancedStreamMode",1);
+        cJSON_AddStringToObject(data,"clientVersion","30.0");cJSON_AddStringToObject(data,"deviceHashId",device);cJSON_AddNumberToObject(data,"surroundAudioInfo",0);cJSON_AddNumberToObject(data,"clientTimezoneOffset",0);cJSON_AddStringToObject(data,"clientIdentification","GFN-PC");
+        cJSON_AddStringToObject(data,"clientPlatformName","browser");cJSON_AddNumberToObject(data,"streamerVersion",1);cJSON_AddBoolToObject(data,"secureRTSPSupported",false);
+        cJSON_AddStringToObject(data,"sdkVersion","1.0");cJSON_AddNumberToObject(data,"enhancedStreamMode",1);
         for(const char* key:{"appLaunchMode","enablePersistingInGameSettings"})if(const auto* original=obj(request,key))cJSON_AddItemToObject(data,key,cJSON_Duplicate(original,true));
         auto* entries=cJSON_AddArrayToObject(data,"metaData");const auto count=std::to_string(channels);
         const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo","GSStreamerType"};const char* values[]={"1",subSession,count.c_str(),"WebRTC"};
@@ -776,6 +790,11 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
         if(resumed.error||resumed.status==401||resumed.status==403||(!notPaused&&(resumed.status<200||resumed.status>=300||number(statusData,"statusCode")!=1)))return failed("Cloud session resume failed. The existing session is retained");
     }
     session_.signaling[0]=session_.mediaIp[0]=0;session_.mediaPort=0;session_.signalingSource=SignalingSource::none;
+    if(classic) {
+        // The classic engine polls the seat itself (classic::resume): tick() leaves it alone.
+        recoveryBlocked_=false;view_.launchError=view_.sessionConflict=false;view_.queuePosition=view_.setupStep=-1;
+        view_.state=CloudState::queued;copy(view_.message,"Classic session resuming. Waiting for the seat...");return RecoveryResult::pending;
+    }
     // A seat this console launched already had a signaling peer: register as a reconnect, as the desktop client does.
     session_.signalingReconnect=hasRetained;
     resumePending_=true;resumeDeadline_=now+90;resumePolls_=pollFailures_=unusableReadyPolls_=0;nextPoll_=now+1;
@@ -861,8 +880,14 @@ bool Cloud::parseSession(const Response& r) noexcept {
     }
     return true;
 }
+void Cloud::classicEnded(bool released,const char* message) noexcept {
+    if(!session_.classic)return;
+    if(!released){recoveryBlocked_=true;failLaunch(message&&*message?message:"Classic session ended, but the cloud seat was not released. Stop it to launch again");return;}
+    clearSession();recoveryBlocked_=false;remote_={};remoteCount_=0;conflictUntil_=0;
+    view_.launchError=view_.sessionConflict=view_.stopFailed=false;view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");
+}
 void Cloud::tick(const char* jwt,const char* device,std::uint64_t now) noexcept {
-    if(view_.state!=CloudState::queued||now<nextPoll_)return;
+    if(view_.state!=CloudState::queued||now<nextPoll_||session_.classic)return;
     currentNow_=now;
     if(resumePending_&&(now>=resumeDeadline_||resumePolls_++>=60)){failLaunch("Cloud session resume timed out. The session is retained");return;}
     nextPoll_=now+3;char url[768];std::snprintf(url,sizeof(url),"%sv2/session/%s",*controlBase_?controlBase_:base_,session_.id);
