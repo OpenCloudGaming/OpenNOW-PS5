@@ -1681,7 +1681,7 @@ void progress(Canvas& c, const Model& m) {
     if(game)gameHeader(c,*game);
     const Color tone=queue?yellow:accent;
     statusPill(c,1800,93,connecting?"CONNECTING":queue?"IN QUEUE":queued?"PREPARING":cv.resuming?"RESUMING":"STARTING",tone);
-    eyebrow(c,120,223,connecting?"Connecting your stream":cv.resuming?"Resuming your session":"Starting your session",tone,16);
+    eyebrow(c,120,223,cv.resuming?"Resuming your session":connecting?"Connecting your stream":"Starting your session",tone,16);
     const auto copy=launchCopy(cv,connecting);const char* head=copy.head;const char* text=copy.text;
     const bool dial=queue||setup;
     fitted(c,Face::black,80,120,293,head,dial?1060:1680,face,-0.02f);

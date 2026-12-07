@@ -751,6 +751,8 @@ void* worker(void*) {
         const auto result=cloud.recover(login.cloudToken(),id,now,store.defaults,audioCapacity,
             retained?&retainedSession:nullptr,!retained||retainedProfile.resumeAllowed,requested);
         resumeAllowed=!retained||std::strcmp(cloud.session().id,retainedSession.id)||retainedProfile.resumeAllowed;
+        // The saved session came back (at startup or on a later retry): the launch screen tells it as a resume.
+        if(retained&&*cloud.session().id&&!std::strcmp(cloud.session().id,retainedSession.id))resuming=true;
 #ifndef OPENNOW_HOST_PREVIEW
         // Startup resume diagnostics (media.log); the host preview has no media log.
         {
