@@ -2,6 +2,7 @@
 #include "demo_renderer.hpp"
 #include "gfn.hpp"
 #include "app_storage.h"
+#include "store_choices.hpp"
 #include "settings_file.hpp"
 #include "session_file.hpp"
 #include "ui/stream_store.hpp"
@@ -170,6 +171,21 @@ std::atomic_bool tileCancel{false};
 std::atomic_bool tileRunning{false};
 bool confirmSignOut=false;
 bool confirmClose=false; // the "Close OpenNOW?" sheet is open (render thread only)
+// Store chosen on a game's detail page, by title, kept across launches in stores.bin (render thread only).
+opennow::storeChoices::Choices storeChoices;
+void rememberStore(const opennow::Game& game) noexcept {
+    // Best effort: an unsaved choice still holds until OpenNOW closes.
+    if(storeChoices.remember(game.title,game.store))(void)opennow::storeChoices::save(OPENNOW_STORE_CHOICES_PATH,storeChoices);
+}
+// The entry a game's poster stands for: the store last chosen for it, else the first store where it is owned.
+unsigned preferredEntry(const opennow::CloudView& view,unsigned index) noexcept {
+    unsigned siblings[16];
+    const unsigned count=opennow::ui::storeSiblings(view,index,siblings,16);
+    if(!count)return index;
+    if(const char* store=storeChoices.find(view.games[index].title))
+        for(unsigned i=0;i<count;++i)if(!std::strcmp(view.games[siblings[i]].store,store))return siblings[i];
+    return siblings[0];
+}
 opennow::StreamSettings draft{};
 opennow::StreamSettings proposal{};
 unsigned draftRevision=0;
@@ -1569,8 +1585,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             unsigned siblings[16];
             const unsigned siblingCount=opennow::ui::storeSiblings(view,b.focus,siblings,16);
             for(unsigned i=0;i<siblingCount;++i)if(siblings[i]==b.focus) {
+                const unsigned before=b.focus;
                 if((pressed&PS5_PAD_BUTTON_LEFT)&&i>0)b.focus=siblings[i-1];
                 else if((pressed&PS5_PAD_BUTTON_RIGHT)&&i+1<siblingCount)b.focus=siblings[i+1];
+                if(b.focus!=before)rememberStore(view.games[b.focus]);
                 break;
             }
             if(pressed&PS5_PAD_BUTTON_CROSS)launchFocused(detailSection,choices[detailChoice]);
@@ -1638,15 +1656,19 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                 Browser& b=browserFor(section);
                 const unsigned columns=opennow::ui::gridColumns(section);
                 if(view.state==CloudState::catalog&&view.count) {
-                    const unsigned rows=(view.count+columns-1)/columns;
-                    if(pressed&PS5_PAD_BUTTON_LEFT){if(b.focus>0)--b.focus;else if(view.page>0)requestPage(section,view.page-1,2,-1);}
-                    if(pressed&PS5_PAD_BUTTON_RIGHT){if(b.focus+1<view.count)++b.focus;else if(view.hasNext)requestPage(section,view.page+1,1);}
-                    if(pressed&PS5_PAD_BUTTON_UP){if(b.focus>=columns)b.focus-=columns;else if(view.page>0)requestPage(section,view.page-1,2,-1);}
+                    // The grid shows one poster per game (store variants share it): move between posters.
+                    unsigned entries[opennow::ui::maxGames];
+                    const unsigned games=opennow::ui::gameSlots(view,entries,opennow::ui::maxGames);
+                    const unsigned slot=std::min(opennow::ui::gameSlot(view,b.focus),games-1);
+                    const unsigned rows=(games+columns-1)/columns;
+                    if(pressed&PS5_PAD_BUTTON_LEFT){if(slot>0)b.focus=entries[slot-1];else if(view.page>0)requestPage(section,view.page-1,2,-1);}
+                    if(pressed&PS5_PAD_BUTTON_RIGHT){if(slot+1<games)b.focus=entries[slot+1];else if(view.hasNext)requestPage(section,view.page+1,1);}
+                    if(pressed&PS5_PAD_BUTTON_UP){if(slot>=columns)b.focus=entries[slot-columns];else if(view.page>0)requestPage(section,view.page-1,2,-1);}
                     if(pressed&PS5_PAD_BUTTON_DOWN){
-                        if(b.focus/columns+1<rows)b.focus=std::min(b.focus+columns,view.count-1);
+                        if(slot/columns+1<rows)b.focus=entries[std::min(slot+columns,games-1)];
                         else if(view.hasNext)requestPage(section,view.page+1,1);
                     }
-                    if(pressed&PS5_PAD_BUTTON_CROSS){detailOpen=true;detailSection=section;detailChoice=0;}
+                    if(pressed&PS5_PAD_BUTTON_CROSS){b.focus=preferredEntry(view,b.focus);detailOpen=true;detailSection=section;detailChoice=0;}
                 } else if(pressed&PS5_PAD_BUTTON_CROSS) {
                     if(view.state==CloudState::failed)requestPage(section,b.pending>=0?static_cast<unsigned>(b.pending):view.page,view.count?1:0);
                     else if(screen==Screen::catalogEmpty&&view.hasNext)requestPage(section,view.page+1,1);
@@ -1777,8 +1799,10 @@ int main(int argc,char** argv) {
     game(publishedLibrary,5,"Dungeons II","STEAM","","",true);
     publishedLibrary.state=CloudState::catalog;publishedLibrary.count=6;publishedLibrary.revision=1;
     for(unsigned i=0;i<4;++i)game(publishedCloud,i,covers[i][0],covers[i][1],covers[i][2],covers[i][3],i==0);
-    for(unsigned i=0;i<10;++i)game(publishedCloud,4+i,extra[i][0],extra[i][1],"","",false);
-    publishedCloud.state=CloudState::catalog;publishedCloud.count=14;publishedCloud.revision=1;publishedCloud.hasNext=true;
+    for(unsigned i=0;i<10;++i)game(publishedCloud,4+i,extra[i][0],extra[i][1],"","",i==1);
+    // Cyberpunk 2077 also on GOG and Epic; Dungeons II owned on Steam only, so Steam's logo comes first.
+    game(publishedCloud,14,"Cyberpunk 2077","GOG","","",false);game(publishedCloud,15,"Cyberpunk 2077","EPIC","","",false);
+    publishedCloud.state=CloudState::catalog;publishedCloud.count=16;publishedCloud.revision=1;publishedCloud.hasNext=true;
     publishedCloud.current=publishedLibrary.games[0];
     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Choose a game and store");
     if(name.rfind("signin",0)==0) {
@@ -1938,6 +1962,7 @@ int main(int argc,char** argv) {
     {
         opennow::settingsFile::Saved saved;
         if(opennow::settingsFile::load(OPENNOW_SETTINGS_PATH,saved)==opennow::settingsFile::Status::loaded){artworkWanted=saved.artworkCache;closeConfirmWanted=saved.confirmClose;}
+        opennow::storeChoices::load(OPENNOW_STORE_CHOICES_PATH,storeChoices);
         cache.setDiskEnabled(artworkWanted);
     }
     void* thread=nullptr;

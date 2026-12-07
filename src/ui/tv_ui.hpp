@@ -47,7 +47,13 @@ const CloudView& catalogFor(Section section,const CloudView& session,const Cloud
 unsigned settingsRows(SettingsPane pane) noexcept;
 
 unsigned qualifiedPresets(StreamProfile* out, unsigned capacity, bool (*available)(const StreamSettings&)) noexcept;
+// Entries of the same game (same title) on other stores, the owned stores first, including index itself.
 unsigned storeSiblings(const CloudView& cloud, unsigned index, unsigned* out, unsigned capacity) noexcept;
+// One poster per game: store variants (same title) share the slot of their first entry.
+// gameSlots lists those first entries in grid order; gameSlot gives an entry's slot (count when out of range).
+constexpr unsigned maxGames=sizeof(CloudView::games)/sizeof(Game);
+unsigned gameSlots(const CloudView& cloud, unsigned* out, unsigned capacity) noexcept;
+unsigned gameSlot(const CloudView& cloud, unsigned index) noexcept;
 
 struct SettingsInfo {
     bool saved=false;

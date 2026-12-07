@@ -7,7 +7,7 @@ static const char app_root[] = OPENNOW_SANDBOX_APP_ROOT;
 static const char storage_root[] = OPENNOW_SANDBOX_STORAGE_ROOT;
 
 #define APP_FILES(X) X("assets/cacert.pem") X("assets/forwarder-template") X("opennow-tile-installer.elf")
-#define STORAGE_FILES(X) X("account.bin") X("settings.bin") X("session.bin") X("artwork") \
+#define STORAGE_FILES(X) X("account.bin") X("settings.bin") X("session.bin") X("stores.bin") X("artwork") \
     X("network.log") X("media.log") X("ui-perf.log") X("video-sps.bin") X("live-video.status") X("tile-stage") \
     X("classic-probe") X("classic-stream.log") X("classic-stream.prev.log")
 #define NAME(n) n,

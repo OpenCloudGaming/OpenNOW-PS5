@@ -440,7 +440,12 @@ void shimmer(Canvas& c, const Model& m, float x, float y, float w, float h, floa
     }
     c.setClip(saved);
 }
-void poster(Canvas& c, const Model& m, const Game& game, unsigned index, float x, float y, bool focused) {
+void poster(Canvas& c, const Model& m, const CloudView& v, unsigned entry, unsigned index, float x, float y, bool focused) {
+    const Game& game=v.games[entry];
+    // One mark per store this game is available on (its store variants share this poster), owned stores first.
+    unsigned siblings[4];
+    const unsigned stores=storeSiblings(v,entry,siblings,4);
+    const char* store=stores?v.games[siblings[0]].store:game.store;
     art::State state=art::State::missing;
     if(m.art&&*game.art)state=m.art->want(game.art,art::Kind::tile,m.frame);
     const bool ready=state==art::State::ready;
@@ -449,15 +454,18 @@ void poster(Canvas& c, const Model& m, const Game& game, unsigned index, float x
     const float shown=follow(m,motionKey(coverAnim,section,index),ready?1.0f:0.0f,14,0.004f);
     const float w=posterW*zoom, h=posterH*zoom, px=x-(w-posterW)/2, py=y-(h-posterH)/2, radius=posterRadius*zoom;
     if(shown<1) {
-        c.roundRect(px,py,w,h,radius,storeInfo(game.store).color);
+        c.roundRect(px,py,w,h,radius,storeInfo(store).color);
         if(state==art::State::loading)shimmer(c,m,px,py,w,h,radius);
         const unsigned lines=drawWrapped(c,Face::black,15,0,0,19,game.title,posterW-24,3,face,255,false);
         drawWrapped(c,Face::black,15,px+12,py+h-8-32-8-lines*19.0f,19,game.title,posterW-24,3,face,alphaOf(1-shown));
     }
     if(shown>0)m.art->draw(c,game.art,art::Kind::tile,px,py,w,h,radius,alphaOf(shown));
     c.scrim(px,py,w,h,radius,0.6f,black,alphaOf(0.82f));
-    c.roundRect(px+8,py+h-8-32,32,32,16,black,140);
-    storeMark(c,px+8+16,py+h-8-16,24,game.store);
+    for(unsigned i=0;i<stores;++i) {
+        const float mx=px+8+i*36.0f;
+        c.roundRect(mx,py+h-8-32,32,32,16,black,140);
+        storeMark(c,mx+16,py+h-8-16,24,v.games[siblings[i]].store);
+    }
     if(!focused)c.roundRectStroke(px,py,w,h,radius,1,face,seamAlpha);
 }
 void pageTile(Canvas& c, float x, float y, bool loading) {
@@ -470,14 +478,17 @@ void pageTile(Canvas& c, float x, float y, bool loading) {
 }
 struct GridLayout { float x, y, stepX, stepY, clip; unsigned columns; };
 void posterGrid(Canvas& c, const Model& m, const CloudView& v, unsigned focus, const GridLayout& g) {
-    const unsigned focusRow=focus/g.columns, top=focusRow>0?focusRow-1:0;
+    unsigned entries[maxGames];
+    const unsigned games=gameSlots(v,entries,maxGames);
+    const unsigned focusSlot=std::min(gameSlot(v,focus),games);
+    const unsigned focusRow=focusSlot/g.columns, top=focusRow>0?focusRow-1:0;
     const bool pageTileShown=v.hasNext||v.state==CloudState::loading;
-    const unsigned slots=v.count+(pageTileShown?1:0), rows=(slots+g.columns-1)/g.columns;
+    const unsigned slots=games+(pageTileShown?1:0), rows=(slots+g.columns-1)/g.columns;
     const std::uint32_t section=static_cast<std::uint32_t>(m.section);
     constexpr float rowOmega=22;
     const float scroll=follow(m,motionKey(scrollAnim,section),static_cast<float>(top),rowOmega,0.002f);
     const float ringRow=follow(m,motionKey(ringAnim,section),static_cast<float>(focusRow),rowOmega,0.002f);
-    const float ringColumn=follow(m,motionKey(ringAnim,section,1),static_cast<float>(focus%g.columns),36,0.002f);
+    const float ringColumn=follow(m,motionKey(ringAnim,section,1),static_cast<float>(focusSlot%g.columns),36,0.002f);
     const float clipTop=g.y-24;
     const Clip saved=c.clip();
     c.setClip(0,clipTop,1920,g.clip-clipTop);
@@ -491,12 +502,12 @@ void posterGrid(Canvas& c, const Model& m, const CloudView& v, unsigned focus, c
             if(index>=slots)break;
             const float x=g.x+col*g.stepX;
             if(!visible) {
-                if(index<v.count&&m.art&&*v.games[index].art)m.art->want(v.games[index].art,art::Kind::tile,m.frame,true);
-            } else if(index<v.count)poster(c,m,v.games[index],index,x,y,index==focus);
+                if(index<games&&m.art&&*v.games[entries[index]].art)m.art->want(v.games[entries[index]].art,art::Kind::tile,m.frame,true);
+            } else if(index<games)poster(c,m,v,entries[index],index,x,y,index==focusSlot);
             else pageTile(c,x,y,v.state==CloudState::loading);
         }
     }
-    if(focus<v.count) {
+    if(focusSlot<games) {
         const float w=posterW*1.04f, h=posterH*1.04f;
         focusFrame(c,g.x+ringColumn*g.stepX-(w-posterW)/2,g.y+(ringRow-scroll)*g.stepY-(h-posterH)/2,w,h,posterRadius*1.04f);
     }
@@ -566,7 +577,8 @@ void gamePanel(Canvas& c, const Model& m, const CloudView& v, unsigned focus, bo
     }
     const Game& game=v.games[focus];
     char text[192];
-    std::snprintf(text,sizeof(text),"%s \xC2\xB7 game %u of %u",storeName(game.store),focus+1,v.count);
+    unsigned entries[maxGames];
+    std::snprintf(text,sizeof(text),"%s \xC2\xB7 game %u of %u",storeName(game.store),gameSlot(v,focus)+1,gameSlots(v,entries,maxGames));
     eyebrow(c,ix,y+46,text,muted,14,iw);
     const unsigned lines=drawWrapped(c,Face::black,40,ix,y+58,46,game.title,iw,2,face);
     float at=y+58+lines*46.0f;
@@ -619,8 +631,10 @@ void libraryScreen(Canvas& c, const Model& m) {
     const Message msg=hasGames?Message{}:catalogMessage(m,body,sizeof(body));
     searchField(c,96,126,440,storeCatalogText(m,text,sizeof(text)),false);
     if(hasGames||v.count) {
-        if(v.page||v.hasNext)std::snprintf(text,sizeof(text),"%u games in your library \xC2\xB7 page %u",v.count,v.page+1);
-        else std::snprintf(text,sizeof(text),"%u games in your library",v.count);
+        unsigned entries[maxGames];
+        const unsigned games=gameSlots(v,entries,maxGames);
+        if(v.page||v.hasNext)std::snprintf(text,sizeof(text),"%u games in your library \xC2\xB7 page %u",games,v.page+1);
+        else std::snprintf(text,sizeof(text),"%u game%s in your library",games,games==1?"":"s");
         upper(text);
         labelRight(c,Face::mono,15,1824,156,text,muted,0.09f);
     }
@@ -647,7 +661,8 @@ void storeStrip(Canvas& c, const CloudView& v, unsigned focus) {
     std::snprintf(text,sizeof(text),"In your %s library",storeName(game.store));
     if(game.owned)facts+=22+1+22+17+textWidth(Face::extrabold,17,text);
     fitted(c,Face::black,26,x+29,cy-12,game.title,w-facts-80,face);
-    char sub[96];std::snprintf(sub,sizeof(sub),"%s \xC2\xB7 game %u of %u \xC2\xB7 page %u",storeName(game.store),focus+1,v.count,v.page+1);
+    unsigned entries[maxGames];
+    char sub[96];std::snprintf(sub,sizeof(sub),"%s \xC2\xB7 game %u of %u \xC2\xB7 page %u",storeName(game.store),gameSlot(v,focus)+1,gameSlots(v,entries,maxGames),v.page+1);
     label(c,Face::bold,16,x+29,cy+18,sub,muted);
     float at=x+w-29-facts;
     at+=label(c,Face::mono,13,at,cy,"AVAILABLE ON",muted,0.12f)+22;
@@ -672,8 +687,10 @@ void storeScreen(Canvas& c, const Model& m, bool hints=true) {
     const float tw=fitted(c,Face::black,40,96,166,text,900,face,-0.02f);
     searchField(c,96+tw+28,136,std::min(560.0f,1824-420-(96+tw+28)),*m.searchText?"New search":"Search all games",false);
     if(v.count) {
-        if(v.hasNext)std::snprintf(text,sizeof(text),"Page %u \xC2\xB7 %u loaded \xC2\xB7 more available",v.page+1,v.count);
-        else std::snprintf(text,sizeof(text),"Page %u \xC2\xB7 %u loaded",v.page+1,v.count);
+        unsigned entries[maxGames];
+        const unsigned games=gameSlots(v,entries,maxGames);
+        if(v.hasNext)std::snprintf(text,sizeof(text),"Page %u \xC2\xB7 %u loaded \xC2\xB7 more available",v.page+1,games);
+        else std::snprintf(text,sizeof(text),"Page %u \xC2\xB7 %u loaded",v.page+1,games);
         upper(text);
         labelRight(c,Face::mono,15,1824,173,text,muted,0.09f);
     }
@@ -1959,11 +1976,34 @@ unsigned qualifiedPresets(StreamProfile* out, unsigned capacity, bool (*availabl
     return count;
 }
 
+namespace {
+bool firstOfTitle(const CloudView& cloud, unsigned index) noexcept {
+    for(unsigned i=0;i<index;++i)if(std::strcmp(cloud.games[i].title,cloud.games[index].title)==0)return false;
+    return true;
+}
+}
+unsigned gameSlots(const CloudView& cloud, unsigned* out, unsigned capacity) noexcept {
+    unsigned count=0;
+    for(unsigned i=0;i<cloud.count&&count<capacity;++i)if(firstOfTitle(cloud,i))out[count++]=i;
+    return count;
+}
+unsigned gameSlot(const CloudView& cloud, unsigned index) noexcept {
+    if(index>=cloud.count)return cloud.count;
+    unsigned slot=0;
+    for(unsigned i=0;i<cloud.count;++i) {
+        if(!firstOfTitle(cloud,i))continue;
+        if(std::strcmp(cloud.games[i].title,cloud.games[index].title)==0)return slot;
+        ++slot;
+    }
+    return cloud.count;
+}
 unsigned storeSiblings(const CloudView& cloud, unsigned index, unsigned* out, unsigned capacity) noexcept {
     if(index>=cloud.count||!capacity)return 0;
+    // Stores where the game is owned come first, then the others, each in catalog order.
     unsigned count=0;
-    for(unsigned i=0;i<cloud.count&&count<capacity;++i)
-        if(i==index||std::strcmp(cloud.games[i].title,cloud.games[index].title)==0)out[count++]=i;
+    for(int owned=1;owned>=0;--owned)
+        for(unsigned i=0;i<cloud.count&&count<capacity;++i)
+            if((i==index||std::strcmp(cloud.games[i].title,cloud.games[index].title)==0)&&cloud.games[i].owned==(owned==1))out[count++]=i;
     return count;
 }
 
