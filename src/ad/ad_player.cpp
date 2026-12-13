@@ -386,14 +386,17 @@ const char* Player::loadHls(const std::string& text,const char* url,std::vector<
         const char* error=!fetched?"download failed":parseHls(std::string(body.begin(),body.end()),audioUrl,audioList);
         if(!error&&audioList.master)error="nested master playlist";
         if(!error)error=segments(audioList,sound,audio,maxFile-file.size());
-        if(!error&&audio.audio.present) {
-            const std::size_t shift=file.size();
-            file.insert(file.end(),sound.begin(),sound.end());
-            for(auto& sample:audio.audio.samples)sample.offset+=shift;
-            mp4.audio=audio.audio;
-        } else if(running_) {
-            char note[128];std::snprintf(note,sizeof(note),"AD HLS sound not loaded: %s",error?error:"no AAC track");opennow_media_note(note);
+        if(!error&&!audio.audio.present)error="no sound track";
+        if(error) {
+            // The ad's own sound failed: this file would play silent. Another file may not.
+            char note[128];std::snprintf(note,sizeof(note),"AD HLS sound not loaded: %s",error);
+            if(running_)opennow_media_note(note);
+            return "HLS sound rendition could not be loaded";
         }
+        const std::size_t shift=file.size();
+        file.insert(file.end(),sound.begin(),sound.end());
+        for(auto& sample:audio.audio.samples)sample.offset+=shift;
+        mp4.audio=audio.audio;
     }
     return nullptr;
 }

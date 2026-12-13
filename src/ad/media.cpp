@@ -47,7 +47,8 @@ std::uint64_t number(const std::string& s) {
 HlsRange byteRange(const std::string& value,const HlsRange& previous) {
     HlsRange r;r.set=true;r.length=number(value);
     const std::size_t at=value.find('@');
-    r.offset=at!=std::string::npos?number(value.substr(at+1)):previous.offset+previous.length;
+    r.explicitOffset=at!=std::string::npos;
+    r.offset=r.explicitOffset?number(value.substr(at+1)):previous.offset+previous.length;
     return r;
 }
 // Every codec of a CODECS list is one the player decodes (H.264, HEVC, VP8/VP9, AAC, Opus); an
@@ -57,7 +58,7 @@ bool playableCodecs(const std::string& codecs) {
     while(at<codecs.size()) {
         std::size_t end=codecs.find(',',at);if(end==std::string::npos)end=codecs.size();
         std::string codec=codecs.substr(at,end-at);
-        while(!codec.empty()&&codec.front()==' ')codec.erase(0,1);
+        codec.erase(0,codec.find_first_not_of(' '));
         bool known=codec.empty();
         for(const char* prefix:{"avc1","avc3","hvc1","hev1","vp08","vp09","mp4a.40","opus"})known=known||iequalsPrefix(codec.c_str(),prefix);
         if(!known)return false;
@@ -136,7 +137,7 @@ const char* parseHls(const std::string& text,const std::string& url,HlsPlaylist&
         std::size_t end=text.find('\n',at);if(end==std::string::npos)end=text.size();
         std::string line=text.substr(at,end-at);at=end+1;
         while(!line.empty()&&(line.back()=='\r'||line.back()==' '||line.back()=='\t'))line.pop_back();
-        while(!line.empty()&&(line.front()==' '||line.front()=='\t'))line.erase(0,1);
+        line.erase(0,line.find_first_not_of(" \t"));
         if(line.empty())continue;
         if(line[0]=='#') {
             if(startsWith(line,"#EXT-X-STREAM-INF:")) {
@@ -206,7 +207,7 @@ const char* parseHls(const std::string& text,const std::string& url,HlsPlaylist&
         if(!resolveUrl(url,line,part.url))return "HLS segment URL refused";
         if(nextRange.set) {
             // A range without an offset continues the previous range of the same resource only.
-            if(part.url!=lastRangeUrl&&nextRange.offset==lastRange.offset+lastRange.length&&lastRange.set)nextRange.offset=0;
+            if(part.url!=lastRangeUrl&&!nextRange.explicitOffset)nextRange.offset=0;
             part.range=nextRange;lastRange=nextRange;lastRangeUrl=part.url;
         }
         nextRange=HlsRange{};

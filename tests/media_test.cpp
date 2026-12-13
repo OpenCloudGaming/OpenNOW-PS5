@@ -139,6 +139,12 @@ int main(){
     assert(list.keys.size()==1&&list.keys[0]=="https://c.example/k.key"&&list.segments.size()==3);
     assert(list.segments[0].key==0&&list.segments[0].iv[15]==7&&list.segments[0].iv[14]==0);
     assert(list.segments[1].key==0&&list.segments[1].iv[0]==0&&list.segments[1].iv[15]==0x0f&&list.segments[2].key==-1);
+    // An explicit offset is kept even on another file and even when it equals the previous end.
+    assert(!parseHls("#EXTM3U\n#EXTINF:6,\n#EXT-X-BYTERANGE:1000@0\na.mp4\n#EXTINF:6,\n#EXT-X-BYTERANGE:1000@1000\nb.mp4\n#EXTINF:6,\n#EXT-X-BYTERANGE:500\nc.mp4\n",
+                     "https://c.example/m.m3u8",list));
+    assert(list.segments[1].range.offset==1000&&list.segments[2].range.offset==0);
+    // Long runs of leading blanks are trimmed in one pass.
+    assert(!parseHls("#EXTM3U\n#EXTINF:6,\n"+std::string(200000,' ')+"a.ts\n","https://c.example/m.m3u8",list)&&list.segments[0].url=="https://c.example/a.ts");
     assert(parseHls("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:6,\na.ts\n","https://c.example/m.m3u8",list));
     assert(parseHls("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"skd://x\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n#EXTINF:6,\na.ts\n","https://c.example/m.m3u8",list));
     assert(!parseHls("#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:6,\na.ts\n","https://c.example/m.m3u8",list)&&list.segments.size()==1);

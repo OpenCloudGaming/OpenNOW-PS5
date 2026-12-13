@@ -17,7 +17,7 @@ const char* containerName(Container) noexcept;
 // Resolves a playlist reference against the playlist's own URL. HTTPS only: false otherwise.
 bool resolveUrl(const std::string& base,const std::string& reference,std::string& out);
 
-struct HlsRange {std::uint64_t offset=0,length=0;bool set=false;};
+struct HlsRange {std::uint64_t offset=0,length=0;bool set=false,explicitOffset=false;};
 // key: index in HlsPlaylist::keys of the AES-128 key the part is encrypted with, -1 in clear.
 struct HlsPart {std::string url;HlsRange range;int key=-1;std::uint8_t iv[16]{};};
 struct HlsPlaylist {

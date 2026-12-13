@@ -892,12 +892,21 @@ void Cloud::parseAds(const cJSON* sess) noexcept {
         int score=adMediaScore(url,profile,mime);
         if(score<0)return;
         Candidate c{};
-        if(https)std::snprintf(c.url,sizeof(c.url),"%s",url);
+        // A URL that does not fit is refused whole, never truncated.
+        if(https){if(!copy(c.url,url))return;}
         // Ad CDNs serve the same path over HTTPS: try it, after every HTTPS file.
         else if(plain&&std::strlen(url)+1<sizeof(c.url)){std::snprintf(c.url,sizeof(c.url),"https://%s",url+7);score-=1000;}
-        if(!adMediaUrl(c.url)||count>=sizeof(found)/sizeof(found[0]))return;
-        for(unsigned i=0;i<count;++i)if(!std::strcmp(found[i].url,c.url))return;
-        c.score=score;found[count++]=c;
+        if(!adMediaUrl(c.url))return;
+        c.score=score;
+        // The same file offered twice keeps its better score (HTTPS over the upgraded HTTP).
+        for(unsigned i=0;i<count;++i)if(!std::strcmp(found[i].url,c.url)){found[i].score=std::max(found[i].score,score);return;}
+        if(count<sizeof(found)/sizeof(found[0])){found[count++]=c;return;}
+        // Full: a better file replaces the worst kept one (the latest of equals); order is kept.
+        unsigned worst=0;
+        for(unsigned i=1;i<count;++i)if(found[i].score<=found[worst].score)worst=i;
+        if(found[worst].score>=score)return;
+        for(unsigned i=worst;i+1<count;++i)found[i]=found[i+1];
+        found[count-1]=c;
     };
     const cJSON* file;
     cJSON_ArrayForEach(file,obj(first,"adMediaFiles")) {
