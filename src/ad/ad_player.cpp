@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ad_player.hpp"
 #include "mp4.hpp"
+#include "media.hpp"
 #include "../app_storage.h"
 #include "../demo_renderer.hpp"
 #include "../stream/video_geometry.hpp"
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <ctime>
 #include <curl/curl.h>
+#include <mbedtls/aes.h>
 #ifdef OPENNOW_PS5
 #include "../platform/console_curl.h"
 #endif
@@ -18,7 +20,12 @@ extern "C" {
 #include <libswscale/swscale.h>
 // FFmpeg 7.0 FFCodec starts with its public AVCodec, pinned by PacBrew (as in Media).
 extern const AVCodec ff_h264_decoder;
+extern const AVCodec ff_hevc_decoder;
+extern const AVCodec ff_vp8_decoder;
+extern const AVCodec ff_vp9_decoder;
 extern const AVCodec ff_aac_decoder;
+extern const AVCodec ff_opus_decoder;
+extern const AVCodec ff_vorbis_decoder;
 int scePthreadCreate(void**,const void*,void*(*)(void*),void*,const char*);
 int scePthreadJoin(void*,void**);
 int sceKernelUsleep(unsigned);
@@ -30,30 +37,40 @@ namespace opennow::ad {
 namespace {
 constexpr std::size_t maxFile=32u*1024*1024;
 constexpr unsigned outputRate=48000,block=256;
+constexpr std::size_t maxPlaylist=1u*1024*1024;
 struct Download {
-    unsigned char* data=nullptr;
-    std::size_t size=0,capacity=0;
+    std::vector<std::uint8_t>* out=nullptr;
+    std::size_t limit=0,received=0;
     const std::atomic_bool* running=nullptr;
 };
 std::size_t write(char* bytes,std::size_t size,std::size_t count,void* context) noexcept {
     auto& d=*static_cast<Download*>(context);
     const std::size_t n=size*count;
-    if(!d.running->load()||(size&&count>maxFile/size)||n>maxFile-d.size)return 0;
-    if(d.size+n>d.capacity) {
-        std::size_t capacity=d.capacity?d.capacity:4u*1024*1024;
-        while(capacity<d.size+n)capacity*=2;
-        capacity=std::min(capacity,maxFile);
-        auto* grown=static_cast<unsigned char*>(std::realloc(d.data,capacity));
-        if(!grown)return 0;
-        d.data=grown;d.capacity=capacity;
-    }
-    std::memcpy(d.data+d.size,bytes,n);d.size+=n;
+    if(!d.running->load()||(size&&count>maxFile/size)||n>d.limit-d.received)return 0;
+    if(d.out->capacity()<d.out->size()+n)d.out->reserve(std::max(d.out->size()+n,std::min(d.out->size()*2+(1u<<20),d.out->size()+d.limit)));
+    d.out->insert(d.out->end(),reinterpret_cast<const std::uint8_t*>(bytes),reinterpret_cast<const std::uint8_t*>(bytes)+n);d.received+=n;
     return n;
 }
 int progress(void* context,curl_off_t,curl_off_t,curl_off_t,curl_off_t) noexcept {
     return static_cast<Download*>(context)->running->load()?0:1;
 }
 std::uint64_t nowUs() noexcept {return sceKernelGetProcessTime();}
+// HLS AES-128: CBC with PKCS#7 padding over the whole part, decrypted in place.
+bool decryptPart(std::vector<std::uint8_t>& data,std::size_t from,const std::uint8_t (&key)[16],const std::uint8_t (&iv)[16]) noexcept {
+    const std::size_t length=data.size()-from;
+    if(!length||length%16)return false;
+    mbedtls_aes_context aes;mbedtls_aes_init(&aes);
+    std::uint8_t chain[16];std::memcpy(chain,iv,16);
+    const bool ok=!mbedtls_aes_setkey_dec(&aes,key,128)&&
+        !mbedtls_aes_crypt_cbc(&aes,MBEDTLS_AES_DECRYPT,length,chain,data.data()+from,data.data()+from);
+    mbedtls_aes_free(&aes);
+    if(!ok)return false;
+    const unsigned pad=data.back();
+    if(!pad||pad>16||pad>length)return false;
+    for(std::size_t i=data.size()-pad;i<data.size();++i)if(data[i]!=pad)return false;
+    data.resize(data.size()-pad);
+    return true;
+}
 void waitBriefly(pthread_cond_t& cond,pthread_mutex_t& lock) noexcept {
     timespec until{};
     if(clock_gettime(CLOCK_REALTIME,&until)){pthread_mutex_unlock(&lock);sceKernelUsleep(5000);pthread_mutex_lock(&lock);return;}
@@ -71,9 +88,10 @@ bool Player::start(const QueueAd& ad) noexcept {
     stop();
     if(!*ad.id)return false;
     std::snprintf(adId_,sizeof(adId_),"%s",ad.id);
-    std::snprintf(url_,sizeof(url_),"%s",ad.url);
+    ad_=ad;
     pthread_mutex_lock(&lock_);
     eventCount_=0;startSent_=endSent_=false;current_=-1;queueCount_=0;
+    trackStart_.clear();trackComplete_.clear();
     for(auto& busy:slotBusy_)busy=false;
     ringRead_=ringWrite_=0;audioDecoded_=true;
     pthread_mutex_unlock(&lock_);
@@ -99,6 +117,58 @@ void Player::stop() noexcept {
     pthread_mutex_unlock(&lock_);
     if(scaler_){sws_freeContext(scaler_);scaler_=nullptr;}
     playing_=false;loading_=false;adId_[0]=0;
+}
+namespace {
+std::size_t discard(char*,std::size_t size,std::size_t count,void*) noexcept {return size*count;}
+}
+void Player::fireTrackers(AdAction action) noexcept {
+    std::vector<std::string> urls;
+    pthread_mutex_lock(&lock_);
+    if(action==AdAction::start)urls.swap(trackStart_);
+    else if(action==AdAction::finish)urls.swap(trackComplete_);
+    pthread_mutex_unlock(&lock_);
+    if(urls.empty())return;
+    CURLM* multi=curl_multi_init();
+    if(!multi)return;
+    std::vector<CURL*> handles;
+    const auto random=static_cast<unsigned>(nowUs()*2654435761u);
+    for(std::size_t i=0;i<urls.size();++i) {
+        const std::string target=vastTrackerUrl(urls[i],random+static_cast<unsigned>(i),static_cast<long long>(std::time(nullptr)));
+        CURL* easy=curl_easy_init();
+        if(!easy)continue;
+        curl_easy_setopt(easy,CURLOPT_URL,target.c_str()); // copied by curl
+        curl_easy_setopt(easy,CURLOPT_PROTOCOLS_STR,"https");
+        curl_easy_setopt(easy,CURLOPT_REDIR_PROTOCOLS_STR,"https");
+        curl_easy_setopt(easy,CURLOPT_FOLLOWLOCATION,1L);
+        curl_easy_setopt(easy,CURLOPT_MAXREDIRS,5L);
+        curl_easy_setopt(easy,CURLOPT_PROXY,"");
+        curl_easy_setopt(easy,CURLOPT_USERAGENT,"Mozilla/5.0 (PlayStation; PlayStation 5) OpenNOW-PS5");
+        curl_easy_setopt(easy,CURLOPT_CONNECTTIMEOUT,3L);
+        curl_easy_setopt(easy,CURLOPT_TIMEOUT,4L);
+        curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L);
+        curl_easy_setopt(easy,CURLOPT_WRITEFUNCTION,&discard);
+        curl_easy_setopt(easy,CURLOPT_SSL_VERIFYPEER,1L);
+        curl_easy_setopt(easy,CURLOPT_SSL_VERIFYHOST,2L);
+#ifdef OPENNOW_PS5
+        console_curl_setup(easy);
+        curl_easy_setopt(easy,CURLOPT_CAINFO,OPENNOW_CACERT_PATH);
+#endif
+        if(curl_multi_add_handle(multi,easy)!=CURLM_OK){curl_easy_cleanup(easy);continue;}
+        handles.push_back(easy);
+    }
+    const std::uint64_t until=nowUs()+5000000;
+    int active=1;
+    while(active&&nowUs()<until) {
+        if(curl_multi_perform(multi,&active)!=CURLM_OK)break;
+        if(active)curl_multi_wait(multi,nullptr,0,100,nullptr);
+    }
+    unsigned sent=0;
+    CURLMsg* message;int queued;
+    while((message=curl_multi_info_read(multi,&queued)))if(message->msg==CURLMSG_DONE&&message->data.result==CURLE_OK)++sent;
+    for(CURL* easy:handles){curl_multi_remove_handle(multi,easy);curl_easy_cleanup(easy);}
+    curl_multi_cleanup(multi);
+    char note[80];std::snprintf(note,sizeof(note),"AD VAST %s trackers: %u/%zu sent",action==AdAction::start?"start":"complete",sent,urls.size());
+    opennow_media_note(note);
 }
 bool Player::takeEvent(PlayerEvent& out) noexcept {
     pthread_mutex_lock(&lock_);
@@ -172,18 +242,24 @@ void* Player::run(void* context) {
     static_cast<Player*>(context)->play();
     return nullptr;
 }
-bool Player::fetch(unsigned char*& data,std::size_t& size) noexcept {
+bool Player::fetch(const char* url,std::vector<std::uint8_t>& out,const HlsRange* range,std::size_t limit,std::string* effective) noexcept {
     CURL* easy=curl_easy_init();
     if(!easy)return false;
-    Download d;d.running=&running_;
-    curl_easy_setopt(easy,CURLOPT_URL,url_);
+    const std::size_t before=out.size();
+    Download d;d.out=&out;d.limit=limit;d.running=&running_;
+    char span[48]{};
+    if(range&&range->set&&range->length) {
+        std::snprintf(span,sizeof(span),"%llu-%llu",static_cast<unsigned long long>(range->offset),static_cast<unsigned long long>(range->offset+range->length-1));
+        curl_easy_setopt(easy,CURLOPT_RANGE,span);
+    }
+    curl_easy_setopt(easy,CURLOPT_URL,url);
     curl_easy_setopt(easy,CURLOPT_PROTOCOLS_STR,"https");
     curl_easy_setopt(easy,CURLOPT_REDIR_PROTOCOLS_STR,"https");
     curl_easy_setopt(easy,CURLOPT_FOLLOWLOCATION,1L);
-    curl_easy_setopt(easy,CURLOPT_MAXREDIRS,3L);
+    curl_easy_setopt(easy,CURLOPT_MAXREDIRS,5L);
     curl_easy_setopt(easy,CURLOPT_PROXY,"");
-    curl_easy_setopt(easy,CURLOPT_USERAGENT,"OpenNOW-PS5");
-    curl_easy_setopt(easy,CURLOPT_MAXFILESIZE_LARGE,static_cast<curl_off_t>(maxFile));
+    curl_easy_setopt(easy,CURLOPT_USERAGENT,"Mozilla/5.0 (PlayStation; PlayStation 5) OpenNOW-PS5");
+    curl_easy_setopt(easy,CURLOPT_ACCEPT_ENCODING,"");
     curl_easy_setopt(easy,CURLOPT_CONNECTTIMEOUT,10L);
     curl_easy_setopt(easy,CURLOPT_TIMEOUT,90L);
     curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L);
@@ -200,14 +276,129 @@ bool Player::fetch(unsigned char*& data,std::size_t& size) noexcept {
 #endif
     const CURLcode result=curl_easy_perform(easy);
     long status=0;curl_easy_getinfo(easy,CURLINFO_RESPONSE_CODE,&status);
+    // After redirects, relative references resolve against where the file really came from.
+    if(effective) {
+        const char* final=nullptr;
+        *effective=curl_easy_getinfo(easy,CURLINFO_EFFECTIVE_URL,&final)==CURLE_OK&&final&&!std::strncmp(final,"https://",8)?final:url;
+    }
     curl_easy_cleanup(easy);
-    data=d.data;size=d.size;
-    if(result!=CURLE_OK||status!=200||!size) {
-        char note[96];std::snprintf(note,sizeof(note),"AD download failed: curl=%d HTTP %ld bytes=%zu",static_cast<int>(result),status,size);
-        opennow_media_note(note);
+    const std::size_t size=out.size()-before;
+    if(result!=CURLE_OK||(status!=200&&status!=206)||!size) {
+        if(running_) {
+            char note[96];std::snprintf(note,sizeof(note),"AD download failed: curl=%d HTTP %ld bytes=%zu",static_cast<int>(result),status,size);
+            opennow_media_note(note);
+        }
+        out.resize(before);
         return false;
     }
+    // A server that ignores the range sends the whole file: keep the part asked for.
+    if(*span&&status==200) {
+        if(range->offset>=size||range->length>size-range->offset){out.resize(before);return false;}
+        std::memmove(out.data()+before,out.data()+before+range->offset,range->length);
+        out.resize(before+range->length);
+    }
     return true;
+}
+const char* Player::load(const char* url,std::vector<std::uint8_t>& file,Mp4& mp4,unsigned depth) noexcept {
+    std::vector<std::uint8_t> raw;std::string from;
+    if(!fetch(url,raw,nullptr,maxFile,&from))return running_?"download failed":"stopped";
+    const Container kind=sniff(raw.data(),raw.size());
+    char note[96];std::snprintf(note,sizeof(note),"AD file: %s %zuKB",containerName(kind),raw.size()/1024);opennow_media_note(note);
+    switch(kind) {
+    case Container::mp4:file.swap(raw);return parseMp4(file.data(),file.size(),mp4);
+    case Container::ts:return demuxTs(raw.data(),raw.size(),file,mp4);
+    case Container::hls:return loadHls(std::string(raw.begin(),raw.end()),from.c_str(),file,mp4);
+    case Container::webm:file.swap(raw);return demuxWebm(file.data(),file.size(),mp4);
+    case Container::vast:return loadVast(std::string(raw.begin(),raw.end()),from.c_str(),file,mp4,depth);
+    default:return "not a video file";
+    }
+}
+// A VAST document: its trackers are kept, a wrapper is followed (five deep at most), then the
+// first of the ad's video files that loads.
+const char* Player::loadVast(const std::string& xml,const char* url,std::vector<std::uint8_t>& file,Mp4& mp4,unsigned depth) noexcept {
+    VastAd ad;
+    if(const char* error=parseVast(xml,url,ad))return error;
+    pthread_mutex_lock(&lock_);
+    for(auto& t:ad.start)if(trackStart_.size()<32)trackStart_.push_back(t);
+    for(auto& t:ad.complete)if(trackComplete_.size()<32)trackComplete_.push_back(t);
+    pthread_mutex_unlock(&lock_);
+    if(!ad.wrapper.empty()) {
+        if(depth>=5)return "VAST wrappers nest too deep";
+        std::vector<std::uint8_t> body;std::string from;
+        if(!fetch(ad.wrapper.c_str(),body,nullptr,maxPlaylist,&from))return running_?"VAST wrapper download failed":"stopped";
+        if(sniff(body.data(),body.size())!=Container::vast)return "VAST wrapper did not return a VAST document";
+        return loadVast(std::string(body.begin(),body.end()),from.c_str(),file,mp4,depth+1);
+    }
+    const char* last="VAST ad has no file";
+    for(std::size_t i=0;i<ad.media.size()&&running_;++i) {
+        file.clear();mp4=Mp4{};
+        last=depth<5?load(ad.media[i].c_str(),file,mp4,depth+1):"VAST nests too deep";
+        if(!last)return nullptr;
+        char note[160];std::snprintf(note,sizeof(note),"AD VAST file %zu skipped: %s",i+1,last);opennow_media_note(note);
+    }
+    return last;
+}
+// The init segment and every media segment of one playlist, then their samples.
+const char* Player::segments(const HlsPlaylist& list,std::vector<std::uint8_t>& file,Mp4& mp4,std::size_t limit) noexcept {
+    std::vector<std::uint8_t> joined;
+    // AES-128 keys, fetched once each (a playlist names at most 16).
+    std::uint8_t keys[16][16]{};bool loaded[16]{};
+    const auto part=[&](const HlsPart& p,const char* what)->const char* {
+        if(joined.size()>=limit)return "HLS ad is too large";
+        const std::size_t from=joined.size();
+        if(!fetch(p.url.c_str(),joined,&p.range,limit-joined.size()))return running_?what:"stopped";
+        if(p.key<0)return nullptr;
+        const auto k=static_cast<std::size_t>(p.key);
+        if(k>=list.keys.size()||k>=16)return "HLS key missing";
+        if(!loaded[k]) {
+            std::vector<std::uint8_t> body;
+            if(!fetch(list.keys[k].c_str(),body,nullptr,64)||body.size()!=16)return running_?"HLS key download failed":"stopped";
+            std::memcpy(keys[k],body.data(),16);loaded[k]=true;
+        }
+        if(!decryptPart(joined,from,keys[k],p.iv))return "HLS segment could not be decrypted";
+        return nullptr;
+    };
+    if(list.hasInit)if(const char* error=part(list.init,"HLS init segment download failed"))return error;
+    for(const auto& p:list.segments)if(const char* error=part(p,"HLS segment download failed"))return error;
+    switch(sniff(joined.data(),joined.size())) {
+    case Container::mp4:file.swap(joined);return parseMp4(file.data(),file.size(),mp4);
+    case Container::ts:return demuxTs(joined.data(),joined.size(),file,mp4);
+    default:return "HLS segments are neither MPEG-TS nor MP4";
+    }
+}
+const char* Player::loadHls(const std::string& text,const char* url,std::vector<std::uint8_t>& file,Mp4& mp4) noexcept {
+    HlsPlaylist list;std::string mediaUrl=url,audioUrl;
+    if(const char* error=parseHls(text,mediaUrl,list))return error;
+    if(list.master) {
+        audioUrl=list.audio;
+        std::vector<std::uint8_t> body;
+        if(!fetch(list.variant.c_str(),body,nullptr,maxPlaylist,&mediaUrl))return running_?"HLS variant download failed":"stopped";
+        if(const char* error=parseHls(std::string(body.begin(),body.end()),mediaUrl,list))return error;
+        if(list.master)return "HLS variant is another master playlist";
+    }
+    if(const char* error=segments(list,file,mp4,maxFile))return error;
+    // Sound in its own rendition: its samples are appended after the picture's.
+    if(!mp4.audio.present&&!audioUrl.empty()&&file.size()<maxFile) {
+        std::vector<std::uint8_t> body,sound;Mp4 audio;HlsPlaylist audioList;
+        std::string audioFrom;
+        const bool fetched=fetch(audioUrl.c_str(),body,nullptr,maxPlaylist,&audioFrom);
+        if(fetched)audioUrl=audioFrom;
+        const char* error=!fetched?"download failed":parseHls(std::string(body.begin(),body.end()),audioUrl,audioList);
+        if(!error&&audioList.master)error="nested master playlist";
+        if(!error)error=segments(audioList,sound,audio,maxFile-file.size());
+        if(!error&&!audio.audio.present)error="no sound track";
+        if(error) {
+            // The ad's own sound failed: this file would play silent. Another file may not.
+            char note[128];std::snprintf(note,sizeof(note),"AD HLS sound not loaded: %s",error);
+            if(running_)opennow_media_note(note);
+            return "HLS sound rendition could not be loaded";
+        }
+        const std::size_t shift=file.size();
+        file.insert(file.end(),sound.begin(),sound.end());
+        for(auto& sample:audio.audio.samples)sample.offset+=shift;
+        mp4.audio=audio.audio;
+    }
+    return nullptr;
 }
 // Waits for room for one more picture (video) or frames of sound. Drops pictures already late,
 // and starts playback if it has not started (the buffers are as full as they will get).
@@ -385,14 +576,31 @@ void* Player::audio(void* context) {
     return nullptr;
 }
 void Player::play() noexcept {
-    if(!*url_){fail("AD has no MP4 the PS5 can play");return;}
-    unsigned char* file=nullptr;std::size_t size=0;
-    if(!fetch(file,size)){std::free(file);fail("AD not played: download failed");return;}
-    Mp4 mp4;
-    if(const char* error=parseMp4(file,size,mp4)) {
-        std::free(file);
-        char note[128];std::snprintf(note,sizeof(note),"AD not played: %s",error);fail(note);return;
+    {
+        char note[300];std::snprintf(note,sizeof(note),"AD offered: %s",ad_.offered);opennow_media_note(note);
     }
+    if(!ad_.urlCount){fail("AD not played: no file the PS5 can decode (WebM only, or no HTTPS URL)");return;}
+    // Each file in turn until one really plays. Once something was shown or heard, the ad's
+    // outcome is final: it is never restarted from another file.
+    char reason[128]="no file played";
+    for(unsigned i=0;i<ad_.urlCount&&running_;++i) {
+        std::vector<std::uint8_t> file;Mp4 mp4;
+        // Only the trackers of the file that plays are ever sent.
+        pthread_mutex_lock(&lock_);trackStart_.clear();trackComplete_.clear();pthread_mutex_unlock(&lock_);
+        {char note[64];std::snprintf(note,sizeof(note),"AD try %u/%u",i+1,ad_.urlCount);opennow_media_note(note);}
+        if(const char* error=load(ad_.urls[i],file,mp4)) {
+            std::snprintf(reason,sizeof(reason),"%s",error);
+            if(running_){char note[160];std::snprintf(note,sizeof(note),"AD file %u skipped: %s",i+1,error);opennow_media_note(note);}
+            continue;
+        }
+        const Outcome outcome=playMedia(mp4,file.data(),file.size());
+        if(outcome!=Outcome::retry)return;
+        std::snprintf(reason,sizeof(reason),"file %u could not be decoded",i+1);
+    }
+    if(running_){char note[160];std::snprintf(note,sizeof(note),"AD not played: %s",reason);fail(note);}
+}
+Player::Outcome Player::playMedia(const Mp4& mp4,const unsigned char* file,std::size_t size) noexcept {
+    Outcome outcome=Outcome::failed;
     AVCodecContext* video=nullptr;AVCodecContext* sound=nullptr;
     AVFrame* frame=av_frame_alloc();
     const auto open=[](const AVCodec* decoder,AVCodecID id,const std::vector<std::uint8_t>& config,int threads)->AVCodecContext* {
@@ -406,12 +614,23 @@ void Player::play() noexcept {
         if(avcodec_open2(codec,decoder,nullptr)<0)avcodec_free_context(&codec);
         return codec;
     };
-    if(mp4.video.present)video=open(&ff_h264_decoder,AV_CODEC_ID_H264,mp4.video.config,2);
-    if(mp4.audio.present)sound=open(&ff_aac_decoder,AV_CODEC_ID_AAC,mp4.audio.config,1);
+    if(mp4.video.present)switch(mp4.video.codec) {
+    case Codec::h264:video=open(&ff_h264_decoder,AV_CODEC_ID_H264,mp4.video.config,2);break;
+    case Codec::hevc:video=open(&ff_hevc_decoder,AV_CODEC_ID_HEVC,mp4.video.config,2);break;
+    case Codec::vp8:video=open(&ff_vp8_decoder,AV_CODEC_ID_VP8,mp4.video.config,2);break;
+    case Codec::vp9:video=open(&ff_vp9_decoder,AV_CODEC_ID_VP9,mp4.video.config,2);break;
+    default:break;
+    }
+    if(mp4.audio.present)switch(mp4.audio.codec) {
+    case Codec::aac:sound=open(&ff_aac_decoder,AV_CODEC_ID_AAC,mp4.audio.config,1);break;
+    case Codec::opus:sound=open(&ff_opus_decoder,AV_CODEC_ID_OPUS,mp4.audio.config,1);break;
+    case Codec::vorbis:sound=open(&ff_vorbis_decoder,AV_CODEC_ID_VORBIS,mp4.audio.config,1);break;
+    default:break;
+    }
     bool pictures=video!=nullptr;
     if(pictures) {
         pthread_mutex_lock(&lock_);
-        for(auto*& pixels:pixels_){pixels=static_cast<std::uint32_t*>(std::malloc(std::size_t(frameWidth)*frameHeight*4));pictures=pictures&&pixels;}
+        for(auto*& pixels:pixels_){if(!pixels)pixels=static_cast<std::uint32_t*>(std::malloc(std::size_t(frameWidth)*frameHeight*4));pictures=pictures&&pixels;}
         pthread_mutex_unlock(&lock_);
     }
     ring_=sound?static_cast<std::int16_t*>(std::malloc(sizeof(std::int16_t)*2*ringFrames)):nullptr;
@@ -425,6 +644,7 @@ void Player::play() noexcept {
         opennow_media_note(note);
     }
     if(usable) {
+        durationUs_=static_cast<std::int64_t>(ad_.lengthMs)*1000;
         const auto duration=std::max(mp4.video.present?mp4.video.durationUs():0,mp4.audio.present?mp4.audio.durationUs():0);
         if(duration>0)durationUs_=duration;
         resamplePos_=0;lastLeft_=lastRight_=0;picturesQueued_=0;soundFrames_=0;
@@ -450,7 +670,11 @@ void Player::play() noexcept {
             }
             if(!playing_) {
                 pthread_mutex_lock(&lock_);
-                const bool primed=(!pictures||queueCount_>0||!videoMore)&&(!hasAudio_||ringFill()>=outputRate/4||audioDecoded_);
+                // Never start on a track that ended without producing anything: that file did not
+                // play, and the check below hands the ad to the next one.
+                const bool videoReady=!pictures||queueCount_>0||(!videoMore&&picturesQueued_>0);
+                const bool soundReady=!hasAudio_||ringFill()>=outputRate/4||(audioDecoded_&&soundFrames_>0);
+                const bool primed=videoReady&&soundReady;
                 pthread_mutex_unlock(&lock_);
                 if(primed)begin();
             }
@@ -475,16 +699,21 @@ void Player::play() noexcept {
             if(!picturesOk||!soundOk) {
                 char note[128];std::snprintf(note,sizeof(note),"AD not played: decoded %zu/%zu pictures, %llu/%llu sound frames",
                                              pictures,mp4.video.samples.size(),static_cast<unsigned long long>(sound),static_cast<unsigned long long>(expectedSound));
-                fail(note);finished=false;
+                // Nothing started yet: another file may still play. Started: the outcome is final.
+                if(playing_)fail(note);else{opennow_media_note(note);outcome=Outcome::retry;}
+                finished=false;
             }
         }
         if(finished) {
             const auto watched=static_cast<unsigned>(clockUs()/1000);
             char note[80];std::snprintf(note,sizeof(note),"AD played to the end: %ums",watched);opennow_media_note(note);
             event(AdAction::finish,watched);
-            done_=true;
+            done_=true;outcome=Outcome::played;
         }
-    } else fail("AD not played: no decodable track");
+    } else {
+        char note[128];std::snprintf(note,sizeof(note),"AD file not decodable: video=%d audio=%d",video?1:0,hasAudio_?1:0);opennow_media_note(note);
+        outcome=Outcome::retry;
+    }
     // Wake and join the sound thread before releasing what it reads.
     if(audioThread_) {
         audioStop_=true;
@@ -494,7 +723,17 @@ void Player::play() noexcept {
     output_.close();
     std::free(ring_);ring_=nullptr;std::free(scratch_);scratch_=nullptr;scratchFrames_=0;
     avcodec_free_context(&video);avcodec_free_context(&sound);av_frame_free(&frame);
-    std::free(file);
+    if(outcome==Outcome::retry) {
+        // Back to a clean player for the next file: no picture queued, nothing played.
+        pthread_mutex_lock(&lock_);
+        for(auto& busy:slotBusy_)busy=false;
+        current_=-1;queueCount_=0;++serial_;ringRead_=ringWrite_=0;audioDecoded_=true;
+        pthread_mutex_unlock(&lock_);
+        playing_=false;audioDone_=true;hasAudio_=false;playedFrames_=0;
+        if(scaler_){sws_freeContext(scaler_);scaler_=nullptr;}
+        return outcome;
+    }
     loading_=false;
+    return outcome;
 }
 }

@@ -55,12 +55,17 @@ struct Session {
     bool classic=false;
 };
 static_assert(std::is_trivially_copyable_v<Session> && std::is_standard_layout_v<Session>);
-// The first ad of the queued session (sessionAds[0]). url is an HTTPS MP4 the PS5 can play,
-// empty when the ad offers none (the player then reports the ad as failed).
+// The first ad of the queued session (sessionAds[0]). urls are the HTTPS files the player may
+// try, best first (MP4, unknown formats, HLS, WebM, VAST): the player tries them in order and
+// keeps the first one it can really play. None: urls[0] is empty and the player
+// reports the ad as failed. offered sums up what NVIDIA listed, for the media log.
 struct QueueAd {
+    static constexpr unsigned maxUrls=4;
     char id[128]{};
-    char url[1024]{};
+    char urls[maxUrls][2048]{};
+    unsigned urlCount=0;
     unsigned lengthMs=0;
+    char offered[256]{};
 };
 // adAction codes of the CloudMatch ad update (PUT v2/session, action 6).
 enum class AdAction { start=1, pause=2, resume=3, finish=4, cancel=5 };

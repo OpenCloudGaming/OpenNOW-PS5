@@ -25,6 +25,7 @@ struct Box {
     std::uint32_t type=0;
     const std::uint8_t* body=nullptr;
     std::size_t size=0;
+    std::size_t start=0; // offset of the box header in its reader
 };
 constexpr std::uint32_t tag(const char (&s)[5]) noexcept {
     return (std::uint32_t(std::uint8_t(s[0]))<<24)|(std::uint32_t(std::uint8_t(s[1]))<<16)|(std::uint32_t(std::uint8_t(s[2]))<<8)|std::uint8_t(s[3]);
@@ -39,7 +40,7 @@ bool next(Reader& r,Box& box) noexcept {
     else if(length==0)length=r.size-start;
     const std::size_t header=r.at-start;
     if(length<header||length>r.size-start){r.ok=false;return false;}
-    box.body=r.p+r.at;box.size=static_cast<std::size_t>(length-header);
+    box.body=r.p+r.at;box.size=static_cast<std::size_t>(length-header);box.start=start;
     r.at=start+static_cast<std::size_t>(length);
     return true;
 }
@@ -78,13 +79,36 @@ Kind sampleEntry(const Box& stsd,Mp4Track& track) noexcept {
     if(r.u32()<1)return Kind::none;
     Box entry;if(!next(r,entry))return Kind::none;
     Reader e{entry.body,entry.size};
-    if(entry.type==tag("avc1")||entry.type==tag("avc3")) {
+    const bool avc=entry.type==tag("avc1")||entry.type==tag("avc3");
+    const bool hevc=entry.type==tag("hvc1")||entry.type==tag("hev1");
+    const bool vp=entry.type==tag("vp08")||entry.type==tag("vp09");
+    if(avc||hevc||vp) {
         e.skip(24);track.width=e.u16();track.height=e.u16();e.skip(50);
         if(!e.ok)return Kind::none;
-        Box avcc;
-        if(!child(entry.body+e.at,e.left(),tag("avcC"),avcc)||avcc.size<7||avcc.size>4096)return Kind::none;
-        track.config.assign(avcc.body,avcc.body+avcc.size);
+        if(vp){track.codec=entry.type==tag("vp08")?Codec::vp8:Codec::vp9;return Kind::video;}
+        Box record;
+        if(!child(entry.body+e.at,e.left(),avc?tag("avcC"):tag("hvcC"),record)||record.size<7||record.size>8192)return Kind::none;
+        track.config.assign(record.body,record.body+record.size);
+        track.codec=avc?Codec::h264:Codec::hevc;
         return Kind::video;
+    }
+    if(entry.type==tag("Opus")) {
+        e.skip(8);e.skip(8);track.channels=e.u16();e.skip(6);e.u32();track.sampleRate=48000;
+        Box dops;
+        if(!e.ok||!child(entry.body+e.at,e.left(),tag("dOps"),dops)||dops.size<11)return Kind::none;
+        // dOps (big-endian) to the OpusHead the decoder reads (little-endian).
+        Reader d{dops.body,dops.size};d.skip(1);
+        const auto channels=d.u8();const auto preSkip=d.u16();const auto rate=d.u32();const auto gain=d.u16();const auto family=d.u8();
+        if(!d.ok||!channels)return Kind::none;
+        track.config={'O','p','u','s','H','e','a','d',1,channels,static_cast<std::uint8_t>(preSkip),static_cast<std::uint8_t>(preSkip>>8),
+                      static_cast<std::uint8_t>(rate),static_cast<std::uint8_t>(rate>>8),static_cast<std::uint8_t>(rate>>16),static_cast<std::uint8_t>(rate>>24),
+                      static_cast<std::uint8_t>(gain),static_cast<std::uint8_t>(gain>>8),family};
+        if(family) {
+            if(d.left()<2u+channels)return Kind::none;
+            track.config.insert(track.config.end(),d.p+d.at,d.p+d.at+2+channels);
+        }
+        track.channels=channels;track.codec=Codec::opus;
+        return Kind::audio;
     }
     if(entry.type==tag("mp4a")) {
         e.skip(8);const auto version=e.u16();e.skip(6);
@@ -95,12 +119,19 @@ Kind sampleEntry(const Box& stsd,Mp4Track& track) noexcept {
         const bool found=child(entry.body+e.at,e.left(),tag("esds"),esds)||
             (child(entry.body+e.at,e.left(),tag("wave"),wave)&&child(wave.body,wave.size,tag("esds"),esds));
         if(!found||!esdsConfig(esds,track.config))return Kind::none;
+        track.codec=Codec::aac;
         return Kind::audio;
     }
     return Kind::none;
 }
-const char* sampleTable(const Box& stbl,Mp4Track& track,std::size_t fileSize) noexcept {
+// fragmented: the moov tables may be empty or missing (the samples are in the fragments).
+const char* sampleTable(const Box& stbl,Mp4Track& track,std::size_t fileSize,bool fragmented) noexcept {
     Box stsz,stsc,stco,stts,ctts,stss;
+    if(fragmented) {
+        if(!child(stbl.body,stbl.size,tag("stsz"),stsz))return nullptr;
+        Reader sizes{stsz.body,stsz.size};sizes.skip(8);
+        if(!sizes.ok||sizes.u32()==0)return nullptr;
+    }
     if(!child(stbl.body,stbl.size,tag("stsz"),stsz))return "MP4 sample sizes missing";
     if(!child(stbl.body,stbl.size,tag("stsc"),stsc))return "MP4 chunk map missing";
     const bool wide=!child(stbl.body,stbl.size,tag("stco"),stco);
@@ -163,14 +194,11 @@ const char* sampleTable(const Box& stbl,Mp4Track& track,std::size_t fileSize) no
         while(n--&&keys.ok){const auto k=keys.u32();if(k>=1&&k<=count)samples[k-1].key=true;}
         if(!keys.ok)return "MP4 sync samples truncated";
     } else for(auto& sample:samples)sample.key=true;
-    // The end is the latest presentation time plus that sample's own duration.
-    track.firstPts=samples[0].pts;std::int64_t end=samples[0].pts+samples[0].duration;
-    for(const auto& sample:samples){track.firstPts=std::min(track.firstPts,sample.pts);end=std::max(end,sample.pts+sample.duration);}
-    track.endPts=end;
     return nullptr;
 }
-const char* track(const Box& trak,Mp4& out,std::size_t fileSize) noexcept {
-    Box mdia,mdhd,hdlr,minf,stbl,stsd;
+struct TrackDefaults {std::uint32_t duration=0,size=0,flags=0;};
+const char* track(const Box& trak,Mp4& out,std::size_t fileSize,bool fragmented) noexcept {
+    Box mdia,mdhd,hdlr,minf,stbl,stsd,tkhd;
     if(!child(trak.body,trak.size,tag("mdia"),mdia))return nullptr;
     if(!child(mdia.body,mdia.size,tag("mdhd"),mdhd)||!child(mdia.body,mdia.size,tag("hdlr"),hdlr))return nullptr;
     Reader handler{hdlr.body,hdlr.size};handler.skip(8);
@@ -186,10 +214,77 @@ const char* track(const Box& trak,Mp4& out,std::size_t fileSize) noexcept {
     if(!header.ok||!candidate.timescale)return "MP4 track timescale missing";
     const Kind kind=sampleEntry(stsd,candidate);
     if(kind==Kind::none||(kind==Kind::video)!=(type==tag("vide")))return nullptr; // unsupported codec: ignore the track
-    if(const char* error=sampleTable(stbl,candidate,fileSize))return error;
+    if(child(trak.body,trak.size,tag("tkhd"),tkhd)) {
+        Reader t{tkhd.body,tkhd.size};const auto v=t.u8();t.skip(3);t.skip(v==1?16:8);candidate.id=t.u32();
+    }
+    if(const char* error=sampleTable(stbl,candidate,fileSize,fragmented))return error;
     candidate.present=true;target=static_cast<Mp4Track&&>(candidate);
     return nullptr;
 }
+// One track fragment: its samples are appended to the track it names. moofStart is where its
+// moof box begins (the default data base); dataEnd carries the end of the previous traf's data.
+const char* fragment(const Box& traf,std::size_t moofStart,std::size_t fileSize,Mp4& out,
+                     const TrackDefaults (&defaults)[2],std::int64_t (&nextDts)[2],std::size_t& dataEnd) noexcept {
+    Box tfhd;
+    if(!child(traf.body,traf.size,tag("tfhd"),tfhd))return "MP4 fragment header missing";
+    Reader h{tfhd.body,tfhd.size};
+    const auto flags=h.u32()&0xffffff;const auto id=h.u32();
+    Mp4Track* target=nullptr;int which=0;
+    if(out.video.present&&out.video.id==id){target=&out.video;which=0;}
+    else if(out.audio.present&&out.audio.id==id){target=&out.audio;which=1;}
+    if(!target)return nullptr; // a track this player does not use
+    std::uint64_t base=(flags&0x20000)?moofStart:dataEnd;
+    if(flags&0x01)base=h.u64();
+    if(flags&0x02)h.skip(4);
+    TrackDefaults d=defaults[which];
+    if(flags&0x08)d.duration=h.u32();
+    if(flags&0x10)d.size=h.u32();
+    if(flags&0x20)d.flags=h.u32();
+    if(!h.ok)return "MP4 fragment header truncated";
+    Box tfdt;
+    if(child(traf.body,traf.size,tag("tfdt"),tfdt)) {
+        Reader t{tfdt.body,tfdt.size};const auto v=t.u8();t.skip(3);
+        const std::uint64_t time=v==1?t.u64():t.u32();
+        if(!t.ok||time>(1ull<<62))return "MP4 fragment time invalid";
+        nextDts[which]=static_cast<std::int64_t>(time);
+    }
+    Reader runs{traf.body,traf.size};Box run;
+    std::uint64_t offset=base;
+    while(next(runs,run)) {
+        if(run.type!=tag("trun"))continue;
+        Reader r{run.body,run.size};
+        const auto version=r.u8();const auto f=r.u24();const auto count=r.u32();
+        if(f&0x01)offset=base+static_cast<std::int64_t>(static_cast<std::int32_t>(r.u32()));
+        std::uint32_t firstFlags=d.flags;const bool hasFirst=f&0x04;
+        if(hasFirst)firstFlags=r.u32();
+        const unsigned fields=((f&0x100)?1:0)+((f&0x200)?1:0)+((f&0x400)?1:0)+((f&0x800)?1:0);
+        if(!r.ok||count>maxMp4Samples||target->samples.size()+count>maxMp4Samples||r.left()/4/(fields?fields:1)<(fields?count:0))return "MP4 fragment samples truncated";
+        for(std::uint32_t i=0;i<count;++i) {
+            Mp4Sample sample;
+            sample.duration=(f&0x100)?r.u32():d.duration;
+            sample.size=(f&0x200)?r.u32():d.size;
+            const std::uint32_t sampleFlags=(f&0x400)?r.u32():(i==0&&hasFirst?firstFlags:d.flags);
+            std::int64_t shift=0;
+            if(f&0x800){const auto raw=r.u32();shift=version?static_cast<std::int32_t>(raw):static_cast<std::int64_t>(raw);}
+            if(!sample.size||offset>fileSize||sample.size>fileSize-offset)return "MP4 fragment sample outside the file";
+            sample.offset=offset;offset+=sample.size;
+            sample.dts=nextDts[which];sample.pts=sample.dts+shift;nextDts[which]+=sample.duration;
+            sample.key=!(sampleFlags&0x10000);
+            target->samples.push_back(sample);
+        }
+        if(!r.ok)return "MP4 fragment samples truncated";
+    }
+    dataEnd=static_cast<std::size_t>(std::min<std::uint64_t>(offset,fileSize));
+    return nullptr;
+}
+}
+
+void finishTrack(Mp4Track& track) noexcept {
+    if(track.samples.empty()){track.firstPts=track.endPts=0;return;}
+    // The end is the latest presentation time plus that sample's own duration.
+    track.firstPts=track.samples[0].pts;std::int64_t end=track.samples[0].pts+track.samples[0].duration;
+    for(const auto& sample:track.samples){track.firstPts=std::min(track.firstPts,sample.pts);end=std::max(end,sample.pts+sample.duration);}
+    track.endPts=end;
 }
 
 const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcept {
@@ -197,19 +292,52 @@ const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcep
     if(!data||size<16)return "Ad file is empty";
     Reader top{data,size};Box box,moov;bool found=false,fragmented=false;
     while(next(top,box)) {
-        if(box.type==tag("moov")){moov=box;found=true;}
+        if(box.type==tag("moov")){if(!found)moov=box;found=true;}
         else if(box.type==tag("moof"))fragmented=true;
     }
-    // Fragments after a moov carry samples its tables do not list: playing only the first part
-    // would not be playing the ad.
-    if(fragmented)return "Fragmented MP4 ads are not supported";
     if(!found)return "Ad file is not an MP4";
     Reader children{moov.body,moov.size};
     while(next(children,box)) {
         if(box.type!=tag("trak"))continue;
-        if(const char* error=track(box,out,size))return error;
+        if(const char* error=track(box,out,size,fragmented))return error;
     }
-    if(!out.video.present&&!out.audio.present)return "Ad has no H.264 or AAC track";
+    if(!out.video.present&&!out.audio.present)return "Ad has no supported video or sound track";
+    if(fragmented) {
+        // Sample defaults per track (mvex/trex), then every moof in file order.
+        TrackDefaults defaults[2];
+        Box mvex,trex;
+        if(child(moov.body,moov.size,tag("mvex"),mvex)) {
+            Reader m{mvex.body,mvex.size};
+            while(next(m,trex)) {
+                if(trex.type!=tag("trex"))continue;
+                Reader t{trex.body,trex.size};t.skip(4);const auto id=t.u32();t.skip(4);
+                TrackDefaults d;d.duration=t.u32();d.size=t.u32();d.flags=t.u32();
+                if(!t.ok)continue;
+                if(out.video.present&&out.video.id==id)defaults[0]=d;
+                if(out.audio.present&&out.audio.id==id)defaults[1]=d;
+            }
+        }
+        // Fragments continue after the samples moov lists, if any.
+        std::int64_t nextDts[2]={0,0};
+        const Mp4Track* tracks[2]={&out.video,&out.audio};
+        for(int i=0;i<2;++i)if(!tracks[i]->samples.empty()){const auto& last=tracks[i]->samples.back();nextDts[i]=last.dts+last.duration;}
+        Reader all{data,size};
+        while(next(all,box)) {
+            if(box.type!=tag("moof"))continue;
+            const std::size_t moofStart=box.start;
+            std::size_t dataEnd=moofStart;
+            Reader trafs{box.body,box.size};Box traf;
+            while(next(trafs,traf)) {
+                if(traf.type!=tag("traf"))continue;
+                if(const char* error=fragment(traf,moofStart,size,out,defaults,nextDts,dataEnd))return error;
+            }
+        }
+    }
+    for(Mp4Track* t:{&out.video,&out.audio}) {
+        if(t->present&&t->samples.empty())*t=Mp4Track{};
+        if(t->present)finishTrack(*t);
+    }
+    if(!out.video.present&&!out.audio.present)return "Ad has no supported samples";
     return nullptr;
 }
 }

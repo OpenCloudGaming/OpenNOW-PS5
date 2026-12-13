@@ -549,7 +549,10 @@ static void queueAdTests() {
   {"mediaFileUrl":"https://ads.example/a.webm","encodingProfile":"webm"},{"mediaFileUrl":"https://ads.example/a.mp4?x=1","encodingProfile":"mp4deinterlaced720p"}]}]}})";
  client.tick("fixture-jwt","fixture-device",4);
  assert(client.view().state==CloudState::queued&&client.view().adsRequired&&!client.view().queuePaused);
- assert(!std::strcmp(client.queueAd().id,"ad-1")&&!std::strcmp(client.queueAd().url,"https://ads.example/a.mp4?x=1")&&client.queueAd().lengthMs==15000);
+ assert(!std::strcmp(client.queueAd().id,"ad-1")&&!std::strcmp(client.queueAd().urls[0],"https://ads.example/a.mp4?x=1")&&client.queueAd().lengthMs==15000);
+ // HLS then WebM stay as fallbacks; the log summary names every file without its URL.
+ assert(client.queueAd().urlCount==3&&!std::strcmp(client.queueAd().urls[1],"https://ads.example/a.m3u8")&&!std::strcmp(client.queueAd().urls[2],"https://ads.example/a.webm"));
+ assert(std::strstr(client.queueAd().offered,"webm/-/https/.webm/")&&!std::strstr(client.queueAd().offered,"ads.example"));
  assert(std::strstr(client.view().message,"ads play while you wait"));
  // A null sessionAds between polls keeps the ad being played.
  mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"queuePosition":1,"sessionAds":null,"opportunity":{"state":"gracePeriodStart"}}})";
@@ -568,7 +571,9 @@ static void queueAdTests() {
  assert(!cJSON_GetObjectItemCaseSensitive(update,"cancelReason"));cJSON_Delete(put);
  assert(mock.urls.back().ends_with("v2/session/fixture-id"));
  // The returned session is applied: the next ad, with plain HTTP refused and the top-level MP4 kept.
- assert(!std::strcmp(client.queueAd().id,"ad-2")&&!std::strcmp(client.queueAd().url,"https://ads.example/b.MP4")&&!client.queueAd().lengthMs);
+ assert(!std::strcmp(client.queueAd().id,"ad-2")&&!std::strcmp(client.queueAd().urls[0],"https://ads.example/b.MP4")&&!client.queueAd().lengthMs);
+ // Plain HTTP is retried over HTTPS, after every HTTPS file.
+ assert(client.queueAd().urlCount==2&&!std::strcmp(client.queueAd().urls[1],"https://ads.example/plain.mp4"));
  // A cancel carries its reason; a refused report leaves the launch as it was.
  mock.putResponse=R"({"requestStatus":{"statusCode":4}})";
  assert(!client.reportAd("ad-2",AdAction::cancel,0,"error","fixture-jwt","fixture-device"));
@@ -585,17 +590,39 @@ static void queueAdTests() {
  mock.putResponse=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":42}})";
  assert(!client.reportAd("ad-2",AdAction::finish,1000,nullptr,"fixture-jwt","fixture-device"));
  assert(client.view().state==CloudState::queued&&!client.view().launchError);
- // An ad with no playable MP4 still has an id, with no URL.
- mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-3","adMediaFiles":[{"mediaFileUrl":"https://ads.example/c.m3u8","encodingProfile":"hlsadaptive"}]}]}})";
- client.tick("fixture-jwt","fixture-device",12);
- assert(!std::strcmp(client.queueAd().id,"ad-3")&&!*client.queueAd().url);
+ // Other field names, unknown formats and long signed URLs are kept; Flash/VPAID only: no URL, the ad still has its id.
+ {
+  std::string longUrl="https://cdn.example/v/"+std::string(1500,'a');
+  const std::string poll=std::string(R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-x","adMediaFiles":[)")+
+   R"({"url":"https://cdn.example/hls/master.m3u8","profile":"hls"},{"mediaUrl":")"+longUrl+R"(","mimeType":"video/unknown"},{"mediaFileUrl":"https://cdn.example/clip.mp4","mimeType":"video/mp4"}]}]}})";
+  mock.poll=poll.c_str();client.tick("fixture-jwt","fixture-device",12);
+  assert(!std::strcmp(client.queueAd().id,"ad-x")&&client.queueAd().urlCount==3);
+  assert(!std::strcmp(client.queueAd().urls[0],"https://cdn.example/clip.mp4")&&client.queueAd().urls[1]==longUrl&&std::strstr(client.queueAd().urls[2],"master.m3u8"));
+ }
+ // Nine unknown files then the 720p MP4: the MP4 is still kept, first. An HTTP offer before the same
+ // file over HTTPS takes the HTTPS score. A URL too long to keep whole is refused, not truncated.
+ {
+  std::string files;
+  for(int i=0;i<9;++i)files+=R"({"url":"https://cdn.example/u)"+std::to_string(i)+R"("},)";
+  files+=R"({"mediaFileUrl":"http://cdn.example/same.mp4","encodingProfile":"mp4"},{"mediaFileUrl":"https://cdn.example/same.mp4","encodingProfile":"mp4"},)";
+  files+=R"({"mediaFileUrl":"https://cdn.example/)"+std::string(2100,'z')+R"(.mp4","encodingProfile":"mp4deinterlaced720p"},)";
+  files+=R"({"mediaFileUrl":"https://cdn.example/best.mp4","encodingProfile":"mp4deinterlaced720p"})";
+  const std::string poll=std::string(R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-y","adMediaFiles":[)")+files+"]}]}}";
+  mock.poll=poll.c_str();client.tick("fixture-jwt","fixture-device",16);
+  assert(!std::strcmp(client.queueAd().id,"ad-y")&&client.queueAd().urlCount==4);
+  assert(!std::strcmp(client.queueAd().urls[0],"https://cdn.example/best.mp4")&&!std::strcmp(client.queueAd().urls[1],"https://cdn.example/same.mp4"));
+  assert(!std::strcmp(client.queueAd().urls[2],"https://cdn.example/u0"));
+ }
+ mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-3","adMediaFiles":[{"mediaFileUrl":"https://ads.example/c.swf","mimeType":"application/x-shockwave-flash"},{"mediaFileUrl":"https://ads.example/v.js","mimeType":"application/javascript","apiFramework":"VPAID"}]}]}})";
+ client.tick("fixture-jwt","fixture-device",20);
+ assert(!std::strcmp(client.queueAd().id,"ad-3")&&!*client.queueAd().urls[0]&&!client.queueAd().urlCount);
  // No more ads: cleared. Ready: cleared, and reports are refused.
  mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":false,"sessionAds":[]}})";
- client.tick("fixture-jwt","fixture-device",16);
+ client.tick("fixture-jwt","fixture-device",24);
  assert(!*client.queueAd().id&&!client.view().adsRequired);
  mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-4","adUrl":"https://ads.example/d.mp4"}]}})";
- client.tick("fixture-jwt","fixture-device",20);assert(!std::strcmp(client.queueAd().id,"ad-4"));
- mock.poll=nullptr;client.tick("fixture-jwt","fixture-device",24);
+ client.tick("fixture-jwt","fixture-device",28);assert(!std::strcmp(client.queueAd().id,"ad-4"));
+ mock.poll=nullptr;client.tick("fixture-jwt","fixture-device",32);
  assert(client.view().state==CloudState::ready&&!*client.queueAd().id&&!client.view().adsRequired);
  const unsigned puts=mock.puts;
  assert(!client.reportAd("ad-4",AdAction::start,0,nullptr,"fixture-jwt","fixture-device")&&mock.puts==puts);

@@ -4,6 +4,7 @@
 #include "cloud_endpoint.hpp"
 #include "random.hpp"
 #include "vendor/cJSON.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -48,7 +49,7 @@ bool flag(const cJSON* v,bool& out) {
 }
 // An ad creative the PS5 player can fetch: HTTPS, printable, no userinfo or fragment.
 bool adMediaUrl(const char* url) {
-    if(!url||std::strncmp(url,"https://",8)||!url[8]||url[8]=='/'||std::strlen(url)>=sizeof(QueueAd::url))return false;
+    if(!url||std::strncmp(url,"https://",8)||!url[8]||url[8]=='/'||std::strlen(url)>=sizeof(QueueAd::urls[0]))return false;
     for(const char* p=url;*p;++p)if(static_cast<unsigned char>(*p)<=32||static_cast<unsigned char>(*p)>=127||*p=='@'||*p=='#'||*p=='\\')return false;
     return true;
 }
@@ -62,10 +63,35 @@ bool sameText(const char* a,const char* b,std::size_t n=0) {
     }
     return true;
 }
-// True when the URL path (query ignored) names an MP4 file.
-bool mp4Path(const char* url) {
+// ASCII case-insensitive search.
+bool hasText(const char* text,const char* word) {
+    const std::size_t n=std::strlen(word);
+    for(;text&&*text;++text)if(sameText(text,word,n))return true;
+    return false;
+}
+// The URL path's extension (query ignored), at most 7 characters, "" when there is none.
+void pathExtension(const char* url,char (&out)[8]) {
+    out[0]=0;
     const std::size_t end=std::strcspn(url,"?");
-    return end>=4&&sameText(url+end-4,".mp4",4);
+    std::size_t dot=end;
+    while(dot>0&&url[dot-1]!='.'&&url[dot-1]!='/')--dot;
+    if(!dot||url[dot-1]!='.'||end-dot>=sizeof(out)-1)return;
+    out[0]='.';std::memcpy(out+1,url+dot,end-dot);out[end-dot+1]=0;
+}
+// How likely a creative is to play well here: MP4 first (720p first of all), then files that say
+// nothing about their format (the player looks at the bytes), then HLS, then WebM (software VP9
+// is the heaviest to decode), then VAST documents (one more request away from the video). Other
+// players' formats (Flash, JavaScript VPAID, images) are -1, never tried. Plain HTTP is tried last,
+// over HTTPS.
+int adMediaScore(const char* url,const char* profile,const char* mime) {
+    char extension[8];pathExtension(url,extension);
+    const auto says=[&](const char* word){return hasText(profile,word)||hasText(mime,word)||hasText(extension,word);};
+    if(says("flash")||says("swf")||says("javascript")||says(".js")||says("image/")||says("vpaid"))return -1;
+    if(says("mp4")||says("h264")||says("avc")||says("hevc"))return hasText(profile,"720")?500:400;
+    if(says("m3u8")||says("hls")||says("mpegurl"))return 200;
+    if(says("webm")||says("vp8")||says("vp9")||says("mkv"))return 150;
+    if(says("vast")||says("xml"))return 100;
+    return 300;
 }
 int sessionStatus(const cJSON* session) {
     const auto* status=obj(session,"status");int value;
@@ -848,22 +874,53 @@ void Cloud::parseAds(const cJSON* sess) noexcept {
     if(!first||!*id||std::strlen(id)>=sizeof(ad_.id)){ad_={};return;}
     if(!std::strcmp(ad_.id,id))return;
     QueueAd next{};copy(next.id,id);
-    // Prefer the 720p MP4 profile, then any MP4 file; HLS and WebM are not playable here.
-    const char* chosen="";
+    // Every file the ad lists (any of the field names CloudMatch clients have seen), then the
+    // ad's own URL fields, ranked by adMediaScore; equal scores keep NVIDIA's order.
+    struct Candidate {char url[sizeof(QueueAd::urls[0])];int score;};
+    Candidate found[8];unsigned count=0,listed=0;
+    std::size_t summary=0;
+    const auto offer=[&](const char* url,const char* profile,const char* mime) {
+        if(!url||!*url)return;
+        ++listed;
+        char extension[8];pathExtension(url,extension);
+        const bool https=!std::strncmp(url,"https://",8),plain=!std::strncmp(url,"http://",7);
+        if(summary+1<sizeof(next.offered)) {
+            const int n=std::snprintf(next.offered+summary,sizeof(next.offered)-summary,"%s%.24s/%.24s/%s/%s/%zu",summary?" ":"",
+                                      *profile?profile:"-",*mime?mime:"-",https?"https":plain?"http":"other",*extension?extension:"-",std::strlen(url));
+            if(n>0)summary=std::min(sizeof(next.offered)-1,summary+static_cast<std::size_t>(n));
+        }
+        int score=adMediaScore(url,profile,mime);
+        if(score<0)return;
+        Candidate c{};
+        // A URL that does not fit is refused whole, never truncated.
+        if(https){if(!copy(c.url,url))return;}
+        // Ad CDNs serve the same path over HTTPS: try it, after every HTTPS file.
+        else if(plain&&std::strlen(url)+1<sizeof(c.url)){std::snprintf(c.url,sizeof(c.url),"https://%s",url+7);score-=1000;}
+        if(!adMediaUrl(c.url))return;
+        c.score=score;
+        // The same file offered twice keeps its better score (HTTPS over the upgraded HTTP).
+        for(unsigned i=0;i<count;++i)if(!std::strcmp(found[i].url,c.url)){found[i].score=std::max(found[i].score,score);return;}
+        if(count<sizeof(found)/sizeof(found[0])){found[count++]=c;return;}
+        // Full: a better file replaces the worst kept one (the latest of equals); order is kept.
+        unsigned worst=0;
+        for(unsigned i=1;i<count;++i)if(found[i].score<=found[worst].score)worst=i;
+        if(found[worst].score>=score)return;
+        for(unsigned i=worst;i+1<count;++i)found[i]=found[i+1];
+        found[count-1]=c;
+    };
     const cJSON* file;
     cJSON_ArrayForEach(file,obj(first,"adMediaFiles")) {
         const char* url=str(file,"mediaFileUrl");
-        if(!adMediaUrl(url))continue;
-        const char* profile=str(file,"encodingProfile");
-        if(sameText(profile,"mp4deinterlaced720p")){chosen=url;break;}
-        if(!*chosen&&(sameText(profile,"mp4",3)||mp4Path(url)))chosen=url;
+        for(const char* key:{"url","mediaUrl","adUrl","fileUrl"})if(!*url)url=str(file,key);
+        const char* profile=str(file,"encodingProfile");if(!*profile)profile=str(file,"profile");
+        const char* mime=str(file,"mimeType");if(!*mime)mime=str(file,"type");
+        offer(url,profile,mime);
     }
-    for(const char* key:{"adUrl","mediaUrl","videoUrl","url"}) {
-        if(*chosen)break;
-        const char* url=str(first,key);
-        if(adMediaUrl(url)&&mp4Path(url))chosen=url;
-    }
-    copy(next.url,chosen);
+    for(const char* key:{"adUrl","mediaUrl","videoUrl","url"})offer(str(first,key),"","");
+    // Stable: a higher score moves ahead, ties keep their order.
+    for(unsigned i=1;i<count;++i)for(unsigned j=i;j>0&&found[j].score>found[j-1].score;--j)std::swap(found[j],found[j-1]);
+    for(unsigned i=0;i<count&&next.urlCount<QueueAd::maxUrls;++i)copy(next.urls[next.urlCount++],found[i].url);
+    if(!listed)copy(next.offered,"no files");
     const cJSON* length=obj(first,"adLengthInSeconds");
     if(cJSON_IsNumber(length)&&std::isfinite(length->valuedouble)&&length->valuedouble>0&&length->valuedouble<3600)next.lengthMs=static_cast<unsigned>(length->valuedouble*1000);
     ad_=next;

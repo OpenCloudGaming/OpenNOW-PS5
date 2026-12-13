@@ -73,7 +73,7 @@ int main(){
         const Bytes mp4=file(moov,mdat);Mp4 out;
         const char* error=parseMp4(mp4.data(),mp4.size(),out);
         if(error)std::printf("%s\n",error);
-        assert(!error&&out.video.present&&out.audio.present);
+        assert(!error&&out.video.present&&out.audio.present&&out.video.codec==Codec::h264&&out.audio.codec==Codec::aac);
         assert(out.video.width==1280&&out.video.height==720&&out.video.timescale==30000&&out.video.config.size()==8);
         assert(out.video.samples.size()==3&&out.video.samples[0].offset==base&&out.video.samples[1].offset==base+10&&out.video.samples[2].offset==base+30);
         assert(out.video.samples[0].key&&!out.video.samples[1].key&&!out.video.samples[2].key);
@@ -85,6 +85,20 @@ int main(){
         assert(out.audio.durationUs()==2048LL*1000000/44100);
     }
     {
+        // HEVC (hvc1 + hvcC) and Opus (dOps turned into an OpusHead) are read too.
+        Bytes hv;zeros(hv,24);u16(hv,1920);u16(hv,1080);zeros(hv,50);
+        const Bytes hvc1=box("hvc1",{hv,box("hvcC",{Bytes(23,0x01)})});
+        Bytes op;zeros(op,8);u16(op,0);zeros(op,6);u16(op,2);zeros(op,6);u32(op,48000u<<16);
+        const Bytes opus=box("Opus",{op,box("dOps",{Bytes{0,2,0x01,0x38,0,0,0xbb,0x80,0,0,0}})});
+        const Bytes moov=box("moov",{trak("vide",hvc1,30000,{10,20,30},{base},3,1001,false,false),trak("soun",opus,48000,{5,6},{base+60},2,960,false,false)});
+        const Bytes mp4=file(moov,mdat);Mp4 out;
+        const char* error=parseMp4(mp4.data(),mp4.size(),out);
+        if(error)std::printf("%s\n",error);
+        assert(!error&&out.video.codec==Codec::hevc&&out.video.width==1920&&out.video.config.size()==23);
+        assert(out.audio.codec==Codec::opus&&out.audio.sampleRate==48000&&out.audio.channels==2);
+        assert(out.audio.config==(Bytes{'O','p','u','s','H','e','a','d',1,2,0x38,0x01,0x80,0xbb,0,0,0,0,0}));
+    }
+    {
         // A sample past the end of the file is rejected.
         const Bytes moov=box("moov",{trak("vide",avc1(),30000,{10,20,30000},{base},3,1001,false,false)});
         const Bytes mp4=file(moov,mdat);Mp4 out;
@@ -93,15 +107,57 @@ int main(){
     {
         // Unsupported codecs are ignored; with no supported track the file is refused.
         Bytes other;zeros(other,78);
-        const Bytes moov=box("moov",{trak("vide",box("vp09",{other}),30000,{10},{base},1,1001,false,false)});
+        const Bytes moov=box("moov",{trak("vide",box("av01",{other}),30000,{10},{base},1,1001,false,false)});
         const Bytes mp4=file(moov,mdat);Mp4 out;
         assert(parseMp4(mp4.data(),mp4.size(),out));
     }
     {
-        // A fragmented file without a sample table in moov is refused with its own reason.
+        // A fragmented file with no track in moov is refused.
         const Bytes mp4=file(box("moov",{}),box("moof",{}));Mp4 out;
-        const char* error=parseMp4(mp4.data(),mp4.size(),out);
-        assert(error&&std::strstr(error,"Fragmented"));
+        assert(parseMp4(mp4.data(),mp4.size(),out));
+    }
+    {
+        // HLS fMP4: an init segment (empty tables, trex defaults) then two moof+mdat segments.
+        const auto emptyTrak=[](std::uint32_t id,const char* handler,const Bytes& entry,std::uint32_t timescale){
+            Bytes tkhd=full();zeros(tkhd,8);u32(tkhd,id);zeros(tkhd,4);
+            Bytes stsd=full();u32(stsd,1);raw(stsd,entry);
+            Bytes stsz=full();u32(stsz,0);u32(stsz,0);
+            Bytes empty=full();u32(empty,0);
+            Bytes table;raw(table,box("stsd",{stsd}));raw(table,box("stsz",{stsz}));raw(table,box("stsc",{empty}));raw(table,box("stco",{empty}));raw(table,box("stts",{empty}));
+            return box("trak",{box("tkhd",{tkhd}),box("mdia",{mdhd(timescale),hdlr(handler),box("minf",{box("stbl",{table})})})});
+        };
+        const auto trex=[](std::uint32_t id,std::uint32_t duration,std::uint32_t flags){Bytes t=full();raw(t,words({id,1,duration,0,flags}));return box("trex",{t});};
+        const Bytes moov=box("moov",{emptyTrak(1,"vide",avc1(),90000),emptyTrak(2,"soun",mp4a(),44100),box("mvex",{trex(1,3000,0x10000),trex(2,1024,0)})});
+        Bytes init=box("ftyp",{Bytes{'i','s','o','6',0,0,0,0}});raw(init,moov);
+        // One segment: video samples 10+20 bytes (first is a sync sample), audio 7 bytes, tfdt per track.
+        const auto segment=[&](std::uint64_t videoTime,std::uint64_t audioTime){
+            const auto traf=[](std::uint32_t id,std::uint64_t time,std::int32_t dataOffset,std::initializer_list<std::uint32_t> sizes,bool firstSync){
+                Bytes tfhd;u32(tfhd,0x20000);u32(tfhd,id);
+                Bytes tfdt=full(1);u32(tfdt,static_cast<std::uint32_t>(time>>32));u32(tfdt,static_cast<std::uint32_t>(time));
+                Bytes trun;u32(trun,0x000201|(firstSync?0x04:0));u32(trun,static_cast<std::uint32_t>(sizes.size()));u32(trun,static_cast<std::uint32_t>(dataOffset));
+                if(firstSync)u32(trun,0);
+                for(auto v:sizes)u32(trun,v);
+                return box("traf",{box("tfhd",{tfhd}),box("tfdt",{tfdt}),box("trun",{trun})});
+            };
+            // Sizes are fixed, so the moof length is known: compute it with placeholder offsets first.
+            Bytes probe=box("moof",{traf(1,videoTime,0,{10,20},true),traf(2,audioTime,0,{7},false)});
+            const auto moofSize=static_cast<std::int32_t>(probe.size());
+            Bytes seg=box("moof",{traf(1,videoTime,moofSize+8,{10,20},true),traf(2,audioTime,moofSize+8+30,{7},false)});
+            raw(seg,box("mdat",{Bytes(37,0xcd)}));
+            return seg;
+        };
+        Bytes mp4=init;const std::size_t first=mp4.size();raw(mp4,segment(0,0));const std::size_t second=mp4.size();raw(mp4,segment(6000,1024));
+        Mp4 out;const char* error=parseMp4(mp4.data(),mp4.size(),out);
+        if(error)std::printf("%s\n",error);
+        assert(!error&&out.video.present&&out.audio.present&&out.video.id==1&&out.audio.id==2);
+        assert(out.video.samples.size()==4&&out.audio.samples.size()==2);
+        const std::size_t moofSize=(second-first)-8-37;
+        assert(out.video.samples[0].offset==first+moofSize+8&&out.video.samples[1].offset==first+moofSize+18);
+        assert(out.audio.samples[0].offset==first+moofSize+38&&out.audio.samples[1].offset==second+moofSize+38);
+        assert(out.video.samples[0].key&&!out.video.samples[1].key&&out.video.samples[2].key);
+        assert(out.video.samples[1].dts==3000&&out.video.samples[2].dts==6000&&out.audio.samples[1].dts==1024);
+        assert(out.video.durationUs()==12000LL*1000000/90000&&out.audio.durationUs()==2048LL*1000000/44100);
+        for(std::size_t cut=0;cut<mp4.size();++cut){Mp4 o;parseMp4(mp4.data(),cut,o);}
     }
     {
         // Truncated input never reads past the buffer.
@@ -123,11 +179,10 @@ int main(){
         assert(!parseMp4(mp4.data(),mp4.size(),out)&&out.video.firstPts==-1000&&out.video.durationUs()==2000000);
     }
     {
-        // A complete moov followed by fragments is refused too: the fragments' samples are not in moov.
+        // A complete moov followed by an empty fragment keeps its own samples.
         const Bytes moov=box("moov",{trak("vide",avc1(),30000,{10,20,30},{base},3,1001,false,false)});
         Bytes mp4=file(moov,mdat);raw(mp4,box("moof",{}));Mp4 out;
-        const char* error=parseMp4(mp4.data(),mp4.size(),out);
-        assert(error&&std::strstr(error,"Fragmented"));
+        assert(!parseMp4(mp4.data(),mp4.size(),out)&&out.video.samples.size()==3);
     }
     std::puts("mp4 tests passed");
 }
