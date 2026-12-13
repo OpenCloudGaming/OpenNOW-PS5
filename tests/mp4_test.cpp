@@ -46,6 +46,18 @@ Bytes trak(const char* handler,const Bytes& entry,std::uint32_t timescale,const 
     if(stss){Bytes s=full();raw(s,words({1,1}));raw(table,box("stss",{s}));}
     return box("trak",{box("mdia",{mdhd(timescale),hdlr(handler),box("minf",{box("stbl",{table})})})});
 }
+// A video track with its own stts runs and an optional ctts (version, entries of count/offset).
+Bytes timedTrak(const std::vector<std::uint32_t>& sizes,std::uint32_t offset,const std::vector<std::uint32_t>& sttsRuns,
+                int cttsVersion,const std::vector<std::uint32_t>& cttsEntries){
+    Bytes stsd=full();u32(stsd,1);raw(stsd,avc1());
+    Bytes stsz=full();u32(stsz,0);u32(stsz,static_cast<std::uint32_t>(sizes.size()));for(auto v:sizes)u32(stsz,v);
+    Bytes stsc=full();raw(stsc,words({1,1,static_cast<std::uint32_t>(sizes.size()),1}));
+    Bytes stco=full();raw(stco,words({1,offset}));
+    Bytes stts=full();u32(stts,static_cast<std::uint32_t>(sttsRuns.size()/2));for(auto v:sttsRuns)u32(stts,v);
+    Bytes table;raw(table,box("stsd",{stsd}));raw(table,box("stsz",{stsz}));raw(table,box("stsc",{stsc}));raw(table,box("stco",{stco}));raw(table,box("stts",{stts}));
+    if(cttsVersion>=0){Bytes c=full(static_cast<unsigned>(cttsVersion));u32(c,static_cast<std::uint32_t>(cttsEntries.size()/2));for(auto v:cttsEntries)u32(c,v);raw(table,box("ctts",{c}));}
+    return box("trak",{box("mdia",{mdhd(1000),hdlr("vide"),box("minf",{box("stbl",{table})})})});
+}
 Bytes file(const Bytes& moov,const Bytes& mdat){
     Bytes out=box("ftyp",{Bytes{'i','s','o','m',0,0,2,0}});raw(out,mdat);raw(out,moov);return out;
 }
@@ -96,6 +108,26 @@ int main(){
         const Bytes moov=box("moov",{trak("vide",avc1(),30000,{10,20,30},{base},3,1001,true,true)});
         const Bytes mp4=file(moov,mdat);
         for(std::size_t cut=0;cut<mp4.size();++cut){Mp4 out;parseMp4(mp4.data(),cut,out);}
+    }
+    {
+        // Each sample's own stts delta ends the track: deltas 3000 then 1000 last 4000 ms, not 6000.
+        const Bytes moov=box("moov",{timedTrak({10,20},base,{1,3000,1,1000},-1,{})});
+        const Bytes mp4=file(moov,mdat);Mp4 out;
+        assert(!parseMp4(mp4.data(),mp4.size(),out)&&out.video.samples[0].duration==3000&&out.video.samples[1].duration==1000);
+        assert(out.video.durationUs()==4000000);
+    }
+    {
+        // Negative composition offsets (ctts version 1): two 1000-tick samples shifted by -1000 last 2000 ms.
+        const Bytes moov=box("moov",{timedTrak({10,20},base,{2,1000},1,{2,static_cast<std::uint32_t>(-1000)})});
+        const Bytes mp4=file(moov,mdat);Mp4 out;
+        assert(!parseMp4(mp4.data(),mp4.size(),out)&&out.video.firstPts==-1000&&out.video.durationUs()==2000000);
+    }
+    {
+        // A complete moov followed by fragments is refused too: the fragments' samples are not in moov.
+        const Bytes moov=box("moov",{trak("vide",avc1(),30000,{10,20,30},{base},3,1001,false,false)});
+        Bytes mp4=file(moov,mdat);raw(mp4,box("moof",{}));Mp4 out;
+        const char* error=parseMp4(mp4.data(),mp4.size(),out);
+        assert(error&&std::strstr(error,"Fragmented"));
     }
     std::puts("mp4 tests passed");
 }

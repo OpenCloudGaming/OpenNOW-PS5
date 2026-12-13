@@ -834,6 +834,7 @@ void* worker(void*) {
             http.cancelled.store(false);
 #ifndef OPENNOW_HOST_PREVIEW
             stream.stop();
+            queueAd.stop(); // Leave queue: the ad ends now, not after the DELETE below.
 #endif
             streamAttempted=false;
             if(cloud.stop(login.cloudToken(),id)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}

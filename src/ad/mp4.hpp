@@ -12,6 +12,7 @@ struct Mp4Sample {
     std::uint64_t offset=0;
     std::uint32_t size=0;
     std::int64_t dts=0,pts=0; // track timescale units
+    std::uint32_t duration=0;  // stts delta, track timescale units
     bool key=false;
 };
 struct Mp4Track {

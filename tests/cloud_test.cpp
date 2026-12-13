@@ -574,6 +574,10 @@ static void queueAdTests() {
  assert(!client.reportAd("ad-2",AdAction::cancel,0,"error","fixture-jwt","fixture-device"));
  assert(mock.putBody.find("\"cancelReason\":\"error\"")!=std::string::npos&&mock.putBody.find("\"adAction\":5")!=std::string::npos);
  assert(client.view().state==CloudState::queued&&!client.view().launchError&&!std::strcmp(client.queueAd().id,"ad-2"));
+ // A report answered for another session is refused without failing the launch.
+ mock.putResponse=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"other-id","status":1,"queuePosition":1}})";
+ assert(!client.reportAd("ad-2",AdAction::finish,1000,nullptr,"fixture-jwt","fixture-device"));
+ assert(client.view().state==CloudState::queued&&!client.view().launchError&&!std::strcmp(client.session().id,"fixture-id"));
  // An ad with no playable MP4 still has an id, with no URL.
  mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-3","adMediaFiles":[{"mediaFileUrl":"https://ads.example/c.m3u8","encodingProfile":"hlsadaptive"}]}]}})";
  client.tick("fixture-jwt","fixture-device",12);

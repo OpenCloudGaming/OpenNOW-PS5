@@ -144,8 +144,7 @@ const char* sampleTable(const Box& stbl,Mp4Track& track,std::size_t fileSize) no
     auto runs=times.u32();std::int64_t dts=0;index=0;
     while(runs--&&times.ok&&index<count) {
         const auto run=times.u32(),delta=times.u32();
-        for(std::uint32_t i=0;i<run&&index<count;++i){samples[index].dts=samples[index].pts=dts;dts+=delta;++index;}
-        if(index==count)track.endPts=dts;
+        for(std::uint32_t i=0;i<run&&index<count;++i){samples[index].dts=samples[index].pts=dts;samples[index].duration=delta;dts+=delta;++index;}
     }
     if(!times.ok||index!=count)return "MP4 sample times truncated";
     if(hasCtts) {
@@ -164,11 +163,10 @@ const char* sampleTable(const Box& stbl,Mp4Track& track,std::size_t fileSize) no
         while(n--&&keys.ok){const auto k=keys.u32();if(k>=1&&k<=count)samples[k-1].key=true;}
         if(!keys.ok)return "MP4 sync samples truncated";
     } else for(auto& sample:samples)sample.key=true;
-    track.firstPts=samples[0].pts;std::int64_t end=samples[0].pts;
-    for(const auto& sample:samples){track.firstPts=std::min(track.firstPts,sample.pts);end=std::max(end,sample.pts);}
-    // The end is the last presentation time plus one frame duration (the last stts delta).
-    if(count>1)end+=samples[count-1].dts-samples[count-2].dts;
-    track.endPts=std::max(track.endPts,end);
+    // The end is the latest presentation time plus that sample's own duration.
+    track.firstPts=samples[0].pts;std::int64_t end=samples[0].pts+samples[0].duration;
+    for(const auto& sample:samples){track.firstPts=std::min(track.firstPts,sample.pts);end=std::max(end,sample.pts+sample.duration);}
+    track.endPts=end;
     return nullptr;
 }
 const char* track(const Box& trak,Mp4& out,std::size_t fileSize) noexcept {
@@ -202,13 +200,16 @@ const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcep
         if(box.type==tag("moov")){moov=box;found=true;}
         else if(box.type==tag("moof"))fragmented=true;
     }
-    if(!found)return fragmented?"Fragmented MP4 ads are not supported":"Ad file is not an MP4";
+    // Fragments after a moov carry samples its tables do not list: playing only the first part
+    // would not be playing the ad.
+    if(fragmented)return "Fragmented MP4 ads are not supported";
+    if(!found)return "Ad file is not an MP4";
     Reader children{moov.body,moov.size};
     while(next(children,box)) {
         if(box.type!=tag("trak"))continue;
-        if(const char* error=track(box,out,size))return fragmented?"Fragmented MP4 ads are not supported":error;
+        if(const char* error=track(box,out,size))return error;
     }
-    if(!out.video.present&&!out.audio.present)return fragmented?"Fragmented MP4 ads are not supported":"Ad has no H.264 or AAC track";
+    if(!out.video.present&&!out.audio.present)return "Ad has no H.264 or AAC track";
     return nullptr;
 }
 }

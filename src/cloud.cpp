@@ -888,8 +888,13 @@ bool Cloud::reportAd(const char* adId,AdAction action,unsigned watchedMs,const c
     auto r=request_(context_,"PUT",url,encoded,jwt,device);cJSON_free(encoded);
     if(r.error||r.status<200||r.status>=300)return false;
     {
+        // Validate before applying: a response for another session is refused like a failed
+        // report (the launch stays as it is and the next poll decides), never a launch failure.
         Json root(r);
-        if(number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsObject(obj(root.p,"session")))return false;
+        const cJSON* returned=obj(root.p,"session");
+        if(number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsObject(returned))return false;
+        const char* returnedId=str(returned,"sessionId");
+        if(obj(returned,"sessionId")&&std::strcmp(returnedId,session_.id))return false;
     }
     return parseSession(r);
 }
