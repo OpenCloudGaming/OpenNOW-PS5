@@ -895,6 +895,17 @@ bool Cloud::reportAd(const char* adId,AdAction action,unsigned watchedMs,const c
         if(number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsObject(returned))return false;
         const char* returnedId=str(returned,"sessionId");
         if(obj(returned,"sessionId")&&std::strcmp(returnedId,session_.id))return false;
+        // Invalid data is refused the same way; genuine states (ended 7, paused 4/5) are applied
+        // below exactly as a poll would apply them.
+        const int state=sessionStatus(returned);
+        if(state<0||state>7)return false;
+        if(state!=7) {
+            char learned[512];
+            if(controlOrigin(returned,learned,sizeof(learned))&&trust_&&!trust_(context_,learned))return false;
+            Session parsed=session_;StreamSettings envelope=allocationSettings_;
+            if(acceptedProfile(returned,session_,true,audioCapacity_,&envelope,parsed)){secureErase(&parsed,sizeof(parsed));return false;}
+            secureErase(&parsed,sizeof(parsed));
+        }
     }
     return parseSession(r);
 }
