@@ -935,7 +935,7 @@ struct DraftStatus { const char* title; const char* body; Color tone; char buffe
 DraftStatus draftStatus(const Model& m) {
     DraftStatus s{};
     const unsigned dirty=changedRows(m.draft,m.defaults);
-    const char* problem=settingsProblem(m.draft,m.draftAvailable,&plan);
+    const char* problem=settingsProblem(m.draft,m.draftAvailable,planCheck(m.draft,m.defaults));
     if(dirty&&problem){s.title="Can\xE2\x80\x99t save yet";s.body=problem;s.tone=coral;}
     else if(dirty&&m.adjusted){std::snprintf(s.buffer,sizeof(s.buffer),"%u setting%s adjusted",m.adjusted,m.adjusted==1?"":"s");s.title=s.buffer;s.body="Changed to fit Software decoding. Kept until you Save or Revert.";s.tone=yellow;}
     else if(dirty){std::snprintf(s.buffer,sizeof(s.buffer),"%u unsaved change%s",rowCount(dirty),rowCount(dirty)==1?"":"s");s.title=s.buffer;s.body="Kept until you Save or Revert, even if you leave.";s.tone=yellow;}
@@ -987,7 +987,7 @@ void draftCard(Canvas& c, const Model& m) {
 void streamPane(Canvas& c, const Model& m) {
     const StreamSettings& d=m.draft;
     const unsigned dirty=changedRows(d,m.defaults);
-    const char* problem=settingsProblem(d,m.draftAvailable,&plan);
+    const char* problem=settingsProblem(d,m.draftAvailable,planCheck(d,m.defaults));
     const bool anyHardware=m.caps.h264Hardware||m.caps.hevcSdr||m.caps.hevcHdr;
     char text[96],name[48];
     for(unsigned i=0;i<static_cast<unsigned>(StreamRow::count);++i) {
@@ -1031,7 +1031,7 @@ void streamPane(Canvas& c, const Model& m) {
             if(planned){std::snprintf(subText,sizeof(subText),"%sup to %d\xC3\x97%d \xC2\xB7 Cross types an exact size",d.hardware()?"Your plan: ":"Software: ",maxWidth(d),maxHeight(d));sub=subText;}
             if(!d.hardware())subColor=yellow;
             if(validateSettings(d)==SettingsError::dimensions){sub=problem;subColor=coral;}
-            else if(validateSettings(d)==SettingsError::none&&!subscriptionAllows(plan,d.width,d.height,1)){sub=planProblem();subColor=coral;}
+            else if(validateSettings(d)==SettingsError::none&&!subscriptionAllows(plan,d.width,d.height,1)){sub=planProblem();subColor=planCheck(d,m.defaults)?coral:yellow;}
             std::snprintf(text,sizeof(text),"%d \xC3\x97 %d",d.width,d.height);
             cycler(c,rx,cy,text,focused);
             break;
@@ -1041,7 +1041,7 @@ void streamPane(Canvas& c, const Model& m) {
             if(planned){std::snprintf(subText,sizeof(subText),"%s30 to %d",d.hardware()?"Your plan: ":"Software: ",maxFps(d));sub=subText;}
             if(!d.hardware())subColor=yellow;
             if(validateSettings(d)==SettingsError::fps){sub=problem;subColor=coral;}
-            else if(validateSettings(d)==SettingsError::none&&subscriptionAllows(plan,d.width,d.height,1)&&!planAllows(d)){sub=planProblem();subColor=coral;}
+            else if(validateSettings(d)==SettingsError::none&&subscriptionAllows(plan,d.width,d.height,1)&&!planAllows(d)){sub=planProblem();subColor=planCheck(d,m.defaults)?coral:yellow;}
             std::snprintf(text,sizeof(text),"%d FPS",d.fps);
             cycler(c,rx,cy,text,focused);
             break;
@@ -1627,7 +1627,7 @@ void settings(Canvas& c, const Model& m) {
         left[l++]={Glyph::circle,"Close app"};
         if(rows)right[r++]={Glyph::cross,"Select"};
     } else if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller) {
-        const bool canSave=changedRows(m.draft,m.defaults)&&!settingsProblem(m.draft,m.draftAvailable,&plan);
+        const bool canSave=changedRows(m.draft,m.defaults)&&!settingsProblem(m.draft,m.draftAvailable,planCheck(m.draft,m.defaults));
         left[l++]={Glyph::circle,"Sections"};
         left[l++]={Glyph::square,"Revert"};
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};

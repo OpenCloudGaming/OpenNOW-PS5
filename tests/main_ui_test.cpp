@@ -106,6 +106,11 @@ void storeChecks() {
         assert(opennow::ui::stepCommon(down,StreamRow::resolution,1).width==2560);
         down.fps=60;assert(opennow::ui::planAllows(down)&&!opennow::ui::settingsProblem(down,true,&opennow::ui::plan));
         assert(opennow::ui::stepCommon(down,StreamRow::fps,1).fps==60&&opennow::ui::stepValue(down,StreamRow::fps,1).fps==60);
+        // Only a draft that changes size or frame rate is checked against the plan before Save.
+        auto tuned=uhd;tuned.controller_left_deadzone=uhd.controller_left_deadzone+5;
+        assert(!opennow::ui::planCheck(tuned,uhd)&&!opennow::ui::settingsProblem(tuned,true,opennow::ui::planCheck(tuned,uhd)));
+        assert(opennow::ui::planCheck(down,uhd)==&opennow::ui::plan);
+        auto faster=down;faster.fps=120;assert(opennow::ui::settingsProblem(faster,true,opennow::ui::planCheck(faster,down)));
         opennow::ui::plan={};
     }
     const char* path="build/host-tests/ui-store-settings.bin";

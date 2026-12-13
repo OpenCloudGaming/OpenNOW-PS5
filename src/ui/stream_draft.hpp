@@ -179,6 +179,12 @@ inline const char* planProblem(const Subscription& p=plan) noexcept {
     std::snprintf(text,sizeof(text),"Your GeForce NOW plan streams up to %d\xC3\x97%d at %d FPS",most.width,most.height,most.fps);
     return text;
 }
+// The plan to check a draft against before Save: only when it changes the size or frame rate. A
+// saved default above the plan (from before the plan was known) still launches, and NVIDIA lowers
+// it, so it must not block saving unrelated changes such as controller preferences.
+inline const Subscription* planCheck(const StreamSettings& draft,const StreamSettings& saved) noexcept {
+    return draft.width!=saved.width||draft.height!=saved.height||draft.fps!=saved.fps?&plan:nullptr;
+}
 // p: the plan to check against (render thread), or nullptr to leave the plan to NVIDIA.
 inline const char* settingsProblem(const StreamSettings& s,bool available,const Subscription* p=nullptr) noexcept {
     switch(validateSettings(s)) {

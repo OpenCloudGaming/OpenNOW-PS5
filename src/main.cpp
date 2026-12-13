@@ -1285,7 +1285,7 @@ void proposeDraft(const opennow::StreamSettings& next) noexcept {
 }
 void draftCommands(unsigned pressed) noexcept {
     if(pressed&PS5_PAD_BUTTON_SQUARE){draft=publishedDefaults;adjusted=0;}
-    if((pressed&PS5_PAD_BUTTON_OPTIONS)&&opennow::ui::changedRows(draft,publishedDefaults)&&!opennow::ui::settingsProblem(draft,acceptSettings(draft),&opennow::ui::plan))
+    if((pressed&PS5_PAD_BUTTON_OPTIONS)&&opennow::ui::changedRows(draft,publishedDefaults)&&!opennow::ui::settingsProblem(draft,acceptSettings(draft),opennow::ui::planCheck(draft,publishedDefaults)))
         submit(16,{-1,-1,1,true,draft});
 }
 void editStream(unsigned pressed,const opennow::ui::StreamCaps& caps) noexcept {
