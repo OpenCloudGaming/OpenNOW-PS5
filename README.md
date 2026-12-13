@@ -76,7 +76,7 @@ On the classic streamer, console tests ran 3840 × 2160 HEVC Main10 SDR at a ste
 
 - **120 FPS over long sessions and HDR across many games are not validated yet.** A selected profile or HDMI output mode is not proof of the stream's actual format or frame rate.
 - The server can supply a different resolution, frame rate, bitrate, or dynamic range from the requested profile. `media.log` records the requested and accepted profiles at each stream start.
-- WebRTC streams are capped at 1440p120 by GeForce NOW. The client does not check the account tier: on a non-Ultimate account, Auto relies on GeForce NOW refusing the classic request and falls back to WebRTC.
+- WebRTC streams are capped at 1440p120 by GeForce NOW. Settings > Streaming only offers the sizes and frame rates the account's plan allows (read from NVIDIA's membership service, which also gives the plan, play time left and cloud storage shown in Settings > Account). When NVIDIA lists no limits, every profile the PS5 decodes stays available. On a non-Ultimate account, Auto still relies on GeForce NOW refusing the classic request and falls back to WebRTC.
 - Classic streamer: HDR10 static metadata is not forwarded to the PS5 output (no known app-callable PS5 API for it; see [HDR10 static metadata](docs/CLASSIC_STREAMER.md#hdr10-static-metadata-research-not-forwarded)), and NACK has not yet been seen recovering real losses live.
 - The deeper decode pipeline applies to qualified UHD Main10. H.264 still uses depth one.
 - Audio is stereo only. The classic stream can decode 5.1 and 7.1, but the app's output is stereo. Broader game, display, firmware, and loader compatibility needs testing.

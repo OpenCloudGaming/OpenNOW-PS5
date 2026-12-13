@@ -372,6 +372,82 @@ bool artworkUrl(const char* url) noexcept {
         if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='/'||*p=='_'||*p=='-'||*p=='.'))return false;
     return true;
 }
+namespace {
+// A printable token safe in a query string without escaping (user ids, VPC ids).
+bool queryToken(const char* text,std::size_t capacity) noexcept {
+    if(!text||!*text||std::strlen(text)>=capacity)return false;
+    for(const char* p=text;*p;++p)
+        if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||*p=='-'||*p=='_'||*p=='.'))return false;
+    return true;
+}
+// MES sends storage sizes as text ("100", "12.5"); anything else is unknown.
+double gigabytes(const char* text) noexcept {
+    if(!text||!*text)return -1;
+    char* end=nullptr;const double value=std::strtod(text,&end);
+    return end&&!*end&&std::isfinite(value)&&value>=0&&value<1e9?value:-1;
+}
+}
+bool parseSubscription(const Response& r,Subscription& out) noexcept {
+    if(r.error||r.status!=200)return false;
+    Json j(r);
+    if(!cJSON_IsObject(j.p))return false;
+    Subscription parsed;parsed.loaded=true;
+    const char* tier=str(j.p,"membershipTier");
+    copy(parsed.tier,*tier&&std::strlen(tier)<sizeof(parsed.tier)?tier:"FREE");
+    for(char* p=parsed.tier;*p;++p)if(static_cast<unsigned char>(*p)<32||*p==127)*p='?';
+    parsed.unlimited=!std::strcmp(str(j.p,"subType"),"UNLIMITED");
+    bool allowed;if(flag(obj(obj(j.p,"currentSubscriptionState"),"isGamePlayAllowed"),allowed))parsed.playAllowed=allowed;
+    int minutes;
+    if(integer(obj(j.p,"remainingTimeInMinutes"),minutes)&&minutes>=0)parsed.remainingMinutes=minutes;
+    if(integer(obj(j.p,"totalTimeInMinutes"),minutes)&&minutes>=0)parsed.totalMinutes=minutes;
+    else {
+        // Upstream: allotted + purchased + rolled over when the total is left out.
+        int sum=0;bool any=false;
+        for(const char* key:{"allottedTimeInMinutes","purchasedTimeInMinutes","rolledOverTimeInMinutes"})
+            if(integer(obj(j.p,key),minutes)&&minutes>=0&&minutes<=INT_MAX-sum){sum+=minutes;any=true;}
+        if(any)parsed.totalMinutes=sum;
+    }
+    const char* end=str(j.p,"currentSpanEndDateTime");
+    if(std::strlen(end)>=10&&end[4]=='-'&&end[7]=='-') {
+        bool digits=true;for(int i:{0,1,2,3,5,6,8,9})digits=digits&&end[i]>='0'&&end[i]<='9';
+        if(digits){std::memcpy(parsed.periodEnd,end,10);parsed.periodEnd[10]=0;}
+    }
+    const cJSON* addon;cJSON_ArrayForEach(addon,obj(j.p,"addons")) {
+        if(std::strcmp(str(addon,"type"),"STORAGE")||std::strcmp(str(addon,"subType"),"PERMANENT_STORAGE")||std::strcmp(str(addon,"status"),"OK"))continue;
+        parsed.storage=true;
+        const cJSON* attribute;cJSON_ArrayForEach(attribute,obj(addon,"attributes")) {
+            const char* key=str(attribute,"key");const char* value=str(attribute,"textValue");
+            if(!std::strcmp(key,"TOTAL_STORAGE_SIZE_IN_GB"))parsed.storageTotalGb=gigabytes(value);
+            else if(!std::strcmp(key,"USED_STORAGE_SIZE_IN_GB"))parsed.storageUsedGb=gigabytes(value);
+            else if(!std::strcmp(key,"STORAGE_METRO_REGION_NAME")&&std::strlen(value)<sizeof(parsed.storageRegion)) {
+                copy(parsed.storageRegion,value);
+                for(char* p=parsed.storageRegion;*p;++p)if(static_cast<unsigned char>(*p)<32||*p==127)*p=' ';
+            }
+        }
+        break;
+    }
+    const cJSON* entry;cJSON_ArrayForEach(entry,obj(obj(j.p,"features"),"resolutions")) {
+        bool entitled=false;
+        if(!flag(obj(entry,"isEntitled"),entitled)||!entitled)continue;
+        Subscription::Profile p;
+        if(!integer(obj(entry,"widthInPixels"),p.width)||!integer(obj(entry,"heightInPixels"),p.height)||!integer(obj(entry,"framesPerSecond"),p.fps))continue;
+        if(p.width<=0||p.height<=0||p.fps<=0||p.width>16384||p.height>16384||p.fps>1000)continue;
+        if(parsed.profileCount==Subscription::maxProfiles)break;
+        parsed.profiles[parsed.profileCount++]=p;
+    }
+    std::sort(parsed.profiles,parsed.profiles+parsed.profileCount,[](const Subscription::Profile& a,const Subscription::Profile& b){
+        const long areaA=long(a.width)*a.height,areaB=long(b.width)*b.height;
+        return areaA!=areaB?areaA>areaB:a.fps>b.fps;
+    });
+    out=parsed;return true;
+}
+bool Cloud::fetchSubscription(const char* jwt,const char* device,const char* userId,Subscription& out) noexcept {
+    if(!jwt||!*jwt||!queryToken(userId,256))return false;
+    const char* vpc=queryToken(vpc_,sizeof(vpc_))?vpc_:"GFN-PC";
+    char url[512];
+    std::snprintf(url,sizeof(url),"https://mes.geforcenow.com/v4/subscriptions?serviceName=gfn_pc&languageCode=en_US&vpcId=%s&userId=%s",vpc,userId);
+    return parseSubscription(request_(context_,"GET",url,nullptr,jwt,device),out);
+}
 bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capacity,bool ownedOnly) noexcept {
     Json j(r);const auto* apps=obj(obj(j.p,"data"),"apps");const auto* items=obj(apps,"items");const auto* page=obj(apps,"pageInfo");
     if(r.status!=200||!cJSON_IsArray(items)||cJSON_GetArraySize(items)>60||!cJSON_IsBool(obj(page,"hasNextPage"))||cJSON_GetArraySize(obj(j.p,"errors")))return false;

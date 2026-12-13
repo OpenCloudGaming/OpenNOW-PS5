@@ -272,6 +272,21 @@ void navPill(Canvas& c, const Model& m) {
     glyph(c,Glyph::r1,at,cy);
 }
 
+const char* tierName(const char* tier) {
+    if(!std::strcmp(tier,"FREE"))return "Free";
+    if(!std::strcmp(tier,"PRIORITY"))return "Priority";
+    if(!std::strcmp(tier,"PERFORMANCE"))return "Performance";
+    if(!std::strcmp(tier,"ULTIMATE"))return "Ultimate";
+    return tier;
+}
+Color tierColor(const char* tier) {
+    return !std::strcmp(tier,"ULTIMATE")?mint:!std::strcmp(tier,"FREE")?muted:accent;
+}
+void hoursText(char* out, std::size_t size, int minutes) {
+    if(minutes>=60&&minutes%60)std::snprintf(out,size,"%d h %d min",minutes/60,minutes%60);
+    else if(minutes>=60)std::snprintf(out,size,"%d h",minutes/60);
+    else std::snprintf(out,size,"%d min",minutes);
+}
 void chrome(Canvas& c, const Model& m, string_view title, bool nav, const Hint* left, unsigned leftCount, const Hint* right, unsigned rightCount, bool bottom=true) {
     layer(c,1,0,0);
     const bool signedIn=m.login.state==State::authenticated;
@@ -291,13 +306,26 @@ void chrome(Canvas& c, const Model& m, string_view title, bool nav, const Hint* 
         c.roundRect(x,54,bw,24,12,violet,46);
         label(c,Face::mono,13,x+10,66,tag,violet,0.08f);
     }
+    // Signed in with the plan known: "Performance · 74 h 30 min left" in place of the login state
+    // (Settings > Account still says whether the login is saved; the dot turns yellow when not).
+    char planStatus[64];
     const char* status=signedIn?(m.login.sessionSaved?"Login saved":"Login not saved"):"Not signed in";
+    if(signedIn&&plan.loaded&&plan.tier[0]) {
+        char left[32]="";
+        if(plan.unlimited)std::snprintf(left,sizeof(left),"Unlimited");
+        else if(plan.remainingMinutes>=0){char hours[24];hoursText(hours,sizeof(hours),plan.remainingMinutes);std::snprintf(left,sizeof(left),"%s left",hours);}
+        std::snprintf(planStatus,sizeof(planStatus),left[0]?"%s \xC2\xB7 %s":"%s",tierName(plan.tier),left);
+        status=planStatus;
+    }
     const char* build="PS5 \xC2\xB7 BETA";
     const float statusRow=9+8+textWidth(Face::mono,15,status)+18+1+18+textWidth(Face::mono,15,build);
     const float sw=statusRow+50, sx=1856-sw;
     panel(c,sx,36,sw,60,30,true);
     x=sx+25;
-    dot(c,x+4.5f,66,signedIn?(m.login.sessionSaved?mint:yellow):muted);
+    Color statusDot=signedIn?(m.login.sessionSaved?mint:yellow):muted;
+    if(status==planStatus&&!plan.unlimited&&(!plan.playAllowed||plan.remainingMinutes==0))statusDot=coral;
+    else if(status==planStatus&&!plan.unlimited&&plan.remainingMinutes>=0&&plan.remainingMinutes<60)statusDot=yellow;
+    dot(c,x+4.5f,66,statusDot);
     x+=9+8;
     x+=label(c,Face::mono,15,x,66,status,face)+18;
     c.roundRect(x,55,1,22,0,face,seamAlpha);
@@ -907,7 +935,7 @@ struct DraftStatus { const char* title; const char* body; Color tone; char buffe
 DraftStatus draftStatus(const Model& m) {
     DraftStatus s{};
     const unsigned dirty=changedRows(m.draft,m.defaults);
-    const char* problem=settingsProblem(m.draft,m.draftAvailable);
+    const char* problem=settingsProblem(m.draft,m.draftAvailable,&plan);
     if(dirty&&problem){s.title="Can\xE2\x80\x99t save yet";s.body=problem;s.tone=coral;}
     else if(dirty&&m.adjusted){std::snprintf(s.buffer,sizeof(s.buffer),"%u setting%s adjusted",m.adjusted,m.adjusted==1?"":"s");s.title=s.buffer;s.body="Changed to fit Software decoding. Kept until you Save or Revert.";s.tone=yellow;}
     else if(dirty){std::snprintf(s.buffer,sizeof(s.buffer),"%u unsaved change%s",rowCount(dirty),rowCount(dirty)==1?"":"s");s.title=s.buffer;s.body="Kept until you Save or Revert, even if you leave.";s.tone=yellow;}
@@ -959,7 +987,7 @@ void draftCard(Canvas& c, const Model& m) {
 void streamPane(Canvas& c, const Model& m) {
     const StreamSettings& d=m.draft;
     const unsigned dirty=changedRows(d,m.defaults);
-    const char* problem=settingsProblem(d,m.draftAvailable);
+    const char* problem=settingsProblem(d,m.draftAvailable,&plan);
     const bool anyHardware=m.caps.h264Hardware||m.caps.hevcSdr||m.caps.hevcHdr;
     char text[96],name[48];
     for(unsigned i=0;i<static_cast<unsigned>(StreamRow::count);++i) {
@@ -968,6 +996,8 @@ void streamPane(Canvas& c, const Model& m) {
         const bool focused=m.settingsContent&&m.settingsRow==i;
         rowFrame(c,m,rowsX,y,rowsW,h,focused);
         const char* head="";const char* sub="";Color subColor=muted;
+        char subText[128];
+        const bool planned=subscriptionMaximum(plan).width>0;
         switch(row) {
         case StreamRow::preset: {
             head="Preset";
@@ -998,16 +1028,20 @@ void streamPane(Canvas& c, const Model& m) {
         case StreamRow::resolution:
             head="Resolution";
             sub=d.hardware()?"Even sizes, 320\xC3\x97" "180 to 3840\xC3\x97" "2160 \xC2\xB7 Cross types an exact size":"Software: up to 1920\xC3\x97" "1080 \xC2\xB7 Cross types an exact size";
+            if(planned){std::snprintf(subText,sizeof(subText),"%sup to %d\xC3\x97%d \xC2\xB7 Cross types an exact size",d.hardware()?"Your plan: ":"Software: ",maxWidth(d),maxHeight(d));sub=subText;}
             if(!d.hardware())subColor=yellow;
             if(validateSettings(d)==SettingsError::dimensions){sub=problem;subColor=coral;}
+            else if(validateSettings(d)==SettingsError::none&&!subscriptionAllows(plan,d.width,d.height,1)){sub=planProblem();subColor=coral;}
             std::snprintf(text,sizeof(text),"%d \xC3\x97 %d",d.width,d.height);
             cycler(c,rx,cy,text,focused);
             break;
         case StreamRow::fps:
             head="Frame rate";
             sub=d.hardware()?"Any whole number, 30 to 120":"Software: 30 to 60";
+            if(planned){std::snprintf(subText,sizeof(subText),"%s30 to %d",d.hardware()?"Your plan: ":"Software: ",maxFps(d));sub=subText;}
             if(!d.hardware())subColor=yellow;
             if(validateSettings(d)==SettingsError::fps){sub=problem;subColor=coral;}
+            else if(validateSettings(d)==SettingsError::none&&subscriptionAllows(plan,d.width,d.height,1)&&!planAllows(d)){sub=planProblem();subColor=coral;}
             std::snprintf(text,sizeof(text),"%d FPS",d.fps);
             cycler(c,rx,cy,text,focused);
             break;
@@ -1119,6 +1153,63 @@ void cachePane(Canvas& c, const Model& m) {
     if(m.settings.cacheSaveError){std::snprintf(line,sizeof(line),"Couldn\xE2\x80\x99t save this choice on this PS5 \xC2\xB7 error %d",m.settings.cacheSaveError);dot(c,rowsX+30,y+12,coral);label(c,Face::bold,16,rowsX+46,y+12,line,coral);}
     else {dot(c,rowsX+30,y+12,mint);label(c,Face::bold,16,rowsX+46,y+12,"Saved on this PS5 \xC2\xB7 changes apply right away",muted);}
 }
+void gigabytesText(char* out, std::size_t size, double gb) {
+    if(gb==static_cast<double>(static_cast<long long>(gb)))std::snprintf(out,size,"%lld GB",static_cast<long long>(gb));
+    else std::snprintf(out,size,"%.1f GB",gb);
+}
+// Plan, play time and cloud storage rows; returns the next row's top.
+float planRows(Canvas& c, const Model& m, float y) {
+    const Subscription& s=plan;
+    char line[160],value[96];
+    rowFrame(c,m,rowsX,y,rowsW,84,false);
+    if(!s.loaded) {
+        rowText(c,rowsX,y,84,"GeForce NOW plan","NVIDIA hasn\xE2\x80\x99t shared the plan yet \xC2\xB7 Settings offers every profile this PS5 decodes.",muted,false,face,900);
+        infoValue(c,rowsX+rowsW-22,y+42,"Checking\xE2\x80\xA6",dim);
+        return y+88;
+    }
+    const auto most=subscriptionMaximum(s);
+    if(most.width>0)std::snprintf(line,sizeof(line),"Streams up to %d\xC3\x97%d at %d FPS \xC2\xB7 Settings only offers what the plan allows.",most.width,most.height,most.fps);
+    else std::snprintf(line,sizeof(line),"NVIDIA lists no stream limits for this plan \xC2\xB7 the cloud picks the profile at launch.");
+    rowText(c,rowsX,y,84,"GeForce NOW plan",line,muted,false,face,900);
+    infoValue(c,rowsX+rowsW-22,y+42,tierName(s.tier),tierColor(s.tier));
+    y+=88;
+    if(s.unlimited||s.remainingMinutes>=0) {
+        rowFrame(c,m,rowsX,y,rowsW,84,false);
+        Color ink=face;
+        if(s.unlimited) {
+            std::snprintf(line,sizeof(line),"No monthly play-time allowance on this plan.");
+            std::snprintf(value,sizeof(value),"Unlimited");
+        } else {
+            char left[32],total[32];hoursText(left,sizeof(left),s.remainingMinutes);
+            std::snprintf(value,sizeof(value),"%s left",left);
+            int n=0;
+            if(s.totalMinutes>0){hoursText(total,sizeof(total),s.totalMinutes);n=std::snprintf(line,sizeof(line),"%s this period",total);}
+            if(s.periodEnd[0]&&n>=0&&static_cast<std::size_t>(n)<sizeof(line))
+                std::snprintf(line+n,sizeof(line)-n,"%sRenews %s",n?" \xC2\xB7 ":"",s.periodEnd);
+            else if(!n)std::snprintf(line,sizeof(line),"Time left in this billing period.");
+            if(s.remainingMinutes==0||!s.playAllowed)ink=coral;
+            else if(s.remainingMinutes<60)ink=yellow;
+        }
+        if(!s.playAllowed)std::snprintf(line,sizeof(line),"NVIDIA doesn\xE2\x80\x99t allow play on this account right now.");
+        rowText(c,rowsX,y,84,"Play time",line,s.playAllowed?muted:coral,false,face,900);
+        infoValue(c,rowsX+rowsW-22,y+42,value,ink);
+        y+=88;
+    }
+    if(s.storage) {
+        rowFrame(c,m,rowsX,y,rowsW,84,false);
+        char used[32],total[32];
+        if(s.storageTotalGb>=0&&s.storageUsedGb>=0){gigabytesText(used,sizeof(used),s.storageUsedGb);gigabytesText(total,sizeof(total),s.storageTotalGb);std::snprintf(value,sizeof(value),"%s of %s",used,total);}
+        else if(s.storageTotalGb>=0){gigabytesText(total,sizeof(total),s.storageTotalGb);std::snprintf(value,sizeof(value),"%s",total);}
+        else std::snprintf(value,sizeof(value),"Included");
+        if(s.storageRegion[0])std::snprintf(line,sizeof(line),"Permanent game storage \xC2\xB7 %s",s.storageRegion);
+        else std::snprintf(line,sizeof(line),"Permanent game storage add-on.");
+        const bool full=s.storageTotalGb>0&&s.storageUsedGb>=s.storageTotalGb*0.95;
+        rowText(c,rowsX,y,84,"Cloud storage",line,muted,false,face,900);
+        infoValue(c,rowsX+rowsW-22,y+42,value,full?yellow:face);
+        y+=88;
+    }
+    return y;
+}
 void accountPane(Canvas& c, const Model& m) {
     float y=rowsTop;
     const float cardH=120;
@@ -1132,9 +1223,16 @@ void accountPane(Canvas& c, const Model& m) {
     const float bw=textWidth(Face::mono,13,tier,0.08f)+20;
     c.roundRect(tx+nw+12,cy-36,bw,24,10,m.login.sessionSaved?violet:yellow,41);
     label(c,Face::mono,13,tx+nw+22,cy-24,tier,m.login.sessionSaved?violet:yellow,0.08f);
+    if(plan.loaded&&plan.tier[0]) {
+        const Color ink=tierColor(plan.tier);
+        const float pw=textWidth(Face::mono,13,plan.tier,0.08f)+20, px=tx+nw+12+bw+8;
+        c.roundRect(px,cy-36,pw,24,10,ink,41);
+        label(c,Face::mono,13,px+10,cy-24,plan.tier,ink,0.08f);
+    }
     label(c,Face::bold,17,tx,cy+6,"Signed in to GeForce NOW on this PS5",muted);
     label(c,Face::semibold,14,tx,cy+30,m.login.sessionSaved?"Login saved on this PS5 and restored when OpenNOW starts.":"Signed in for now \xC2\xB7 the login couldn\xE2\x80\x99t be saved on this PS5.",m.login.sessionSaved?muted:yellow);
     y+=cardH+4;
+    y=planRows(c,m,y);
     const bool focused=m.settingsContent;
     rowFrame(c,m,rowsX,y,rowsW,84,focused);
     rowText(c,rowsX,y,84,"Sign out","Removes the saved login. Signing in again needs a new code.");
@@ -1413,13 +1511,19 @@ void numberEditor(Canvas& c, const Model& m) {
         label(c,Face::black,48,gx,cellsY+58,"\xC3\x97",muted);
         group(gx+56,"Height",4,4);
     } else group(gx,e.row==StreamRow::fps?"Frames per second":"Megabits per second",0,3);
-    const char* problem=settingsProblem(candidate,true);
+    const char* problem=settingsProblem(candidate,true,&plan);
     const float sy=y+392;
     if(problem){dot(c,x+56,sy,coral);label(c,Face::black,20,x+72,sy,problem,coral);}
     else if(!m.editAvailable){dot(c,x+56,sy,yellow);label(c,Face::black,20,x+72,sy,"Not qualified for this PS5 and output \xC2\xB7 Save stays off",yellow);}
     else {dot(c,x+56,sy,mint);label(c,Face::black,20,x+72,sy,"Valid",mint);}
     const char* range=resolution?(candidate.hardware()?"Width 320 to 3840, height 180 to 2160, both even.":"Software decoding: width 320 to 1920, height 180 to 1080, both even."):
         e.row==StreamRow::fps?(candidate.hardware()?"Any whole number from 30 to 120.":"Software decoding: 30 to 60."):"Any whole number from 4 to 100.";
+    char planRange[128];
+    if(subscriptionMaximum(plan).width>0&&(resolution||e.row==StreamRow::fps)) {
+        if(resolution)std::snprintf(planRange,sizeof(planRange),"%swidth 320 to %d, height 180 to %d, both even.",candidate.hardware()?"Your plan: ":"Software decoding: ",maxWidth(candidate),maxHeight(candidate));
+        else std::snprintf(planRange,sizeof(planRange),"%s30 to %d.",candidate.hardware()?"Your plan: ":"Software decoding: ",maxFps(candidate));
+        range=planRange;
+    }
     label(c,Face::semibold,17,x+72,sy+32,range,muted);
     rule(c,x+48,y+472,w-96);
     eyebrow(c,x+48,y+510,resolution?"Common sizes":"Common values",muted,13);
@@ -1523,7 +1627,7 @@ void settings(Canvas& c, const Model& m) {
         left[l++]={Glyph::circle,"Close app"};
         if(rows)right[r++]={Glyph::cross,"Select"};
     } else if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller) {
-        const bool canSave=changedRows(m.draft,m.defaults)&&!settingsProblem(m.draft,m.draftAvailable);
+        const bool canSave=changedRows(m.draft,m.defaults)&&!settingsProblem(m.draft,m.draftAvailable,&plan);
         left[l++]={Glyph::circle,"Sections"};
         left[l++]={Glyph::square,"Revert"};
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};

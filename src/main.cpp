@@ -123,6 +123,7 @@ bool closeConfirmWanted=true; // viewMutex: Circle asks before closing (settings
 opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
+opennow::Subscription publishedSubscription; // viewMutex: the signed-in account's plan (MES)
 constexpr unsigned audioCapacity=2;
 // One-line stream statistics for the launcher overlay (classic: per second; WebRTC: status).
 char publishedStats[192]{};
@@ -255,6 +256,10 @@ int takeCommand(Request& payload) noexcept {
 bool acceptSettings(const opennow::StreamSettings& settings) noexcept {
     return opennow::validateSettings(settings)==opennow::SettingsError::none&&opennow::gpu::settingsAvailable(settings);
 }
+// Presets the PS5 can decode and the account's plan allows (render thread: reads ui::plan).
+bool offeredSettings(const opennow::StreamSettings& settings) noexcept {
+    return opennow::gpu::settingsAvailable(settings)&&opennow::ui::planAllows(settings);
+}
 opennow::ui::StreamCaps streamCaps() noexcept {
     using opennow::VideoMode;
     const auto mode=[](VideoMode m){return opennow::gpu::settingsAvailable(opennow::ui::modeProbe(m));};
@@ -262,7 +267,7 @@ opennow::ui::StreamCaps streamCaps() noexcept {
 }
 unsigned launchChoices(const opennow::StreamSettings& defaults,opennow::StreamSettings* out,unsigned capacity) noexcept {
     StreamProfile presets[static_cast<unsigned>(StreamProfile::count)];
-    const unsigned count=opennow::ui::qualifiedPresets(presets,static_cast<unsigned>(StreamProfile::count),opennow::gpu::settingsAvailable);
+    const unsigned count=opennow::ui::qualifiedPresets(presets,static_cast<unsigned>(StreamProfile::count),offeredSettings);
     unsigned n=0;
     out[n++]=defaults;
     for(unsigned i=0;i<count&&n<capacity;++i)out[n++]=opennow::ui::presetFor(presets[i],defaults);
@@ -713,6 +718,10 @@ void* worker(void*) {
     publish(restoring);
     login.restore(id,sceKernelGetProcessTime()/1000000);
     bool catalogLoaded=false,streamAttempted=false,skipCatalogRecovery=false;
+    // The account's plan: read after the catalog, then every 10 minutes between sessions (play
+    // time left changes); a failed read retries after a minute. Cleared with the catalog.
+    opennow::Subscription subscription;
+    std::uint64_t subscriptionDue=0;
     std::uint64_t streamGeneration=0;
     opennow::sessionFile::Saved retainedProfile;
     bool resumeAllowed=true,profileSaveFailed=false;
@@ -888,6 +897,7 @@ void* worker(void*) {
                 }
                 pthread_mutex_unlock(&viewMutex);
                 publish(login.view());
+                subscription={};subscriptionDue=0;
                 cloud.loadPage(CatalogSource::library,0,login.cloudToken(),id);
                 pthread_mutex_lock(&viewMutex);publishedLibrary=cloud.library();pthread_mutex_unlock(&viewMutex);
                 cloud.load(login.cloudToken(),id,"");
@@ -895,6 +905,10 @@ void* worker(void*) {
                 if(!skipCatalogRecovery)recoverSession(now/1000000,true);
                 skipCatalogRecovery=false;
                 resuming=resuming&&*cloud.session().id;
+            }
+            if(catalogLoaded&&!*cloud.session().id&&now/1000000>=subscriptionDue) {
+                const bool read=cloud.fetchSubscription(login.cloudToken(),id,login.userId(),subscription);
+                subscriptionDue=now/1000000+(read?600:60);
             }
             const auto chosen=action==5?store.launch(request.hasSettings,request.settings,opennow::gpu::settingsAvailable):std::optional<opennow::StreamSettings>{};
             if(action==5&&!*cloud.session().id&&request.index>=0&&!chosen) {
@@ -1184,6 +1198,7 @@ void* worker(void*) {
         publishedDefaults=store.defaults;publishedSettings=store.info;
         publishedNetwork=cloud.network();publishedNetwork.saveError=regionSaveError;
         publishedNetwork.selectionRequest=regionAcknowledged;
+        publishedSubscription=login.view().state==State::authenticated?subscription:opennow::Subscription{};
 #ifndef OPENNOW_HOST_PREVIEW
         if(stream.active()){publishedAudio.negotiated=media.audioChannels.load();publishedAudio.fallback=media.audioStereoFallbacks.load()>0;}
 #endif
@@ -1270,7 +1285,7 @@ void proposeDraft(const opennow::StreamSettings& next) noexcept {
 }
 void draftCommands(unsigned pressed) noexcept {
     if(pressed&PS5_PAD_BUTTON_SQUARE){draft=publishedDefaults;adjusted=0;}
-    if((pressed&PS5_PAD_BUTTON_OPTIONS)&&opennow::ui::changedRows(draft,publishedDefaults)&&!opennow::ui::settingsProblem(draft,acceptSettings(draft)))
+    if((pressed&PS5_PAD_BUTTON_OPTIONS)&&opennow::ui::changedRows(draft,publishedDefaults)&&!opennow::ui::settingsProblem(draft,acceptSettings(draft),&opennow::ui::plan))
         submit(16,{-1,-1,1,true,draft});
 }
 void editStream(unsigned pressed,const opennow::ui::StreamCaps& caps) noexcept {
@@ -1281,7 +1296,7 @@ void editStream(unsigned pressed,const opennow::ui::StreamCaps& caps) noexcept {
     const auto before=draft;
     if(direction&&row==StreamRow::preset) {
         StreamProfile presets[static_cast<unsigned>(StreamProfile::count)];
-        const unsigned count=opennow::ui::qualifiedPresets(presets,static_cast<unsigned>(StreamProfile::count),opennow::gpu::settingsAvailable);
+        const unsigned count=opennow::ui::qualifiedPresets(presets,static_cast<unsigned>(StreamProfile::count),offeredSettings);
         int at=-1;
         for(unsigned i=0;i<count;++i)if(opennow::ui::presetFor(presets[i],draft)==draft)at=static_cast<int>(i);
         const int next=at<0?(direction>0?0:static_cast<int>(count)-1):std::clamp(at+direction,0,static_cast<int>(count)-1);
@@ -1362,6 +1377,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
     network=publishedNetwork;askBeforeClose=closeConfirmWanted;
+    opennow::ui::plan=publishedSubscription;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0;
     std::memcpy(stats,publishedStats,sizeof(stats));
     cancelledRegion=supersededRegion;
@@ -1749,6 +1765,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::ui::SettingsInfo previousSettings;
     static opennow::ui::AudioInfo previousAudio;
     static opennow::NetworkView previousNetwork;
+    static opennow::Subscription previousPlan;
     static opennow::art::DiskStats previousDisk;
     static bool first=true,previousReady=false,previousKeyboard=false,previousAsk=true;
     static opennow::ui::Motion uiMotion;
@@ -1787,11 +1804,11 @@ bool draw(ps5::demo::Canvas& c) noexcept {
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
        previousReady==inputReady&&previousKeyboard==keyboard.open&&previousAsk==askBeforeClose&&diskSame&&previousTile==tile.revision&&
-       std::memcmp(&previousNetwork,&network,sizeof(network))==0)
+       std::memcmp(&previousNetwork,&network,sizeof(network))==0&&previousPlan==opennow::ui::plan)
         return false;
     first=false;previous=v;previousCloud=cv;previousLibrary=lv;previousDefaults=defaults;previousLaunch=launch;previousDisk=disk;
     previousSettings=settings;previousAudio=audio;previousArt=artGeneration;previousTile=tile.revision;previousReady=inputReady;previousKeyboard=keyboard.open;
-    previousNetwork=network;previousAsk=askBeforeClose;
+    previousNetwork=network;previousAsk=askBeforeClose;previousPlan=opennow::ui::plan;
 #ifndef OPENNOW_HOST_PREVIEW
     const char* output=opennow::gpu::outputLabel();
 #else
@@ -1918,6 +1935,14 @@ int main(int argc,char** argv) {
         if(name=="settings-display-negotiated")publishedAudio={2,2,2,false};
         if(name=="settings-account"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
         if(name=="settings-signout")confirmSignOut=true;
+        if(name=="settings-account-plan"||name=="settings-stream-plan") {
+            auto& plan=publishedSubscription;
+            plan.loaded=true;std::snprintf(plan.tier,sizeof(plan.tier),"PERFORMANCE");
+            plan.remainingMinutes=4470;plan.totalMinutes=6000;std::snprintf(plan.periodEnd,sizeof(plan.periodEnd),"2027-01-08");
+            plan.storage=true;plan.storageTotalGb=200;plan.storageUsedGb=37.5;std::snprintf(plan.storageRegion,sizeof(plan.storageRegion),"Europe West");
+            plan.profiles[0]={2560,1440,60};plan.profiles[1]={1920,1080,60};plan.profileCount=2;
+        }
+        if(name=="settings-account-plan"){settingsPane=SettingsPane::account;settingsContent=true;}
         if(name.rfind("settings-about",0)==0)settingsPane=SettingsPane::about;
         if(name=="settings-about-quiet"){closeConfirmWanted=false;settingsContent=true;settingsRow=0;}
         if(name=="settings-network"||name=="settings-network-error") {
@@ -1941,6 +1966,7 @@ int main(int argc,char** argv) {
         if(name=="settings-stream-custom")settingsRow=static_cast<unsigned>(StreamRow::decoding);
         if(name=="settings-stream-software"){const auto before=draft;draft=opennow::ui::withHardware(draft,false,streamCaps());adjusted=opennow::ui::rowCount(opennow::ui::changedRows(before,draft)&~opennow::ui::rowBit(StreamRow::decoding));settingsRow=static_cast<unsigned>(StreamRow::decoding);}
         if(name=="settings-stream-editor"){settingsRow=static_cast<unsigned>(StreamRow::resolution);numberEdit=opennow::ui::beginEdit(StreamRow::resolution,draft);std::memcpy(numberEdit.digits+4,"1081",4);}
+        if(name=="settings-stream-plan"){draft=opennow::settingsFor(StreamProfile::native_hdr120);settingsRow=static_cast<unsigned>(StreamRow::resolution);}
         if(name=="settings-stream-unqualified"){draft=opennow::settingsFor(StreamProfile::native_hdr120);settingsRow=static_cast<unsigned>(StreamRow::fps);}
         if(name=="settings-stream-fixed"){draft=opennow::settingsFor(StreamProfile::experimental);proposal=opennow::ui::withHardware(draft,true,streamCaps());proposal.network=opennow::NetworkPolicy::fixed;confirmFixed=true;settingsRow=static_cast<unsigned>(StreamRow::decoding);}
         if(name.rfind("settings-cache",0)==0){settingsPane=SettingsPane::cache;settingsContent=true;settingsRow=1;}

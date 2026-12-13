@@ -94,6 +94,20 @@ void storeChecks() {
         auto hardware=opennow::settingsFor(StreamProfile::native_4k120);hardware.engine=opennow::StreamEngine::classic;
         assert(!opennow::ui::settingsProblem(hardware,true));
     }
+    {   // The account's plan caps what Settings offers; with no plan known only the decoder limits apply.
+        using opennow::ui::StreamRow;
+        auto uhd=opennow::settingsFor(StreamProfile::native_4k120);
+        assert(opennow::ui::maxWidth(uhd)==3840&&opennow::ui::maxFps(uhd)==120&&opennow::ui::planAllows(uhd));
+        opennow::ui::plan.loaded=true;opennow::ui::plan.profiles[0]={2560,1440,60};opennow::ui::plan.profiles[1]={1920,1080,60};opennow::ui::plan.profileCount=2;
+        assert(opennow::ui::maxWidth(uhd)==2560&&opennow::ui::maxHeight(uhd)==1440&&opennow::ui::maxFps(uhd)==60&&!opennow::ui::planAllows(uhd));
+        assert(!std::strcmp(opennow::ui::settingsProblem(uhd,true,&opennow::ui::plan),"Your GeForce NOW plan streams up to 2560\xC3\x97" "1440 at 60 FPS"));
+        assert(!opennow::ui::settingsProblem(uhd,true)); // the worker leaves the plan to NVIDIA
+        auto down=opennow::ui::stepCommon(uhd,StreamRow::resolution,-1);assert(down.width==2560&&down.height==1440);
+        assert(opennow::ui::stepCommon(down,StreamRow::resolution,1).width==2560);
+        down.fps=60;assert(opennow::ui::planAllows(down)&&!opennow::ui::settingsProblem(down,true,&opennow::ui::plan));
+        assert(opennow::ui::stepCommon(down,StreamRow::fps,1).fps==60&&opennow::ui::stepValue(down,StreamRow::fps,1).fps==60);
+        opennow::ui::plan={};
+    }
     const char* path="build/host-tests/ui-store-settings.bin";
     std::remove(path);
     const auto available=opennow::gpu::settingsAvailable;
