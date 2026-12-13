@@ -29,6 +29,7 @@
 #include "stream/native/gpu_presenter.hpp"
 #ifndef OPENNOW_HOST_PREVIEW
 #include "stream/stream.hpp"
+#include "ad/ad_player.hpp"
 #include "classic_probe.hpp"
 #include "classic_play.hpp"
 #include "stream/WebSocketClient.hpp"
@@ -90,8 +91,14 @@ opennow::View published;
 opennow::CloudView publishedCloud;
 opennow::CloudView publishedLibrary;
 PS5_PadData publishedPad{};
+#ifdef OPENNOW_HOST_PREVIEW
+bool previewQueueAd=false;
+#endif
 #ifndef OPENNOW_HOST_PREVIEW
 opennow::Media media;
+// GeForce NOW free tier: the ad that plays while the session waits in line.
+opennow::ad::Player queueAd;
+bool drawQueueAd(ps5::demo::Canvas& c,int x,int y,float radius,void*) noexcept {return queueAd.draw(c,x,y,radius);}
 #endif
 bool publishedStream=false;
 bool publishedInputReady=false;
@@ -1105,6 +1112,24 @@ void* worker(void*) {
             }
             if(const int pending=command.load();pending==2||pending==10||pending==11||pending==18)continue;
             cloud.tick(login.cloudToken(),id,now/1000000);
+#ifndef OPENNOW_HOST_PREVIEW
+            {
+                // Free-tier queue ads: play the one NVIDIA lists, report what really happened to it.
+                static opennow::ad::PlayerEvent unsent;static bool hasUnsent=false;static unsigned attempts=0;static std::uint64_t retryAt=0;
+                const auto& ad=cloud.queueAd();
+                const bool queued=cloud.view().state==CloudState::queued&&*cloud.session().id&&!cloud.session().classic;
+                if(!queued||!*ad.id){if(*queueAd.adId())queueAd.stop();if(!queued)hasUnsent=false;}
+                else if(std::strcmp(queueAd.adId(),ad.id))queueAd.start(ad);
+                if(!hasUnsent&&queueAd.takeEvent(unsent)){hasUnsent=true;attempts=0;retryAt=0;}
+                if(hasUnsent&&queued&&now>=retryAt) {
+                    const bool sent=cloud.reportAd(unsent.adId,unsent.action,unsent.watchedMs,unsent.reason,login.cloudToken(),id);
+                    char note[96];std::snprintf(note,sizeof(note),"AD report action=%d watched=%ums accepted=%d",static_cast<int>(unsent.action),unsent.watchedMs,sent?1:0);
+                    opennow_media_note(note);
+                    // A refused report is retried a few times; the queue state comes from the next poll either way.
+                    if(sent||++attempts>=4)hasUnsent=false;else retryAt=now+2000000ull*attempts;
+                }
+            }
+#endif
             if(const int pending=command.load();pending==2||pending==10||pending==11||pending==18)continue;
             if(!profileSaveFailed&&!retainProfile()) {
                 profileSaveFailed=true;streamAttempted=true;
@@ -1729,6 +1754,32 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     const bool diskShown=screen==Screen::settings&&settingsPane==SettingsPane::cache;
     const bool diskSame=!diskShown||(disk.enabled==previousDisk.enabled&&disk.available==previousDisk.available&&disk.busy==previousDisk.busy&&
                                      disk.bytes==previousDisk.bytes&&disk.count==previousDisk.count&&disk.error==previousDisk.error);
+#ifndef OPENNOW_HOST_PREVIEW
+    static opennow::ui::AdView adView;
+    static unsigned previousAdKey=~0U;
+    {
+        const auto status=queueAd.status();
+        adView.active=status.shown||status.loading;adView.loading=status.loading;
+        adView.positionMs=status.positionMs;adView.durationMs=status.durationMs;
+        adView.draw=drawQueueAd;
+        const unsigned key=adView.active?(status.serial*4u+(status.loading?2u:1u))^(status.positionMs/1000u<<20):0u;
+        if(key!=previousAdKey){previousAdKey=key;first=true;}
+    }
+    const opennow::ui::AdView* shownAd=&adView;
+#else
+    // Preview scene queued-ad: a test picture stands in for the ad.
+    // Assigned here, not in a constant initializer: tests that build main.cpp without the renderer
+    // drop draw() and with it this picture.
+    static opennow::ui::AdView previewAd;
+    previewAd.active=true;previewAd.positionMs=7000;previewAd.durationMs=15000;
+    previewAd.draw=[](ps5::demo::Canvas& canvas,int x,int y,float radius,void*) noexcept {
+        static std::uint32_t pixels[opennow::ui::adWidth*opennow::ui::adHeight];
+        for(unsigned row=0;row<opennow::ui::adHeight;++row)for(unsigned col=0;col<opennow::ui::adWidth;++col)
+            pixels[row*opennow::ui::adWidth+col]=0xff000000u|((row*255/opennow::ui::adHeight)<<8)|(col*255/opennow::ui::adWidth)|(0x60u<<16);
+        canvas.imageRounded(x,y,opennow::ui::adWidth,opennow::ui::adHeight,pixels,radius);return true;
+    };
+    const opennow::ui::AdView* shownAd=previewQueueAd?&previewAd:nullptr;
+#endif
     if(!first&&!input&&!uiMotion.animating()&&artGeneration==previousArt&&std::memcmp(&previous,&v,sizeof(v))==0&&
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
@@ -1748,7 +1799,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose,shownAd});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -1899,6 +1950,9 @@ int main(int argc,char** argv) {
     } else if(name=="resuming") {
         publishedCloud.state=CloudState::starting;publishedCloud.resuming=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Looking for the cloud session left running...");
+    } else if(name=="queued-ad") {
+        publishedCloud.state=CloudState::queued;publishedSession=true;publishedCloud.queuePosition=3;publishedCloud.adsRequired=true;previewQueueAd=true;
+        std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Free tier: ads play while you wait - queue position 3");
     } else if(name=="queued") {
         publishedCloud.state=CloudState::queued;publishedSession=true;publishedCloud.queuePosition=3;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Waiting for server allocation - queue position 3");

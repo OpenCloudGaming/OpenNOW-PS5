@@ -1718,7 +1718,9 @@ void progress(Canvas& c, const Model& m) {
     eyebrow(c,120,223,cv.resuming?"Resuming your session":connecting?"Connecting your stream":"Starting your session",tone,16);
     const auto copy=launchCopy(cv,connecting);const char* head=copy.head;const char* text=copy.text;
     const bool dial=queue||setup;
-    fitted(c,Face::black,80,120,293,head,dial?1060:1680,face,-0.02f);
+    const bool adPlaying=queued&&!connecting&&m.ad&&m.ad->active;
+    if(adPlaying)text="GeForce NOW plays ads to free-tier members while they wait in line. Your place moves on as the ad plays.";
+    fitted(c,Face::black,80,120,293,head,adPlaying?880:dial?1060:1680,face,-0.02f);
     drawWrapped(c,Face::semibold,22,120,356,33,text,860,3,muted);
     if(m.network) {
         char server[512];
@@ -1738,7 +1740,30 @@ void progress(Canvas& c, const Model& m) {
     stageLine(c,m,729,2,"Waiting for a rig","Position comes from GeForce NOW",active>1?2:active==1?1:0,tone);
     stageLine(c,m,795,3,"Setting up the rig",nullptr,active>2?2:active==2?1:0,tone);
     stageLine(c,m,861,4,"Connecting the stream",nullptr,active==3?1:0,tone);
-    if(dial) {
+    if(adPlaying) {
+        // GeForce NOW free tier: the queue moves on while its ad plays.
+        constexpr float x=1032, y=294;
+        eyebrow(c,x,y-26,"Ad \xC2\xB7 GeForce NOW free tier",yellow,15);
+        if(queue) {
+            char position[48];std::snprintf(position,sizeof(position),"Queue position %d",cv.queuePosition);
+            labelRight(c,Face::mono,16,x+adWidth,y-26,position,face);
+        }
+        panel(c,x-1,y-1,adWidth+2,adHeight+2,18,true);
+        if(!m.ad->draw||!m.ad->draw(c,static_cast<int>(x),static_cast<int>(y),16,m.ad->context)) {
+            c.arc(x+adWidth/2.0f,y+adHeight/2.0f,40,3,loopPhase(m,4)*6.2831853f,0.8f,yellow,200);
+            labelCenter(c,Face::semibold,18,x+adWidth/2.0f,y+adHeight/2.0f+76,"Loading the ad",muted);
+        }
+        const float bar=adWidth-140;
+        c.roundRect(x,y+adHeight+26,bar,4,2,face,46);
+        if(m.ad->durationMs) {
+            const float done=std::clamp(static_cast<float>(m.ad->positionMs)/static_cast<float>(m.ad->durationMs),0.0f,1.0f);
+            if(done>0)c.roundRect(x,y+adHeight+26,bar*done,4,2,yellow);
+            const unsigned left=(m.ad->durationMs-std::min(m.ad->positionMs,m.ad->durationMs)+999)/1000;
+            char remaining[24];std::snprintf(remaining,sizeof(remaining),"%u:%02u left",left/60,left%60);
+            labelRight(c,Face::mono,16,x+adWidth,y+adHeight+28,remaining,muted);
+        }
+        fitted(c,Face::semibold,16,x,y+adHeight+62,"NVIDIA keeps your place while the ad plays",adWidth,muted);
+    } else if(dial) {
         constexpr float cx=1500, cy=510;
         c.ring(cx,cy,258,1.5f,face,56);
         if(!m.streaming)c.arc(cx,cy,258,3,loopPhase(m,4)*6.2831853f,0.8f,tone,200);
