@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Minimal ISO BMFF (MP4) reader for the GeForce NOW queue ads: one file held in memory, its first
-// H.264 video track and first AAC audio track, with their samples. Progressive files (sample
+// supported video track (H.264, HEVC, VP8, VP9) and audio track (AAC, Opus), with their samples. Progressive files (sample
 // tables in moov) and fragmented ones (moof/traf/trun after moov, as HLS fMP4 segments
 // concatenated after their init segment) are both read.
 #pragma once
@@ -16,12 +16,16 @@ struct Mp4Sample {
     std::uint32_t duration=0;  // stts delta, track timescale units
     bool key=false;
 };
+enum class Codec : std::uint8_t { none, h264, hevc, vp8, vp9, aac, opus, vorbis };
 struct Mp4Track {
     bool present=false;
+    Codec codec=Codec::none;
     std::uint32_t id=0;               // tkhd track_ID, matched by the fragments
     std::uint32_t timescale=0;
     std::vector<Mp4Sample> samples;
-    std::vector<std::uint8_t> config; // avcC record (video) or AudioSpecificConfig (audio)
+    // Decoder extradata: avcC, hvcC, AudioSpecificConfig, OpusHead or Vorbis headers; empty for
+    // VP8/VP9 and for Annex B video (parameter sets in band).
+    std::vector<std::uint8_t> config;
     unsigned width=0,height=0;        // video
     unsigned sampleRate=0,channels=0; // audio, from the sample entry
     std::int64_t firstPts=0;          // smallest presentation time

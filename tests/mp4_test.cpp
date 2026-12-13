@@ -73,7 +73,7 @@ int main(){
         const Bytes mp4=file(moov,mdat);Mp4 out;
         const char* error=parseMp4(mp4.data(),mp4.size(),out);
         if(error)std::printf("%s\n",error);
-        assert(!error&&out.video.present&&out.audio.present);
+        assert(!error&&out.video.present&&out.audio.present&&out.video.codec==Codec::h264&&out.audio.codec==Codec::aac);
         assert(out.video.width==1280&&out.video.height==720&&out.video.timescale==30000&&out.video.config.size()==8);
         assert(out.video.samples.size()==3&&out.video.samples[0].offset==base&&out.video.samples[1].offset==base+10&&out.video.samples[2].offset==base+30);
         assert(out.video.samples[0].key&&!out.video.samples[1].key&&!out.video.samples[2].key);
@@ -85,6 +85,20 @@ int main(){
         assert(out.audio.durationUs()==2048LL*1000000/44100);
     }
     {
+        // HEVC (hvc1 + hvcC) and Opus (dOps turned into an OpusHead) are read too.
+        Bytes hv;zeros(hv,24);u16(hv,1920);u16(hv,1080);zeros(hv,50);
+        const Bytes hvc1=box("hvc1",{hv,box("hvcC",{Bytes(23,0x01)})});
+        Bytes op;zeros(op,8);u16(op,0);zeros(op,6);u16(op,2);zeros(op,6);u32(op,48000u<<16);
+        const Bytes opus=box("Opus",{op,box("dOps",{Bytes{0,2,0x01,0x38,0,0,0xbb,0x80,0,0,0}})});
+        const Bytes moov=box("moov",{trak("vide",hvc1,30000,{10,20,30},{base},3,1001,false,false),trak("soun",opus,48000,{5,6},{base+60},2,960,false,false)});
+        const Bytes mp4=file(moov,mdat);Mp4 out;
+        const char* error=parseMp4(mp4.data(),mp4.size(),out);
+        if(error)std::printf("%s\n",error);
+        assert(!error&&out.video.codec==Codec::hevc&&out.video.width==1920&&out.video.config.size()==23);
+        assert(out.audio.codec==Codec::opus&&out.audio.sampleRate==48000&&out.audio.channels==2);
+        assert(out.audio.config==(Bytes{'O','p','u','s','H','e','a','d',1,2,0x38,0x01,0x80,0xbb,0,0,0,0,0}));
+    }
+    {
         // A sample past the end of the file is rejected.
         const Bytes moov=box("moov",{trak("vide",avc1(),30000,{10,20,30000},{base},3,1001,false,false)});
         const Bytes mp4=file(moov,mdat);Mp4 out;
@@ -93,7 +107,7 @@ int main(){
     {
         // Unsupported codecs are ignored; with no supported track the file is refused.
         Bytes other;zeros(other,78);
-        const Bytes moov=box("moov",{trak("vide",box("vp09",{other}),30000,{10},{base},1,1001,false,false)});
+        const Bytes moov=box("moov",{trak("vide",box("av01",{other}),30000,{10},{base},1,1001,false,false)});
         const Bytes mp4=file(moov,mdat);Mp4 out;
         assert(parseMp4(mp4.data(),mp4.size(),out));
     }

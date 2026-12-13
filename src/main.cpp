@@ -1123,7 +1123,7 @@ void* worker(void*) {
                 const bool queued=cloud.view().state==CloudState::queued&&*cloud.session().id&&!cloud.session().classic;
                 if(!queued||!*ad.id){if(*queueAd.adId())queueAd.stop();if(!queued)hasUnsent=false;}
                 else if(std::strcmp(queueAd.adId(),ad.id))queueAd.start(ad);
-                if(!hasUnsent&&queueAd.takeEvent(unsent)){hasUnsent=true;attempts=0;retryAt=0;}
+                if(!hasUnsent&&queueAd.takeEvent(unsent)){hasUnsent=true;attempts=0;retryAt=0;queueAd.fireTrackers(unsent.action);}
                 if(hasUnsent&&queued&&now>=retryAt) {
                     const bool sent=cloud.reportAd(unsent.adId,unsent.action,unsent.watchedMs,unsent.reason,login.cloudToken(),id);
                     char note[96];std::snprintf(note,sizeof(note),"AD report action=%d watched=%ums accepted=%d",static_cast<int>(unsent.action),unsent.watchedMs,sent?1:0);

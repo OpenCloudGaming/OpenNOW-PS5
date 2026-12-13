@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Plays one GeForce NOW queue ad: tries the files NVIDIA lists, best first, until one plays
-// (progressive or fragmented MP4, HLS with MPEG-TS or fMP4 segments, MPEG-TS), decodes H.264 and
-// AAC in software, plays the sound and keeps the picture for the queue screen. Events are what the ad really
+// (MP4 progressive or fragmented, HLS with MPEG-TS or fMP4 segments, clear or AES-128, MPEG-TS,
+// WebM, VAST documents and their wrappers), decodes H.264, HEVC, VP8 or VP9 and AAC, Opus or
+// Vorbis in software, plays the sound and keeps the picture for the queue screen. Events are what the ad really
 // did (it started, it played to the end, it failed): the session worker reports them to NVIDIA.
 #pragma once
 #include "../cloud.hpp"
@@ -43,6 +44,9 @@ public:
     bool done() const noexcept {return done_.load();}
     const char* adId() const noexcept {return adId_;}
     bool takeEvent(PlayerEvent&) noexcept;
+    // VAST ads only: sends the ad server's own pings for an event just taken (Impression and start
+    // for start, complete for finish), each at most once, in parallel, within a few seconds.
+    void fireTrackers(AdAction) noexcept;
     // Presentation thread: moves to the picture due now. draw() blits it (frameWidth x frameHeight)
     // under the player lock, so stop() can release the pictures at any time.
     Status status() noexcept;
@@ -55,9 +59,12 @@ private:
     enum class Outcome { played, failed, retry };
     void play() noexcept;
     // Downloads url (a byte range of it when range is set), appending to out, at most limit bytes.
-    bool fetch(const char* url,std::vector<std::uint8_t>& out,const HlsRange* range,std::size_t limit) noexcept;
+    // effective: where the bytes came from after redirects (relative references resolve there).
+    bool fetch(const char* url,std::vector<std::uint8_t>& out,const HlsRange* range,std::size_t limit,std::string* effective=nullptr) noexcept;
     // One candidate file, whatever its container, as samples pointing into file. nullptr: ready.
-    const char* load(const char* url,std::vector<std::uint8_t>& file,Mp4&) noexcept;
+    // depth counts VAST documents followed to reach this file.
+    const char* load(const char* url,std::vector<std::uint8_t>& file,Mp4&,unsigned depth=0) noexcept;
+    const char* loadVast(const std::string& xml,const char* url,std::vector<std::uint8_t>& file,Mp4&,unsigned depth) noexcept;
     const char* loadHls(const std::string& text,const char* url,std::vector<std::uint8_t>& file,Mp4&) noexcept;
     const char* segments(const HlsPlaylist&,std::vector<std::uint8_t>& file,Mp4&,std::size_t limit) noexcept;
     // Plays loaded samples. retry: nothing was shown or heard (no event sent), the next file may play.
@@ -81,6 +88,9 @@ private:
     std::atomic_bool running_{false};
     pthread_mutex_t lock_=PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t wake_=PTHREAD_COND_INITIALIZER;
+
+    // VAST trackers of the file being played (under lock_), cleared once sent.
+    std::vector<std::string> trackStart_,trackComplete_;
 
     // Events (under lock_).
     PlayerEvent events_[4]{};

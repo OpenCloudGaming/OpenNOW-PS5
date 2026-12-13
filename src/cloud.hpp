@@ -56,8 +56,8 @@ struct Session {
 };
 static_assert(std::is_trivially_copyable_v<Session> && std::is_standard_layout_v<Session>);
 // The first ad of the queued session (sessionAds[0]). urls are the HTTPS files the player may
-// try, best first (MP4, then unknown formats, then HLS; WebM never): the player tries them in
-// order and keeps the first one it can really play. None: urls[0] is empty and the player
+// try, best first (MP4, unknown formats, HLS, WebM, VAST): the player tries them in order and
+// keeps the first one it can really play. None: urls[0] is empty and the player
 // reports the ad as failed. offered sums up what NVIDIA listed, for the media log.
 struct QueueAd {
     static constexpr unsigned maxUrls=4;

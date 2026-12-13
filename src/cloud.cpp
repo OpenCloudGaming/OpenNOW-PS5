@@ -78,17 +78,20 @@ void pathExtension(const char* url,char (&out)[8]) {
     if(!dot||url[dot-1]!='.'||end-dot>=sizeof(out)-1)return;
     out[0]='.';std::memcpy(out+1,url+dot,end-dot);out[end-dot+1]=0;
 }
-// How likely a creative is to play here: the H.264/AAC MP4 first, then files that say nothing
-// about their format (the player looks at the bytes), then HLS. WebM (VP8/VP9) cannot be decoded:
-// -1, never tried. Plain HTTP is tried last, over HTTPS.
+// How likely a creative is to play well here: MP4 first (720p first of all), then files that say
+// nothing about their format (the player looks at the bytes), then HLS, then WebM (software VP9
+// is the heaviest to decode), then VAST documents (one more request away from the video). Other
+// players' formats (Flash, JavaScript VPAID, images) are -1, never tried. Plain HTTP is tried last,
+// over HTTPS.
 int adMediaScore(const char* url,const char* profile,const char* mime) {
     char extension[8];pathExtension(url,extension);
     const auto says=[&](const char* word){return hasText(profile,word)||hasText(mime,word)||hasText(extension,word);};
-    if(says("webm")||says("vp8")||says("vp9")||says("ogg"))return -1;
-    int score=300;
-    if(says("mp4")||says("h264")||says("avc"))score=hasText(profile,"720")?500:400;
-    else if(says("m3u8")||says("hls")||says("mpegurl"))score=200;
-    return score;
+    if(says("flash")||says("swf")||says("javascript")||says(".js")||says("image/")||says("vpaid"))return -1;
+    if(says("mp4")||says("h264")||says("avc")||says("hevc"))return hasText(profile,"720")?500:400;
+    if(says("m3u8")||says("hls")||says("mpegurl"))return 200;
+    if(says("webm")||says("vp8")||says("vp9")||says("mkv"))return 150;
+    if(says("vast")||says("xml"))return 100;
+    return 300;
 }
 int sessionStatus(const cJSON* session) {
     const auto* status=obj(session,"status");int value;

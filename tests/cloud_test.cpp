@@ -550,8 +550,8 @@ static void queueAdTests() {
  client.tick("fixture-jwt","fixture-device",4);
  assert(client.view().state==CloudState::queued&&client.view().adsRequired&&!client.view().queuePaused);
  assert(!std::strcmp(client.queueAd().id,"ad-1")&&!std::strcmp(client.queueAd().urls[0],"https://ads.example/a.mp4?x=1")&&client.queueAd().lengthMs==15000);
- // HLS stays as a fallback, WebM is never tried; the log summary names every file without its URL.
- assert(client.queueAd().urlCount==2&&!std::strcmp(client.queueAd().urls[1],"https://ads.example/a.m3u8"));
+ // HLS then WebM stay as fallbacks; the log summary names every file without its URL.
+ assert(client.queueAd().urlCount==3&&!std::strcmp(client.queueAd().urls[1],"https://ads.example/a.m3u8")&&!std::strcmp(client.queueAd().urls[2],"https://ads.example/a.webm"));
  assert(std::strstr(client.queueAd().offered,"webm/-/https/.webm/")&&!std::strstr(client.queueAd().offered,"ads.example"));
  assert(std::strstr(client.view().message,"ads play while you wait"));
  // A null sessionAds between polls keeps the ad being played.
@@ -590,7 +590,7 @@ static void queueAdTests() {
  mock.putResponse=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":42}})";
  assert(!client.reportAd("ad-2",AdAction::finish,1000,nullptr,"fixture-jwt","fixture-device"));
  assert(client.view().state==CloudState::queued&&!client.view().launchError);
- // Other field names, unknown formats and long signed URLs are kept; WebM only: no URL, the ad still has its id.
+ // Other field names, unknown formats and long signed URLs are kept; Flash/VPAID only: no URL, the ad still has its id.
  {
   std::string longUrl="https://cdn.example/v/"+std::string(1500,'a');
   const std::string poll=std::string(R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-x","adMediaFiles":[)")+
@@ -599,7 +599,7 @@ static void queueAdTests() {
   assert(!std::strcmp(client.queueAd().id,"ad-x")&&client.queueAd().urlCount==3);
   assert(!std::strcmp(client.queueAd().urls[0],"https://cdn.example/clip.mp4")&&client.queueAd().urls[1]==longUrl&&std::strstr(client.queueAd().urls[2],"master.m3u8"));
  }
- mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-3","adMediaFiles":[{"mediaFileUrl":"https://ads.example/c.webm","encodingProfile":"webm"}]}]}})";
+ mock.poll=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sessionAdsRequired":true,"sessionAds":[{"adId":"ad-3","adMediaFiles":[{"mediaFileUrl":"https://ads.example/c.swf","mimeType":"application/x-shockwave-flash"},{"mediaFileUrl":"https://ads.example/v.js","mimeType":"application/javascript","apiFramework":"VPAID"}]}]}})";
  client.tick("fixture-jwt","fixture-device",16);
  assert(!std::strcmp(client.queueAd().id,"ad-3")&&!*client.queueAd().urls[0]&&!client.queueAd().urlCount);
  // No more ads: cleared. Ready: cleared, and reports are refused.

@@ -79,13 +79,36 @@ Kind sampleEntry(const Box& stsd,Mp4Track& track) noexcept {
     if(r.u32()<1)return Kind::none;
     Box entry;if(!next(r,entry))return Kind::none;
     Reader e{entry.body,entry.size};
-    if(entry.type==tag("avc1")||entry.type==tag("avc3")) {
+    const bool avc=entry.type==tag("avc1")||entry.type==tag("avc3");
+    const bool hevc=entry.type==tag("hvc1")||entry.type==tag("hev1");
+    const bool vp=entry.type==tag("vp08")||entry.type==tag("vp09");
+    if(avc||hevc||vp) {
         e.skip(24);track.width=e.u16();track.height=e.u16();e.skip(50);
         if(!e.ok)return Kind::none;
-        Box avcc;
-        if(!child(entry.body+e.at,e.left(),tag("avcC"),avcc)||avcc.size<7||avcc.size>4096)return Kind::none;
-        track.config.assign(avcc.body,avcc.body+avcc.size);
+        if(vp){track.codec=entry.type==tag("vp08")?Codec::vp8:Codec::vp9;return Kind::video;}
+        Box record;
+        if(!child(entry.body+e.at,e.left(),avc?tag("avcC"):tag("hvcC"),record)||record.size<7||record.size>8192)return Kind::none;
+        track.config.assign(record.body,record.body+record.size);
+        track.codec=avc?Codec::h264:Codec::hevc;
         return Kind::video;
+    }
+    if(entry.type==tag("Opus")) {
+        e.skip(8);e.skip(8);track.channels=e.u16();e.skip(6);e.u32();track.sampleRate=48000;
+        Box dops;
+        if(!e.ok||!child(entry.body+e.at,e.left(),tag("dOps"),dops)||dops.size<11)return Kind::none;
+        // dOps (big-endian) to the OpusHead the decoder reads (little-endian).
+        Reader d{dops.body,dops.size};d.skip(1);
+        const auto channels=d.u8();const auto preSkip=d.u16();const auto rate=d.u32();const auto gain=d.u16();const auto family=d.u8();
+        if(!d.ok||!channels)return Kind::none;
+        track.config={'O','p','u','s','H','e','a','d',1,channels,static_cast<std::uint8_t>(preSkip),static_cast<std::uint8_t>(preSkip>>8),
+                      static_cast<std::uint8_t>(rate),static_cast<std::uint8_t>(rate>>8),static_cast<std::uint8_t>(rate>>16),static_cast<std::uint8_t>(rate>>24),
+                      static_cast<std::uint8_t>(gain),static_cast<std::uint8_t>(gain>>8),family};
+        if(family) {
+            if(d.left()<2u+channels)return Kind::none;
+            track.config.insert(track.config.end(),d.p+d.at,d.p+d.at+2+channels);
+        }
+        track.channels=channels;track.codec=Codec::opus;
+        return Kind::audio;
     }
     if(entry.type==tag("mp4a")) {
         e.skip(8);const auto version=e.u16();e.skip(6);
@@ -96,6 +119,7 @@ Kind sampleEntry(const Box& stsd,Mp4Track& track) noexcept {
         const bool found=child(entry.body+e.at,e.left(),tag("esds"),esds)||
             (child(entry.body+e.at,e.left(),tag("wave"),wave)&&child(wave.body,wave.size,tag("esds"),esds));
         if(!found||!esdsConfig(esds,track.config))return Kind::none;
+        track.codec=Codec::aac;
         return Kind::audio;
     }
     return Kind::none;
@@ -277,7 +301,7 @@ const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcep
         if(box.type!=tag("trak"))continue;
         if(const char* error=track(box,out,size,fragmented))return error;
     }
-    if(!out.video.present&&!out.audio.present)return "Ad has no H.264 or AAC track";
+    if(!out.video.present&&!out.audio.present)return "Ad has no supported video or sound track";
     if(fragmented) {
         // Sample defaults per track (mvex/trex), then every moof in file order.
         TrackDefaults defaults[2];
@@ -313,7 +337,7 @@ const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcep
         if(t->present&&t->samples.empty())*t=Mp4Track{};
         if(t->present)finishTrack(*t);
     }
-    if(!out.video.present&&!out.audio.present)return "Ad has no H.264 or AAC samples";
+    if(!out.video.present&&!out.audio.present)return "Ad has no supported samples";
     return nullptr;
 }
 }
