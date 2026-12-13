@@ -102,6 +102,8 @@ build/host-tests/hevc-headers-test
 
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc tests/mp4_test.cpp src/ad/mp4.cpp -o build/host-tests/mp4-test
 build/host-tests/mp4-test
+${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc tests/media_test.cpp src/ad/media.cpp src/ad/mp4.cpp -o build/host-tests/media-test
+build/host-tests/media-test
 
 for test in nvst_qos_test video_capture_test compressed_queue_test surface_fingerprint_test; do
  ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc "tests/$test.cpp" -o "build/host-tests/$test"

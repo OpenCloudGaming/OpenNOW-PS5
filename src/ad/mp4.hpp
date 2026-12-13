@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Minimal ISO BMFF (MP4) reader for the GeForce NOW queue ads: one progressive file held in
-// memory, its first H.264 video track and first AAC audio track, with their sample tables.
-// Fragmented files (moof) are not supported; the caller reports the ad as failed.
+// Minimal ISO BMFF (MP4) reader for the GeForce NOW queue ads: one file held in memory, its first
+// H.264 video track and first AAC audio track, with their samples. Progressive files (sample
+// tables in moov) and fragmented ones (moof/traf/trun after moov, as HLS fMP4 segments
+// concatenated after their init segment) are both read.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@ struct Mp4Sample {
 };
 struct Mp4Track {
     bool present=false;
+    std::uint32_t id=0;               // tkhd track_ID, matched by the fragments
     std::uint32_t timescale=0;
     std::vector<Mp4Sample> samples;
     std::vector<std::uint8_t> config; // avcC record (video) or AudioSpecificConfig (audio)
@@ -36,4 +38,6 @@ struct Mp4 {
 constexpr std::size_t maxMp4Samples=200000;
 // Returns nullptr on success, otherwise a short reason. At least one supported track is required.
 const char* parseMp4(const std::uint8_t* data,std::size_t size,Mp4& out) noexcept;
+// Sets firstPts and endPts from the samples (also used by the MPEG-TS reader).
+void finishTrack(Mp4Track& track) noexcept;
 }
