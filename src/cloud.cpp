@@ -38,6 +38,35 @@ bool appId(const char* text,int& out) {
     for(const char* p=text;*p;++p){if(*p<'0'||*p>'9'||value>(INT_MAX-(*p-'0'))/10)return false;value=value*10+(*p-'0');}
     out=value;return value>0;
 }
+// CloudMatch booleans arrive as JSON booleans or as "true"/"false" strings.
+bool flag(const cJSON* v,bool& out) {
+    if(cJSON_IsBool(v)){out=cJSON_IsTrue(v);return true;}
+    if(!cJSON_IsString(v))return false;
+    if(!std::strcmp(v->valuestring,"true")){out=true;return true;}
+    if(!std::strcmp(v->valuestring,"false")){out=false;return true;}
+    return false;
+}
+// An ad creative the PS5 player can fetch: HTTPS, printable, no userinfo or fragment.
+bool adMediaUrl(const char* url) {
+    if(!url||std::strncmp(url,"https://",8)||!url[8]||url[8]=='/'||std::strlen(url)>=sizeof(QueueAd::url))return false;
+    for(const char* p=url;*p;++p)if(static_cast<unsigned char>(*p)<=32||static_cast<unsigned char>(*p)>=127||*p=='@'||*p=='#'||*p=='\\')return false;
+    return true;
+}
+// ASCII case-insensitive comparison of the first n bytes (n=0: whole strings).
+bool sameText(const char* a,const char* b,std::size_t n=0) {
+    for(std::size_t i=0;!n||i<n;++i) {
+        const char x=a[i]>='A'&&a[i]<='Z'?static_cast<char>(a[i]+32):a[i];
+        const char y=b[i]>='A'&&b[i]<='Z'?static_cast<char>(b[i]+32):b[i];
+        if(x!=y)return false;
+        if(!x)return true;
+    }
+    return true;
+}
+// True when the URL path (query ignored) names an MP4 file.
+bool mp4Path(const char* url) {
+    const std::size_t end=std::strcspn(url,"?");
+    return end>=4&&sameText(url+end-4,".mp4",4);
+}
 int sessionStatus(const cJSON* session) {
     const auto* status=obj(session,"status");int value;
     if(integer(status,value))return value;
@@ -346,6 +375,7 @@ void Cloud::clearSession() noexcept {
     secureErase(&session_,sizeof(session_));session_={};allocationSettings_={};controlBase_[0]=0;
     nextPoll_=resumeDeadline_=0;pollFailures_=resumePolls_=unusableReadyPolls_=0;audioCapacity_=2;resumePending_=false;
     view_.queuePosition=view_.setupStep=-1;
+    ad_={};view_.adsRequired=view_.queuePaused=false;
 }
 void Cloud::reset() noexcept {
     clearSession();remote_={};remoteCount_=0;conflictUntil_=currentNow_=0;recoveryBlocked_=false;
@@ -801,6 +831,84 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
     recoveryBlocked_=false;view_.launchError=view_.sessionConflict=false;view_.queuePosition=view_.setupStep=-1;
     view_.state=CloudState::queued;copy(view_.message,"Cloud session resuming. Waiting for fresh server status...");return RecoveryResult::pending;
 }
+void Cloud::parseAds(const cJSON* sess) noexcept {
+    bool required=false,known=false;
+    for(const cJSON* value:{obj(sess,"sessionAdsRequired"),obj(sess,"isAdsRequired"),obj(obj(sess,"sessionProgress"),"isAdsRequired"),obj(obj(sess,"progressInfo"),"isAdsRequired")})
+        if(flag(value,required)){known=true;break;}
+    const cJSON* ads=obj(sess,"sessionAds");
+    const cJSON* opportunity=obj(sess,"opportunity");
+    bool paused=false;
+    if(!flag(obj(opportunity,"queuePaused"),paused))paused=sameText(str(opportunity,"state"),"graceperiodstart");
+    view_.queuePaused=paused;
+    // sessionAds missing or null is a gap between polls: keep the ad being played.
+    if(!cJSON_IsArray(ads)){view_.adsRequired=known?required:*ad_.id!=0;if(known&&!required)ad_={};return;}
+    const cJSON* first=cJSON_GetArrayItem(ads,0);
+    view_.adsRequired=known?required:first!=nullptr;
+    const char* id=str(first,"adId");
+    if(!first||!*id||std::strlen(id)>=sizeof(ad_.id)){ad_={};return;}
+    if(!std::strcmp(ad_.id,id))return;
+    QueueAd next{};copy(next.id,id);
+    // Prefer the 720p MP4 profile, then any MP4 file; HLS and WebM are not playable here.
+    const char* chosen="";
+    const cJSON* file;
+    cJSON_ArrayForEach(file,obj(first,"adMediaFiles")) {
+        const char* url=str(file,"mediaFileUrl");
+        if(!adMediaUrl(url))continue;
+        const char* profile=str(file,"encodingProfile");
+        if(sameText(profile,"mp4deinterlaced720p")){chosen=url;break;}
+        if(!*chosen&&(sameText(profile,"mp4",3)||mp4Path(url)))chosen=url;
+    }
+    for(const char* key:{"adUrl","mediaUrl","videoUrl","url"}) {
+        if(*chosen)break;
+        const char* url=str(first,key);
+        if(adMediaUrl(url)&&mp4Path(url))chosen=url;
+    }
+    copy(next.url,chosen);
+    const cJSON* length=obj(first,"adLengthInSeconds");
+    if(cJSON_IsNumber(length)&&std::isfinite(length->valuedouble)&&length->valuedouble>0&&length->valuedouble<3600)next.lengthMs=static_cast<unsigned>(length->valuedouble*1000);
+    ad_=next;
+}
+bool Cloud::reportAd(const char* adId,AdAction action,unsigned watchedMs,const char* cancelReason,const char* jwt,const char* device) noexcept {
+    if(!*session_.id||!adId||!*adId||session_.classic||view_.state!=CloudState::queued)return false;
+    auto* body=cJSON_CreateObject();
+    auto* updates=body?cJSON_AddArrayToObject(body,"adUpdates"):nullptr;
+    auto* update=cJSON_CreateObject();
+    if(!updates||!update){cJSON_Delete(update);cJSON_Delete(body);return false;}
+    cJSON_AddItemToArray(updates,update);
+    cJSON_AddNumberToObject(body,"action",6);
+    cJSON_AddStringToObject(update,"adId",adId);
+    cJSON_AddNumberToObject(update,"adAction",static_cast<int>(action));
+    cJSON_AddNumberToObject(update,"clientTimestamp",static_cast<double>(std::time(nullptr)));
+    cJSON_AddNumberToObject(update,"watchedTimeInMs",watchedMs);
+    cJSON_AddNumberToObject(update,"pausedTimeInMs",0);
+    if(action==AdAction::cancel&&cancelReason&&*cancelReason)cJSON_AddStringToObject(update,"cancelReason",cancelReason);
+    char* encoded=cJSON_PrintUnformatted(body);cJSON_Delete(body);
+    if(!encoded)return false;
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session/%s",*controlBase_?controlBase_:base_,session_.id);
+    auto r=request_(context_,"PUT",url,encoded,jwt,device);cJSON_free(encoded);
+    if(r.error||r.status<200||r.status>=300)return false;
+    {
+        // Validate before applying: a response for another session is refused like a failed
+        // report (the launch stays as it is and the next poll decides), never a launch failure.
+        Json root(r);
+        const cJSON* returned=obj(root.p,"session");
+        if(number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsObject(returned))return false;
+        const char* returnedId=str(returned,"sessionId");
+        if(obj(returned,"sessionId")&&std::strcmp(returnedId,session_.id))return false;
+        // Invalid data is refused the same way; genuine states (ended 7, paused 4/5) are applied
+        // below exactly as a poll would apply them.
+        const int state=sessionStatus(returned);
+        if(state<0||state>7)return false;
+        if(state!=7) {
+            char learned[512];
+            if(controlOrigin(returned,learned,sizeof(learned))&&trust_&&!trust_(context_,learned))return false;
+            Session parsed=session_;StreamSettings envelope=allocationSettings_;
+            if(acceptedProfile(returned,session_,true,audioCapacity_,&envelope,parsed)){secureErase(&parsed,sizeof(parsed));return false;}
+            secureErase(&parsed,sizeof(parsed));
+        }
+    }
+    return parseSession(r);
+}
 bool Cloud::parseSession(const Response& r) noexcept {
     view_.queuePosition=view_.setupStep=-1;
     if(!r.error&&r.status==404&&*session_.id){clearSession();recoveryBlocked_=false;failLaunch("Cloud session ended");return false;}
@@ -833,6 +941,7 @@ bool Cloud::parseSession(const Response& r) noexcept {
     if(const char* error=acceptedProfile(sess,session_,true,audioCapacity_,&allocationSettings_,session_)){failLaunch(error);return false;}
     const int step=number(obj(sess,"seatSetupInfo"),"seatSetupStep");view_.setupStep=step>=0&&step<=6?step:-1;
     for(const auto* queue:{obj(sess,"queuePosition"),obj(obj(sess,"seatSetupInfo"),"queuePosition"),obj(obj(sess,"sessionProgress"),"queuePosition"),obj(obj(sess,"progressInfo"),"queuePosition")}){int position;if(integer(queue,position)){view_.queuePosition=position>0?position:-1;break;}}
+    parseAds(sess);
     session_.signaling[0]=session_.mediaIp[0]=0;session_.mediaPort=0;session_.signalingSource=SignalingSource::none;
     if(secureUrl(session_.signaling,sizeof(session_.signaling),str(sess,"signalingUrl")))session_.signalingSource=SignalingSource::explicitUrl;
     if(*str(sess,"serverIp"))copy(session_.mediaIp,str(sess,"serverIp"));
@@ -862,7 +971,7 @@ bool Cloud::parseSession(const Response& r) noexcept {
         std::snprintf(network_.server,sizeof(network_.server),std::strchr(session_.mediaIp,':')&&*session_.mediaIp!='['?"[%s]:%d":"%s:%d",session_.mediaIp,session_.mediaPort);
     }
     if(patching||state==6||(resumePending_&&(state==4||state==5))){view_.state=CloudState::queued;copy(view_.message,patching?"Server patching game. Waiting for launch...":"Cloud session resuming. Waiting for server...");}
-    else if((state==2||state==3)&&*session_.signaling){resumePending_=false;unusableReadyPolls_=0;view_.state=CloudState::ready;copy(view_.message,"Cloud session ready. Connecting stream...");}
+    else if((state==2||state==3)&&*session_.signaling){resumePending_=false;unusableReadyPolls_=0;ad_={};view_.adsRequired=view_.queuePaused=false;view_.state=CloudState::ready;copy(view_.message,"Cloud session ready. Connecting stream...");}
     else if(state<0||state>3){failLaunch("Unknown cloud session state");return false;}
     else {
         view_.state=CloudState::queued;
@@ -870,6 +979,8 @@ bool Cloud::parseSession(const Response& r) noexcept {
             if(++unusableReadyPolls_>=12){failLaunch("NVIDIA did not return a usable streaming address in time. The session is retained");return false;}
             copy(view_.message,"Server ready, but no supported streaming address received");
         }
+        else if(view_.queuePaused)copy(view_.message,"Queue paused by GeForce NOW until the ad plays");
+        else if(view_.adsRequired&&view_.queuePosition>0)std::snprintf(view_.message,sizeof(view_.message),"Free tier: ads play while you wait - queue position %d",view_.queuePosition);
         else if(view_.setupStep==5)copy(view_.message,"Cleaning up your previous session");
         else if(view_.setupStep==6)copy(view_.message,"Waiting for cloud storage");
         else if(view_.queuePosition>0)std::snprintf(view_.message,sizeof(view_.message),"Waiting for an available rig - queue position %d",view_.queuePosition);

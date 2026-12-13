@@ -34,6 +34,10 @@ struct CloudView {
     // Set by the worker while it resumes a session left running when OpenNOW was closed (session.bin):
     // the launch screen then says it is resuming instead of starting.
     bool resuming=false;
+    // GeForce NOW free tier: the queue only advances while the ads it lists are watched.
+    // adsRequired: the session asks for ads now; queuePaused: the queue waits for an ad to resume.
+    bool adsRequired=false;
+    bool queuePaused=false;
     Game current{};
     char message[192]{};
 };
@@ -51,6 +55,15 @@ struct Session {
     bool classic=false;
 };
 static_assert(std::is_trivially_copyable_v<Session> && std::is_standard_layout_v<Session>);
+// The first ad of the queued session (sessionAds[0]). url is an HTTPS MP4 the PS5 can play,
+// empty when the ad offers none (the player then reports the ad as failed).
+struct QueueAd {
+    char id[128]{};
+    char url[1024]{};
+    unsigned lengthMs=0;
+};
+// adAction codes of the CloudMatch ad update (PUT v2/session, action 6).
+enum class AdAction { start=1, pause=2, resume=3, finish=4, cancel=5 };
 class Cloud {
 public:
     Cloud(Request r,void* c,TrustEndpoint trust=nullptr):request_(r),context_(c),trust_(trust){}
@@ -65,6 +78,11 @@ public:
     RecoveryResult recover(const char* jwt,const char* device,std::uint64_t now,const StreamSettings& settings,unsigned audioChannels=2,const Session* retained=nullptr,bool allowRetainedResume=true,const Game* requested=nullptr) noexcept;
     void tick(const char* jwt,const char* device,std::uint64_t now) noexcept;
     bool stop(const char* jwt,const char* device) noexcept;
+    // The queued session's current ad, or an empty id when none is listed.
+    const QueueAd& queueAd() const noexcept {return ad_;}
+    // Reports an ad event for the current session. A refused report leaves the launch as it was
+    // (the next poll decides); an accepted one applies the session it returns.
+    bool reportAd(const char* adId,AdAction action,unsigned watchedMs,const char* cancelReason,const char* jwt,const char* device) noexcept;
     // Resolves (and trusts) the region origin a launch would allocate on (the classic launch). False
     // leaves view() (the catalog) as it was and puts the reason in allocationError(): the WebRTC
     // launch that may follow resolves again and reports a dismissible launch error itself.
@@ -101,7 +119,9 @@ private:
     void remoteSeat(const cJSON*,const char*) noexcept;
     void clearSession() noexcept;
     bool controlEndpoint(const cJSON*,char*,std::size_t) noexcept;
+    void parseAds(const cJSON*) noexcept;
     Request request_;void* context_;
+    QueueAd ad_{};
     TrustEndpoint trust_;
     CloudView view_{},library_{};Session session_{};
     NetworkView network_{};

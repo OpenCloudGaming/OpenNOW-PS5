@@ -66,6 +66,16 @@ struct SettingsInfo {
     unsigned revision=0;
 };
 
+// The free-tier queue ad on the launch screen. draw blits the current picture
+// (adWidth x adHeight) and returns false when there is none yet.
+constexpr unsigned adWidth=768,adHeight=432;
+struct AdView {
+    bool active=false;  // an ad is playing (or loading) for the queued session
+    bool loading=false;
+    unsigned positionMs=0,durationMs=0;
+    bool (*draw)(ps5::demo::Canvas&,int x,int y,float radius,void* context)=nullptr;
+    void* context=nullptr;
+};
 struct AudioInfo {
     unsigned capacity=2, requested=0, negotiated=0;
     bool fallback=false;
@@ -117,6 +127,7 @@ struct Model {
     bool touchpadSelect=true; // the touchpad click sends Select in the current stream (else a mouse click)
     bool confirmClose=false; // the "Close OpenNOW?" sheet is open
     bool askBeforeClose=true; // Circle asks before closing (Settings > About)
+    const AdView* ad=nullptr; // the queue ad, while one plays
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";
