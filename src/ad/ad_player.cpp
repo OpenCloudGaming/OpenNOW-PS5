@@ -254,7 +254,7 @@ bool Player::publishVideo(AVFrame* frame,std::int64_t ptsUs) noexcept {
         // Keep the queue in presentation order (B-frames arrive in display order from the decoder).
         unsigned at=queueCount_;
         while(at>0&&queue_[at-1].ptsUs>ptsUs){queue_[at]=queue_[at-1];--at;}
-        queue_[at]={slot,ptsUs};++queueCount_;
+        queue_[at]={slot,ptsUs};++queueCount_;++picturesQueued_;
     }
     pthread_mutex_unlock(&lock_);
     return running_;
@@ -323,7 +323,7 @@ bool Player::resample(AVFrame* frame) noexcept {
             const unsigned at=(ringWrite_+i)%ringFrames;
             ring_[2*at]=out[2*i];ring_[2*at+1]=out[2*i+1];
         }
-        ringWrite_+=count;
+        ringWrite_+=count;soundFrames_+=count;
         pthread_mutex_unlock(&lock_);
         count=0;return true;
     };
@@ -427,7 +427,7 @@ void Player::play() noexcept {
     if(usable) {
         const auto duration=std::max(mp4.video.present?mp4.video.durationUs():0,mp4.audio.present?mp4.audio.durationUs():0);
         if(duration>0)durationUs_=duration;
-        resamplePos_=0;lastLeft_=lastRight_=0;
+        resamplePos_=0;lastLeft_=lastRight_=0;picturesQueued_=0;soundFrames_=0;
         pthread_mutex_lock(&lock_);ringRead_=ringWrite_=0;audioDecoded_=!hasAudio_;pthread_mutex_unlock(&lock_);
         audioDone_=!hasAudio_;playedFrames_=0;audioStop_=false;
         if(hasAudio_&&scePthreadCreate(&audioThread_,nullptr,audio,this,"opennow-ad-audio")){audioThread_=nullptr;hasAudio_=false;audioDone_=true;}
@@ -454,6 +454,8 @@ void Player::play() noexcept {
                 pthread_mutex_unlock(&lock_);
                 if(primed)begin();
             }
+            // A track that ended without producing anything will not play: stop now (reported below).
+            if((pictures&&!videoMore&&!picturesQueued_)||(hasAudio_&&!audioMore&&!soundFrames_)){finished=true;break;}
             if(playing_&&!videoMore&&!audioMore&&audioDone_) {
                 pthread_mutex_lock(&lock_);const bool shown=queueCount_==0;pthread_mutex_unlock(&lock_);
                 if(shown&&clockUs()>=durationUs_.load()){finished=true;break;}
@@ -461,6 +463,19 @@ void Player::play() noexcept {
             if(!worked) {
                 // Nothing to decode: wait for the picture or the sound to make room.
                 pthread_mutex_lock(&lock_);if(running_)waitBriefly(wake_,lock_);pthread_mutex_unlock(&lock_);
+            }
+        }
+        // Reaching the end of the file is not playing the ad: every track it has must really have
+        // been decoded (at least half its pictures, half its sound), or it is reported as failed.
+        if(finished) {
+            pthread_mutex_lock(&lock_);const auto pictures=picturesQueued_;const auto sound=soundFrames_;pthread_mutex_unlock(&lock_);
+            const std::uint64_t expectedSound=static_cast<std::uint64_t>(std::max<std::int64_t>(0,mp4.audio.durationUs()))*outputRate/1000000;
+            const bool picturesOk=!mp4.video.present||pictures*2>=mp4.video.samples.size();
+            const bool soundOk=!mp4.audio.present||(sound*2>=expectedSound&&playedFrames_.load()*2>=expectedSound);
+            if(!picturesOk||!soundOk) {
+                char note[128];std::snprintf(note,sizeof(note),"AD not played: decoded %zu/%zu pictures, %llu/%llu sound frames",
+                                             pictures,mp4.video.samples.size(),static_cast<unsigned long long>(sound),static_cast<unsigned long long>(expectedSound));
+                fail(note);finished=false;
             }
         }
         if(finished) {

@@ -90,6 +90,8 @@ private:
     bool hasAudio_=false;
     std::atomic<std::int64_t> durationUs_{0};
     std::atomic<std::uint64_t> startedAt_{0},audioDoneAt_{0},playedFrames_{0};
+    // What was really produced: pictures queued for the screen, sound frames written to the ring.
+    std::size_t picturesQueued_=0;std::uint64_t soundFrames_=0;
 
     // Sound (ring under lock_): 48 kHz stereo s16 after resampling.
     audio::Output output_;

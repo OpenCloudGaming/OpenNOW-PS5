@@ -807,6 +807,8 @@ void* worker(void*) {
             refreshHttp.cancelled.store(true);
 #ifndef OPENNOW_HOST_PREVIEW
             stream.stop();
+            // Close, sign-out and stop end the queued session: its ad stops with it.
+            queueAd.stop();
 #endif
             streamAttempted=false;rejected[0]=0;
             login.finishAsync(sceKernelGetProcessTime()/1000000);
