@@ -1842,16 +1842,24 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     const opennow::ui::AdView* shownAd=&adView;
     // Speaker test status line (Settings > Display & audio), redrawn whenever the slot changes.
-    static char speakerText[160];static int previousSpeaker=-2;static bool previousSpeakerFailed=false;
+    static char speakerText[160];static int previousSpeaker=-2;static bool previousSpeakerFailed=false,previousSpeakerActive=false;
     speakerTest.poll();
     {
         const int slot=speakerTest.current();const bool failed=speakerTest.failed();
         if(slot>=0&&slot<8) {
             const auto& s=opennow::audio::speakerSlots[slot];
             std::snprintf(speakerText,sizeof(speakerText),"Playing %s (%d of %u). On TV speakers: %s. Cross stops.",s.name,slot+1,speakerTest.count(),s.onTv);
-        } else if(failed)std::snprintf(speakerText,sizeof(speakerText),"The eight-channel audio port didn\xE2\x80\x99t open, so the test couldn\xE2\x80\x99t play.");
+        } else if(failed) {
+            using opennow::audio::SpeakerFailure;
+            const auto why=speakerTest.failure();
+            std::snprintf(speakerText,sizeof(speakerText),"%s",
+                why==SpeakerFailure::open?(speakerTest.count()==2?"The stereo audio port didn\xE2\x80\x99t open, so the test couldn\xE2\x80\x99t play.":"The eight-channel audio port didn\xE2\x80\x99t open, so the test couldn\xE2\x80\x99t play."):
+                why==SpeakerFailure::write?"The audio port stopped taking sound, so the test stopped. Cross tries again.":
+                why==SpeakerFailure::cleanup?"The previous test\xE2\x80\x99s audio port didn\xE2\x80\x99t close. Cross tries again.":
+                "The speaker test couldn\xE2\x80\x99t start. Cross tries again.");
+        }
         else speakerText[0]=0;
-        if(slot!=previousSpeaker||failed!=previousSpeakerFailed){previousSpeaker=slot;previousSpeakerFailed=failed;first=true;}
+        if(slot!=previousSpeaker||failed!=previousSpeakerFailed||speakerTest.active()!=previousSpeakerActive){previousSpeaker=slot;previousSpeakerFailed=failed;previousSpeakerActive=speakerTest.active();first=true;}
     }
 #else
     // Preview scene queued-ad: a test picture stands in for the ad.
@@ -1888,9 +1896,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
         numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose,shownAd,
 #ifndef OPENNOW_HOST_PREVIEW
-        speakerText});
+        speakerText,speakerTest.active()});
 #else
-        ""});
+        "",false});
 #endif
     return true;
 }

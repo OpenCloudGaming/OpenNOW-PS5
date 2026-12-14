@@ -31,16 +31,23 @@ inline std::int16_t speakerSample(unsigned slot,unsigned frame,std::uint32_t& no
     return static_cast<std::int16_t>(amplitude*(static_cast<float>(noise&0xffff)/32768.0f-1.0f));
 }
 
+// Why the last run stopped early; none after a full or cancelled run.
+enum class SpeakerFailure { none, cleanup, thread, open, write };
+
 class SpeakerTest {
 public:
-    ~SpeakerTest(){stop();}
-    // Plays slots 0..channels-1 (2, 6 or 8) once. False when it already runs or cannot start.
+    ~SpeakerTest(){stop();out_.close();}
+    // Plays slots 0..channels-1 (2, 6 or 8) once: 2 on the stereo port, 6 and 8 on the
+    // eight-channel port. False when it already runs or cannot start.
     bool start(unsigned channels) noexcept {
         if(running_.load())return false;
         join();
         count_=channels==6||channels==8?channels:2;
-        stop_=false;current_=0;failed_=false;running_=true;
-        if(scePthreadCreate(&thread_,nullptr,run,this,"opennow-speaker-test")){thread_=nullptr;running_=false;current_=-1;failed_=true;return false;}
+        current_=-1;
+        // A port whose close failed is kept and retried here; no new port opens until it closes.
+        if(!out_.close()){failure_=SpeakerFailure::cleanup;return false;}
+        stop_=false;failure_=SpeakerFailure::none;running_=true;
+        if(scePthreadCreate(&thread_,nullptr,run,this,"opennow-speaker-test")){thread_=nullptr;running_=false;failure_=SpeakerFailure::thread;return false;}
         return true;
     }
     void stop() noexcept {stop_=true;join();}
@@ -49,14 +56,16 @@ public:
     bool active() const noexcept {return running_.load();}
     int current() const noexcept {return current_.load();}
     unsigned count() const noexcept {return count_;}
-    bool failed() const noexcept {return failed_.load();}
+    bool failed() const noexcept {return failure_.load()!=SpeakerFailure::none;}
+    SpeakerFailure failure() const noexcept {return failure_.load();}
 
 private:
     void join() noexcept {if(thread_){scePthreadJoin(thread_,nullptr);thread_=nullptr;}}
     static void* run(void* context) {
         auto& self=*static_cast<SpeakerTest*>(context);
-        Output out;
-        if(!out.open(8,false)){self.failed_=true;self.current_=-1;self.running_=false;return nullptr;}
+        Output& out=self.out_;
+        if(!out.open(self.count_==2?2:8,false)){self.failure_=SpeakerFailure::open;self.current_=-1;self.running_=false;return nullptr;}
+        const unsigned stride=out.channels();
         static std::int16_t block[256*8];
         std::uint32_t noise=0x2545f491u;
         for(unsigned slot=0;slot<self.count_&&!self.stop_.load();++slot) {
@@ -64,21 +73,24 @@ private:
             const unsigned tone=72000,gap=19200; // 1.5 s of signal, 0.4 s of silence
             for(unsigned at=0;at<tone+gap&&!self.stop_.load();at+=256) {
                 for(unsigned i=0;i<256;++i) {
-                    std::int16_t* frame=block+i*8;
-                    for(unsigned c=0;c<8;++c)frame[c]=0;
+                    std::int16_t* frame=block+i*stride;
+                    for(unsigned c=0;c<stride;++c)frame[c]=0;
                     if(at+i<tone)frame[slot]=speakerSample(slot,at+i,noise);
                 }
-                if(out.write(block)<0){self.failed_=true;break;}
+                if(out.write(block)<0){self.failure_=SpeakerFailure::write;break;}
             }
+            if(self.failure_.load()!=SpeakerFailure::none)break;
         }
-        out.close();
+        out.close(); // on failure the handle stays in out_ and start() retries the close
         self.current_=-1;self.running_=false;
         return nullptr;
     }
     void* thread_=nullptr;
     unsigned count_=8;
     std::atomic_int current_{-1};
-    std::atomic_bool running_{false},stop_{false},failed_{false};
+    std::atomic_bool running_{false},stop_{false};
+    std::atomic<SpeakerFailure> failure_{SpeakerFailure::none};
+    Output out_;
 };
 
 }

@@ -1097,10 +1097,10 @@ void displayPane(Canvas& c, const Model& m) {
         y+=h+4;
         // Row 1: a burst on each speaker in turn.
         rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==1);
-        const bool playing=m.speakerTest&&*m.speakerTest;
-        rowText(c,rowsX,y,h,"Speaker test",playing?m.speakerTest:m.streaming?"Not available while a game streams.":
+        const bool status=m.speakerTest&&*m.speakerTest;
+        rowText(c,rowsX,y,h,"Speaker test",status?m.speakerTest:m.streaming?"Not available while a game streams.":
                 "Press Cross to play a burst on each channel in turn. On TV speakers, left channels play left and right channels right.",
-                playing?accent:muted,false,face,1000);
+                status?(m.speakerTestActive?accent:yellow):muted,false,face,1000);
         y+=h+4;
     }
     const auto info=[&](const char* title,const char* desc,string_view value,float h=84){
@@ -1655,7 +1655,7 @@ void settings(Canvas& c, const Model& m) {
         left[l++]={Glyph::square,"Revert"};
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};
         if(m.pane==SettingsPane::display)
-            right[r++]=m.settingsRow==0?Hint{Glyph::dpad,"Change"}:Hint{Glyph::cross,m.speakerTest&&*m.speakerTest?"Stop":"Test"};
+            right[r++]=m.settingsRow==0?Hint{Glyph::dpad,"Change"}:Hint{Glyph::cross,m.speakerTestActive?"Stop":"Test"};
         else if(m.pane==SettingsPane::controller)
             right[r++]=m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings)?Hint{Glyph::dpad,"Adjust"}:
                        m.settingsRow==static_cast<unsigned>(ControllerRow::testVibration)?Hint{Glyph::cross,"Test"}:Hint{Glyph::cross,"Toggle"};

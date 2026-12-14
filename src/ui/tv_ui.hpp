@@ -129,6 +129,7 @@ struct Model {
     bool askBeforeClose=true; // Circle asks before closing (Settings > About)
     const AdView* ad=nullptr; // the queue ad, while one plays
     const char* speakerTest=""; // Settings > Display & audio > Speaker test status, empty when idle
+    bool speakerTestActive=false; // the test is playing (Cross stops it); the status may also hold an error
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

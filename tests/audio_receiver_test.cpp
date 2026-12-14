@@ -199,7 +199,7 @@ static void invalidAndLifecycle() {
     assert(!receiver.configure(format(2)));
     assert(!receiver.open(6));silent(receiver);
     assert(receiver.open(2));
-    assert(!receiver.configure(format(6)));
+    assert(receiver.configure(format(6))); // decoded in full, downmixed to the stereo port
     auto invalid=format(2);invalid.payload=-1;
     assert(!receiver.configure(invalid));
     assert(receiver.configure(format(2)));

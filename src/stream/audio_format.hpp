@@ -286,8 +286,28 @@ inline void outputFrame(const std::int16_t *input, unsigned channels, std::int16
     if (!output || outputChannels > 8)
         return;
     std::fill_n(output, outputChannels, 0);
-    if (!input || (channels != 2 && channels != 6 && channels != 8) || channels > outputChannels)
+    if (!input || (channels != 2 && channels != 6 && channels != 8))
         return;
+    if (channels > outputChannels)
+    {
+        // Surround on a stereo port: fold centre and surrounds into the front pair (-3 dB each),
+        // drop the LFE, and scale so a full-scale mix cannot clip. Input is Vorbis order.
+        if (outputChannels != 2)
+            return;
+        constexpr float side = 0.7071f;
+        const bool seven = channels == 8;
+        float left = input[0] + side * input[1] + side * input[3];
+        float right = input[2] + side * input[1] + side * input[4];
+        if (seven)
+        {
+            left += side * input[5];
+            right += side * input[6];
+        }
+        const float scale = 1.0f / (1.0f + side * (seven ? 3.0f : 2.0f));
+        output[0] = static_cast<std::int16_t>(std::clamp(left * scale, -32768.0f, 32767.0f));
+        output[1] = static_cast<std::int16_t>(std::clamp(right * scale, -32768.0f, 32767.0f));
+        return;
+    }
     if (channels == 2)
     {
         output[0] = input[0];

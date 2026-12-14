@@ -75,6 +75,14 @@ int main() {
  audio::outputFrame(input,6,mapped,8);const std::int16_t expected51[]={100,300,200,600,400,500,0,0};assert(std::equal(mapped,mapped+8,expected51));
  audio::outputFrame(input,8,mapped,8);const std::int16_t expected71[]={100,300,200,800,600,700,400,500};assert(std::equal(mapped,mapped+8,expected71));
  audio::outputFrame(input,2,mapped,8);assert(mapped[0]==100&&mapped[1]==200&&mapped[2]==0&&mapped[7]==0);
+ {
+  // Surround on a stereo port folds into the front pair; LFE is dropped. Vorbis 5.1: FL C FR SL SR LFE.
+  const std::int16_t center[]={0,10000,0,0,0,30000};std::int16_t two[2]{};
+  audio::outputFrame(center,6,two,2);assert(two[0]==two[1]&&two[0]>2900&&two[0]<3000);
+  const std::int16_t sides[]={0,0,0,20000,0,0,0,0};audio::outputFrame(sides,8,two,2);assert(two[0]>4400&&two[0]<4650&&two[1]==0);
+  const std::int16_t loud[]={32767,32767,32767,32767,32767,32767,32767,32767};audio::outputFrame(loud,8,two,2);assert(two[0]>32000&&two[1]>32000);
+  audio::outputFrame(loud,6,two,2);assert(two[0]>32000&&two[1]>32000);
+ }
  audio::PlayoutQueue queue;assert(queue.open(8));
  std::vector<std::int16_t> pcm(5760*8,1234);std::int16_t block[256*8];
  queue.push(pcm.data(),480,8);queue.pop(block);assert(queue.frames()==480&&block[0]==0&&queue.underruns()==0);

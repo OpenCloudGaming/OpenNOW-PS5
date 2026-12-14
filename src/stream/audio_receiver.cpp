@@ -41,7 +41,8 @@ bool Receiver::configure(const Format& format) noexcept {
     releaseCodec();
     stats_.channels=0;
     queue_.open(outputChannels_?outputChannels_:2);
-    if(!outputChannels_||!validFormat(format)||format.channels>outputChannels_)return false;
+    // Surround on a stereo port is decoded in full and downmixed by outputFrame.
+    if(!outputChannels_||!validFormat(format)||(format.channels>outputChannels_&&outputChannels_!=2))return false;
     int error=OPUS_OK;
     decoder_=opus_multistream_decoder_create(48000,format.channels,format.streams,
                                             format.coupled,format.mapping.data(),&error);
@@ -57,6 +58,8 @@ void Receiver::receive(const std::uint8_t* data,std::size_t size,std::uint16_t s
                        std::uint8_t payloadType,std::uint32_t timestamp) noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
     ++stats_.packets;
+    // Diagnostics describe this packet only: a packet rejected before decoding leaves them at 0.
+    stats_.lastPayload=0;stats_.lastToc=0;stats_.lastDecode=0;
     if(!decoder_||!data||!size||size>16384||
        (payloadType!=payload_&&payloadType!=redPayload_)){
         ++stats_.errors;probePackets_=0;return;

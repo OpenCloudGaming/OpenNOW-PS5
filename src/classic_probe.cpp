@@ -318,12 +318,28 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
             note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
             rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env),env.verbose);
             {
-                // Surround diagnostics: every DESCRIBE line that mentions audio (bounded, values are not secret).
+                // Surround diagnostics: every DESCRIBE section that mentions audio (bounded). Lines can pack
+                // several sections with ";;" or "||" (one may hold the ICE password), so each section is
+                // checked alone and a sensitive attribute's value is redacted as in rtsp::summarize.
                 unsigned shown=0;std::size_t at=0;const auto& body=describe.body;
                 while(at<body.size()&&shown<24) {
                     auto next=body.find_first_of("\r\n",at);if(next==std::string::npos)next=body.size();
-                    const auto text=body.substr(at,std::min<std::size_t>(next-at,200));
-                    if(nameHas(text.c_str(),"audio")||nameHas(text.c_str(),"surround")||nameHas(text.c_str(),"opus")){note(env,"CLASSIC-AUDIO describe %s",text.c_str());++shown;}
+                    const auto line=body.substr(at,next-at);std::size_t piece=0;
+                    while(piece<=line.size()&&shown<24) {
+                        auto split=line.find(";;",piece);const auto bar=line.find("||",piece);
+                        if(bar!=std::string::npos&&(split==std::string::npos||bar<split))split=bar;
+                        if(split==std::string::npos)split=line.size();
+                        std::string text=line.substr(piece,split-piece);piece=split+2;
+                        if(!nameHas(text.c_str(),"audio")&&!nameHas(text.c_str(),"surround")&&!nameHas(text.c_str(),"opus"))continue;
+                        if(text.rfind("a=",0)==0) {
+                            const auto colon=text.find(':');
+                            std::string name=text.substr(2,colon==std::string::npos?std::string::npos:colon-2);
+                            if(name.rfind("x-nv-",0)==0)name.erase(0,5);
+                            if(colon!=std::string::npos&&rtsp::sensitive(name))text=text.substr(0,colon+1)+"<"+std::to_string(text.size()-colon-1)+" bytes>";
+                        }
+                        if(text.size()>200)text.resize(200);
+                        note(env,"CLASSIC-AUDIO describe %s",text.c_str());++shown;
+                    }
                     at=next+1;
                 }
                 if(!shown)note(env,"CLASSIC-AUDIO describe: no audio line");
