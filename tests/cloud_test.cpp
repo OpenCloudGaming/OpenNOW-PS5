@@ -628,7 +628,55 @@ static void queueAdTests() {
  assert(!client.reportAd("ad-4",AdAction::start,0,nullptr,"fixture-jwt","fixture-device")&&mock.puts==puts);
  assert(client.stop("fixture-jwt","fixture-device"));
 }
+static std::string mesUrl;
+static const char* mesBody="{}";
+static Response mesRequest(void*,const char*,const char* url,const char*,const char*,const char*) {
+ if(std::strstr(url,"mes.geforcenow.com")){mesUrl=url;return response(mesBody);}
+ if(std::strstr(url,"serviceUrls"))return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
+ if(std::strstr(url,"serverInfo"))return response(R"({"requestStatus":{"statusCode":1,"serverId":"NP-AMS-08"},"metaData":[]})");
+ if(std::strstr(url,"graphql"))return response(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})");
+ auto r=response("{}");r.status=404;return r;
+}
+static void subscriptionTests() {
+ Subscription s;
+ // Ultimate, unlimited, storage, entitled and non-entitled profiles out of order.
+ assert(parseSubscription(response(R"({"membershipTier":"ULTIMATE","subType":"UNLIMITED","remainingTimeInMinutes":"0",
+  "currentSpanEndDateTime":"2027-01-08T10:00:00Z","currentSubscriptionState":{"state":"ACTIVE","isGamePlayAllowed":true},
+  "addons":[{"type":"STORAGE","subType":"PERMANENT_STORAGE","status":"OK","attributes":[{"key":"TOTAL_STORAGE_SIZE_IN_GB","textValue":"200"},
+   {"key":"USED_STORAGE_SIZE_IN_GB","textValue":"37.5"},{"key":"STORAGE_METRO_REGION_NAME","textValue":"Europe West"}]}],
+  "features":{"resolutions":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60,"isEntitled":true},
+   {"widthInPixels":5120,"heightInPixels":2880,"framesPerSecond":120,"isEntitled":false},
+   {"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"isEntitled":true},
+   {"widthInPixels":2560,"heightInPixels":1440,"framesPerSecond":240,"isEntitled":"true"}]}})"),s));
+ assert(s.loaded&&!std::strcmp(s.tier,"ULTIMATE")&&s.unlimited&&s.playAllowed&&s.remainingMinutes==0);
+ assert(!std::strcmp(s.periodEnd,"2027-01-08"));
+ assert(s.storage&&s.storageTotalGb==200&&s.storageUsedGb==37.5&&!std::strcmp(s.storageRegion,"Europe West"));
+ assert(s.profileCount==3&&s.profiles[0].width==3840&&s.profiles[2].width==1920);
+ assert(subscriptionAllows(s,3840,2160,120)&&subscriptionAllows(s,2560,1440,240)&&!subscriptionAllows(s,3840,2160,240)&&!subscriptionAllows(s,5120,2880,60));
+ const auto most=subscriptionMaximum(s);assert(most.width==3840&&most.height==2160&&most.fps==240);
+ // Free: tier missing falls back to FREE, total summed from its parts, no storage, play blocked.
+ assert(parseSubscription(response(R"({"allottedTimeInMinutes":60,"purchasedTimeInMinutes":30,"remainingTimeInMinutes":12,
+  "currentSubscriptionState":{"isGamePlayAllowed":false},"addons":[{"type":"STORAGE","subType":"PERMANENT_STORAGE","status":"EXPIRED"}],
+  "features":{"resolutions":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60,"isEntitled":true},{"widthInPixels":-5,"heightInPixels":1080,"framesPerSecond":60,"isEntitled":true}]}})"),s));
+ assert(!std::strcmp(s.tier,"FREE")&&!s.unlimited&&!s.playAllowed&&s.remainingMinutes==12&&s.totalMinutes==90&&!s.storage&&!s.periodEnd[0]);
+ assert(s.profileCount==1&&!subscriptionAllows(s,2560,1440,60)&&!subscriptionAllows(s,1920,1080,120)&&subscriptionAllows(s,1280,720,30));
+ // No entitled profile: nothing is capped; failures leave the last answer.
+ assert(parseSubscription(response(R"({"membershipTier":"PERFORMANCE","features":{"resolutions":[]}})"),s));
+ assert(!std::strcmp(s.tier,"PERFORMANCE")&&s.remainingMinutes==-1&&s.totalMinutes==-1&&subscriptionAllows(s,3840,2160,120)&&subscriptionMaximum(s).width==0);
+ auto failed=response("{}");failed.status=401;
+ assert(!parseSubscription(failed,s)&&!parseSubscription(response("not json"),s)&&!parseSubscription(response("[]"),s));
+ assert(!std::strcmp(s.tier,"PERFORMANCE"));
+ // The request names the discovered VPC and the user; unsafe ids are never sent.
+ Cloud cloud(mesRequest,nullptr);
+ cloud.load("jwt","device","");
+ mesBody=R"({"membershipTier":"ULTIMATE"})";
+ assert(cloud.fetchSubscription("jwt","device","1234-abcd",s)&&!std::strcmp(s.tier,"ULTIMATE"));
+ assert(mesUrl=="https://mes.geforcenow.com/v4/subscriptions?serviceName=gfn_pc&languageCode=en_US&vpcId=NP-AMS-08&userId=1234-abcd");
+ mesUrl.clear();
+ assert(!cloud.fetchSubscription("jwt","device","a&b=c",s)&&!cloud.fetchSubscription("jwt","device","",s)&&!cloud.fetchSubscription("","device","id",s)&&mesUrl.empty());
+}
 int main(){
+ subscriptionTests();
  regionTests();
  requestParityTests();conflictTests();retainedProfileTests();acceptedProfileTests();recoveryTests();classicRecoveryTests();progressAndCleanupTests();queueAdTests();
  {

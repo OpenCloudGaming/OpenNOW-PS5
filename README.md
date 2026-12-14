@@ -35,7 +35,7 @@ OpenNOW PS5 lets you sign in to NVIDIA, browse the GeForce NOW catalog, and stre
 
 **[Open Cloud Gaming releases](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases)** is the download location for new versions. Development, issues, and pull requests now live in **[OpenCloudGaming/OpenNOW-PS5](https://github.com/OpenCloudGaming/OpenNOW-PS5)**.
 
-The latest release is **[0.4.3](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.3)**, with native content version `00.004.003`. It plays free-tier queue ads in many more formats (fragmented MP4, HLS with MPEG-TS or fMP4 segments, long signed links, files without an extension) and tries every file NVIDIA lists until one plays. Download `OpenNOW-PS5-0.4.3.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
+The latest release is **[0.4.4](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.4)**, with native content version `00.004.004`. It reads your GeForce NOW plan: Settings only offers the resolutions and frame rates the plan allows, and the plan, play time left and cloud storage appear in Settings > Account and at the top of the screen. Download `OpenNOW-PS5-0.4.4.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
 
 Older releases, up to 0.1, are still available from the [previous repository](https://github.com/Portablelle/OpenNOW-PS5/releases). They come from a separate development history. They do **not** include this repository's newer signaling and sandbox-login fixes, and their controls and setup can differ. Follow the notes attached to the version you download. A matching PS5 content-version number does not mean that two packages contain the same code.
 
@@ -76,7 +76,7 @@ On the classic streamer, console tests ran 3840 × 2160 HEVC Main10 SDR at a ste
 
 - **120 FPS over long sessions and HDR across many games are not validated yet.** A selected profile or HDMI output mode is not proof of the stream's actual format or frame rate.
 - The server can supply a different resolution, frame rate, bitrate, or dynamic range from the requested profile. `media.log` records the requested and accepted profiles at each stream start.
-- WebRTC streams are capped at 1440p120 by GeForce NOW. The client does not check the account tier: on a non-Ultimate account, Auto relies on GeForce NOW refusing the classic request and falls back to WebRTC.
+- WebRTC streams are capped at 1440p120 by GeForce NOW. Settings > Streaming only offers the sizes and frame rates the account's plan allows (read from NVIDIA's membership service, which also gives the plan, play time left and cloud storage shown in Settings > Account). When NVIDIA lists no limits, every profile the PS5 decodes stays available. On a non-Ultimate account, Auto still relies on GeForce NOW refusing the classic request and falls back to WebRTC.
 - Classic streamer: HDR10 static metadata is not forwarded to the PS5 output (no known app-callable PS5 API for it; see [HDR10 static metadata](docs/CLASSIC_STREAMER.md#hdr10-static-metadata-research-not-forwarded)), and NACK has not yet been seen recovering real losses live.
 - The deeper decode pipeline applies to qualified UHD Main10. H.264 still uses depth one.
 - Audio is stereo only. The classic stream can decode 5.1 and 7.1, but the app's output is stereo. Broader game, display, firmware, and loader compatibility needs testing.

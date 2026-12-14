@@ -3,6 +3,7 @@
 #include <cstdio>
 #include "gfn.hpp"
 #include "region.hpp"
+#include "subscription.hpp"
 #include "stream/stream_settings.hpp"
 struct cJSON;
 namespace opennow {
@@ -67,6 +68,8 @@ struct QueueAd {
     unsigned lengthMs=0;
     char offered[256]{};
 };
+// Reads a MES v4/subscriptions answer. False (not 200, not JSON) keeps out as it was.
+bool parseSubscription(const Response&,Subscription&) noexcept;
 // adAction codes of the CloudMatch ad update (PUT v2/session, action 6).
 enum class AdAction { start=1, pause=2, resume=3, finish=4, cancel=5 };
 class Cloud {
@@ -112,6 +115,8 @@ public:
     // The GeForce NOW keyboardLayout id the next session asks for (en-US_qwerty, fr-FR...).
     void setKeyboardLayout(const char* layout) noexcept {std::snprintf(keyboardLayout_,sizeof(keyboardLayout_),"%s",layout&&*layout?layout:"en-US_qwerty");}
     const char* keyboardLayout() const noexcept {return keyboardLayout_;}
+    // Reads the account's membership from MES. False keeps out as it was.
+    bool fetchSubscription(const char* jwt,const char* device,const char* userId,Subscription& out) noexcept;
 private:
     void fail(const char*) noexcept;
     void failLaunch(const char*) noexcept;

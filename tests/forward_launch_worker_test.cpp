@@ -13,7 +13,7 @@
 
 namespace {
 std::string testRoot;
-unsigned scenario=0,lookups=0,catalogs=0,launches=0,networkTests=0,sessionLists=0,deletes=0;
+unsigned scenario=0,lookups=0,catalogs=0,launches=0,networkTests=0,sessionLists=0,deletes=0,subscriptions=0;
 unsigned removalAttempts=0,signOutStage=0,recoveryInfos=0;
 unsigned regionStage=0;
 unsigned launchStage=0;
@@ -161,6 +161,12 @@ Response Http::request(void*,const char* method,const char* url,const char* body
     }
     assert(bearer&&!std::strcmp(bearer,"fixture-cloud")&&device&&std::strlen(device)==36);
     assert(std::strcmp(method,"PUT")&&"Forwarder escape must not resume another cloud game");
+    if(std::strstr(url,"https://mes.geforcenow.com/v4/subscriptions?")) {
+        // The plan is read once the catalog has loaded, never while a forwarded launch runs.
+        assert(!std::strcmp(method,"GET")&&!body&&catalogs>=1&&!forwardLaunchMode.load());
+        assert(std::string(url).ends_with("&userId=fixture-user"));
+        ++subscriptions;return reply(R"({"membershipTier":"ULTIMATE","features":{"resolutions":[]}})");
+    }
     if(std::strstr(url,"serverInfo")){
         if(scenario==9&&escaped)++recoveryInfos;
         if(scenario==10&&!std::strcmp(url,"https://east.geforcenow.com/v2/serverInfo"))manualRegionChecked=true;
@@ -237,6 +243,8 @@ static void runScenario(unsigned value) {
     if(scenario==3||scenario==4)assert(!sessionLists&&!networkTests&&!deletes);
     if(scenario==5)assert(lookups==1&&launches==1&&networkTests==1&&catalogs==2&&!publishedSession&&!sessionLists&&!deletes);
     if(scenario==6)assert(!lookups&&!launches&&!networkTests&&catalogs==2&&!sessionLists&&!deletes);
+    if(scenario<=2)assert(!subscriptions);
+    if(scenario==6)assert(subscriptions==1&&publishedSubscription.loaded&&!std::strcmp(publishedSubscription.tier,"ULTIMATE"));
     if(scenario==7)assert(launches==1&&lookups==1&&networkTests==1&&deletes==1&&!publishedSession);
     if(scenario==8)assert(signOutStage==6&&deletes==1&&removalAttempts==4);
     if(scenario==9)assert(launches==1&&lookups==1&&networkTests==1&&sessionLists==3&&recoveryInfos==1&&!deletes);
