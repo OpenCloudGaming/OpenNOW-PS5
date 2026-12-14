@@ -111,7 +111,15 @@ void describeTo(const cJSON* session,const Note sink,void* context) {
         used+=static_cast<std::size_t>(std::snprintf(line+used,sizeof(line)-used," %s",item->string));
     emit();
 }
-void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& count);
+bool nameHas(const char* name,const char* word) {
+    const auto n=std::strlen(word);
+    for(const char* c=name;c&&std::strlen(c)>=n;++c){std::size_t i=0;while(i<n&&(c[i]|32)==word[i])++i;if(i==n)return true;}
+    return false;
+}
+void namedFields(const cJSON* node,std::string& path,std::string& out,unsigned& count,const char* const* words);
+void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& count) {
+    static const char* const words[]={"hdr",nullptr};namedFields(node,path,out,count,words);
+}
 // Every HDR answer of one session object (phase "create" or "ready"), values only.
 void hdrEcho(const Environment& env,const cJSON* session,const char* phase,HdrRequest shape) {
     const auto* r=obj(session,"sessionRequestData");
@@ -128,18 +136,18 @@ void hdrEcho(const Environment& env,const cJSON* session,const char* phase,HdrRe
     std::string path,fields;unsigned count=0;hdrFields(session,path,fields,count);
     note(env,"CLASSIC-HDR fields %s:%s",phase,fields.empty()?" none":fields.c_str());
 }
-// Every field whose name mentions HDR, anywhere in the session object (path=value, scalars only).
-void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& count) {
+// Every field whose name mentions one of the words, anywhere in the session object (path=value, scalars only).
+void namedFields(const cJSON* node,std::string& path,std::string& out,unsigned& count,const char* const* words) {
     unsigned index=0;
     for(const cJSON* item=node?node->child:nullptr;item;item=item->next,++index) {
         const auto size=path.size();
         if(item->string&&!cJSON_IsArray(node)){if(!path.empty())path+='.';path+=item->string;}
         else {path+='[';path+=std::to_string(index);path+=']';}
         bool named=false;
-        if(item->string)for(const char* c=item->string;c[0]&&c[1]&&c[2];++c)if((c[0]|32)=='h'&&(c[1]|32)=='d'&&(c[2]|32)=='r'){named=true;break;}
+        if(item->string)for(const char* const* w=words;*w&&!named;++w)named=nameHas(item->string,*w);
         if(cJSON_IsObject(item)||cJSON_IsArray(item)) {
             if(named&&count<16&&out.size()<360){out+=' ';out+=path;out+=cJSON_IsArray(item)?"=[":"={";out+=std::to_string(cJSON_GetArraySize(item));out+=cJSON_IsArray(item)?"]":"}";++count;}
-            hdrFields(item,path,out,count);
+            namedFields(item,path,out,count,words);
         } else if(named&&count<16&&out.size()<360) {
             out+=' ';out+=path;out+='=';
             if(cJSON_IsNumber(item))out+=std::to_string(static_cast<long long>(item->valuedouble));
@@ -150,6 +158,13 @@ void hdrFields(const cJSON* node,std::string& path,std::string& out,unsigned& co
         }
         path.resize(size);
     }
+}
+// Every audio answer of one session object (phase "create" or "ready"): what CloudMatch kept of
+// the surround request (audioChannelCount, requestedAudioFormat, surroundAudioInfo...).
+void audioEcho(const Environment& env,const cJSON* session,const char* phase,unsigned asked) {
+    static const char* const words[]={"audio","surround",nullptr};
+    std::string path,fields;unsigned count=0;namedFields(session,path,fields,count,words);
+    note(env,"CLASSIC-AUDIO echo %s asked=%uch:%s",phase,asked,fields.empty()?" none":fields.c_str());
 }
 void capture(const cJSON* session,Result& result) {
     result.status=field(session,"status");
@@ -302,6 +317,17 @@ void probeRtsp(const Environment& env,const char* sessionId,const ProbeTarget& p
             if(const auto semi=session.find(';');semi!=std::string::npos)session.resize(semi);
             note(env,"CLASSIC-RTSP describe session=%s contentType=%.40s",session.empty()?"absent":"present",describe.header("Content-Type").c_str());
             rtsp::summarize(describe.body,noteSink,const_cast<Environment*>(&env),env.verbose);
+            {
+                // Surround diagnostics: every DESCRIBE line that mentions audio (bounded, values are not secret).
+                unsigned shown=0;std::size_t at=0;const auto& body=describe.body;
+                while(at<body.size()&&shown<24) {
+                    auto next=body.find_first_of("\r\n",at);if(next==std::string::npos)next=body.size();
+                    const auto text=body.substr(at,std::min<std::size_t>(next-at,200));
+                    if(nameHas(text.c_str(),"audio")||nameHas(text.c_str(),"surround")||nameHas(text.c_str(),"opus")){note(env,"CLASSIC-AUDIO describe %s",text.c_str());++shown;}
+                    at=next+1;
+                }
+                if(!shown)note(env,"CLASSIC-AUDIO describe: no audio line");
+            }
             if(env.level>=3&&!session.empty()&&describe.status==200)streamAttempt(env,exchangeTo,target,common,session,describe.body,probe,result,buffer,idle);
             if(!session.empty()) {
                 auto teardown=common;teardown.emplace_back("Session",session);
@@ -428,6 +454,8 @@ std::string createBody(const ProbeTarget& target,int appId,const char* title,boo
     // WebRTC body carries, to see whether CloudMatch needs it before keeping HDR.
     if(target.hevcHint)cJSON_AddNumberToObject(f,"codec",2);
     if(capabilities){cJSON_AddNumberToObject(f,"sdrColorSpace",2);cJSON_AddNumberToObject(f,"hdrColorSpace",4);}
+    // Surround only (stereo keeps upstream's shape): the channel count the WebRTC body carries too.
+    if(surround)cJSON_AddNumberToObject(f,"audioChannelCount",target.audioChannels);
     cJSON_AddNumberToObject(f,"mouseMovementFlags",0);cJSON_AddBoolToObject(f,"trueHdr",false);cJSON_AddNullToObject(f,"hidDevices");
     cJSON_AddNullToObject(r,"transport");
     char* text=cJSON_PrintUnformatted(root);cJSON_Delete(root);
@@ -467,6 +495,11 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         // What actually went on the wire for HDR (the server echo may differ: see "echo" below).
         auto* wire=cJSON_Parse(body.c_str());const auto* r=obj(wire,"sessionRequestData");
         const auto* m=cJSON_GetArrayItem(obj(r,"clientRequestMonitorSettings"),0);const auto* f=obj(r,"requestedStreamingFeatures");
+        {
+            static const char* const words[]={"audio","surround",nullptr};
+            std::string path,fields;unsigned count=0;namedFields(wire,path,fields,count,words);
+            note(env,"CLASSIC-AUDIO sent asked=%uch:%s",target.audioChannels,fields.empty()?" none":fields.c_str());
+        }
         note(env,"CLASSIC-PROBE sent sdrHdrMode=%d monitor.sdrHdrMode=%d monitor.displayData=%d bitDepth=%d chromaFormat=%d codec=%d",
              field(r,"sdrHdrMode"),field(m,"sdrHdrMode"),cJSON_IsObject(obj(m,"displayData"))?1:0,field(f,"bitDepth"),field(f,"chromaFormat"),field(f,"codec"));
         if(sent.hdr) {
@@ -489,6 +522,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
         if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
         if(sent.hdr&&cJSON_IsObject(session)){hdrEcho(env,session,"create",sent.hdrRequest);result.hdrEcho=seatHdr(session);}
+        if(cJSON_IsObject(session))audioEcho(env,session,"create",target.audioChannels);
         char learned[512];
         if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
         if(!*sessionId){
@@ -605,6 +639,7 @@ Result attach(const Environment& env,const char* control,const char* allocationB
         if(result.status!=lastStatus||result.status==2||result.status==3) {
             describeTo(session,env.note,env.noteContext);lastStatus=result.status;
             if(target.hdr&&(result.status==2||result.status==3)){hdrEcho(env,session,"ready",result.hdrShape);result.hdrEcho=seatHdr(session);}
+            if(result.status==2||result.status==3)audioEcho(env,session,"ready",target.audioChannels);
         }
     }
     // Resume: a seat can report ready before it offers an RTSPS endpoint again (live, the first poll

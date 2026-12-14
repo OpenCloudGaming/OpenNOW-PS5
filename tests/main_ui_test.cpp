@@ -462,10 +462,20 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_DOWN);assert(settingsPane==SettingsPane::display);
     {
         const auto quality=opennow::settingsFor(StreamProfile::quality);
-        assert(opennow::ui::settingsRows(SettingsPane::display)==0);
+        assert(opennow::ui::settingsRows(SettingsPane::display)==2);
         assert(draft==quality&&draft.audio_mode==opennow::audio::Mode::stereo);
-        press(PS5_PAD_BUTTON_RIGHT);assert(!settingsContent&&draft==quality&&command.load()==0);
-        press(PS5_PAD_BUTTON_CROSS);assert(!settingsContent&&draft==quality&&command.load()==0);
+        // Audio channels: Auto, Stereo, 5.1, 7.1 on the d-pad; Square reverts, nothing is sent.
+        press(PS5_PAD_BUTTON_RIGHT);assert(settingsContent&&settingsRow==0&&draft==quality&&command.load()==0);
+        press(PS5_PAD_BUTTON_RIGHT);assert(draft.audio_mode==opennow::audio::Mode::surround51&&command.load()==0);
+        press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_RIGHT);assert(draft.audio_mode==opennow::audio::Mode::surround71);
+        for(int i=0;i<4;++i)press(PS5_PAD_BUTTON_LEFT);
+        assert(draft.audio_mode==opennow::audio::Mode::automatic);
+        testButtons=0;draw(canvas);
+        press(PS5_PAD_BUTTON_SQUARE);assert(draft==quality);
+        // Speaker test row: the host preview has no audio port, so Cross changes nothing.
+        press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==1);
+        press(PS5_PAD_BUTTON_CROSS);assert(draft==quality&&command.load()==0);
+        press(PS5_PAD_BUTTON_CIRCLE);assert(!settingsContent&&draft==quality&&command.load()==0);
         testButtons=0;draw(canvas);
         using opennow::ui::ControllerRow;
         press(PS5_PAD_BUTTON_DOWN);assert(settingsPane==SettingsPane::controller);

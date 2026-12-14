@@ -15,6 +15,9 @@ struct Stats {
     unsigned packets=0,errors=0,recovered=0,concealed=0,fecAttempts=0;
     unsigned bytes=0,samples=0,channels=0,queueFrames=0,queuePeak=0;
     unsigned droppedFrames=0,underruns=0,stereoFallbacks=0;
+    // Last packet seen by the decoder: primary payload size, its first (TOC) byte and the
+    // opus_multistream_decode result (samples, or a negative OPUS_* error).
+    unsigned lastPayload=0,lastToc=0;int lastDecode=0;
 };
 
 class Receiver {
@@ -30,6 +33,8 @@ public:
     void pop(std::int16_t* block) noexcept;
     void close() noexcept;
     Stats stats() const noexcept;
+    // dBFS of each output channel since the last call (-120 for silence); returns the channel count.
+    unsigned takeLevels(float* dbfs) noexcept;
 
 private:
     void resetEpoch() noexcept;

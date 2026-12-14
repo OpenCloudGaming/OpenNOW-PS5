@@ -32,6 +32,7 @@ void decoderLog(void*,int level,const char* format,va_list args){
 }
 }
 
+unsigned Media::availableAudioChannels() noexcept {return audio::Output::probeCapacity();}
 void Media::updateAudioStats() noexcept {
  const auto stats=audioReceiver_.stats();
  audioPackets=stats.packets;audioErrors=stats.errors;audioRecovered=stats.recovered;audioConcealed=stats.concealed;
@@ -50,7 +51,7 @@ bool Media::start(const StreamSettings& settings,unsigned requestedAudioChannels
  stop();if(audioOutput_.active())return false;
  if((requestedAudioChannels!=2&&requestedAudioChannels!=6&&requestedAudioChannels!=8)||audio::requestedChannels(settings.audio_mode,requestedAudioChannels)!=requestedAudioChannels)return false;
  settings_=settings;presented=0;actualHdr=false;frames=0;dropped=0;videoUnits=0;audioPackets=0;audioErrors=0;audioRecovered=0;audioConcealed=0;audioUnderruns=0;decodeError=0;fresh_=false;recovery_.reset();queueDrops=0;corruptFrames=0;recoveryResets=0;idrFrames=0;decodedWidth=0;decodedHeight=0;videoBytes=0;
- audioChannels=0;audioBytes=0;audioSamples=0;audioQueueFrames=0;audioQueuePeak=0;audioDroppedFrames=0;audioOutputErrors=0;audioFecAttempts=0;audioStereoFallbacks=0;
+ audioNotes_=audioErrorNotes_=0;audioChannels=0;audioBytes=0;audioSamples=0;audioQueueFrames=0;audioQueuePeak=0;audioDroppedFrames=0;audioOutputErrors=0;audioFecAttempts=0;audioStereoFallbacks=0;
  queueDepth=0;queuePeak=0;decodeCalls=0;gpuCalls=0;decodeUs=0;decodeMaxUs=0;queueMaxUs=0;gpuUs=0;gpuMaxUs=0;
  if(settings_.hardware()){
 #ifdef OPENNOW_GPU
@@ -259,8 +260,16 @@ void* Media::decode(void* context) {
 }
 void Media::audio(const std::uint8_t* data,std::size_t size,std::uint16_t sequence,std::uint8_t payloadType,std::uint32_t timestamp) noexcept {
  if(!running_)return;
- const auto fallbacks=audioStereoFallbacks.load();
+ const auto fallbacks=audioStereoFallbacks.load();const auto errors=audioErrors.load();
  audioReceiver_.receive(data,size,sequence,payloadType,timestamp);updateAudioStats();
+ // Surround diagnostics: the first packets and the first decode errors, with what the decoder made of them.
+ const bool failed=audioErrors.load()>errors;
+ if(audioNotes_<6||(failed&&audioErrorNotes_<12)) {
+  if(audioNotes_<6)++audioNotes_;else ++audioErrorNotes_;
+  const auto s=audioReceiver_.stats();
+  char note[192];std::snprintf(note,sizeof(note),"AUDIO packet seq=%u pt=%u bytes=%zu primary=%u toc=0x%02x decode=%d channels=%u%s",
+   sequence,payloadType,size,s.lastPayload,s.lastToc,s.lastDecode,s.channels,failed?" error":"");opennow_media_note(note);
+ }
  if(audioStereoFallbacks.load()>fallbacks)opennow_media_note("AUDIO startup fallback: server sent stereo instead of described surround");
 }
 void* Media::output(void* context) {

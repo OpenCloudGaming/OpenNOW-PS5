@@ -15,6 +15,8 @@ class PlayoutQueue
         target_ = 960;
         packetFrames_ = 0;
         primed_ = false;
+        levelSum_.fill(0.0);
+        levelFrames_ = 0;
         return channels == 2 || channels == 8;
     }
     void clear() noexcept
@@ -37,9 +39,13 @@ class PlayoutQueue
             dropped_ += excess;
         }
         for (unsigned i = 0; i < frames; ++i)
-            outputFrame(pcm + i * channels, channels,
-                        pcm_.data() + ((read_ + used_ + i) % capacity) * outputChannels_,
-                        outputChannels_);
+        {
+            auto *frame = pcm_.data() + ((read_ + used_ + i) % capacity) * outputChannels_;
+            outputFrame(pcm + i * channels, channels, frame, outputChannels_);
+            for (unsigned c = 0; c < outputChannels_; ++c)
+                levelSum_[c] += static_cast<double>(frame[c]) * frame[c];
+        }
+        levelFrames_ += frames;
         used_ += frames;
         peak_ = std::max(peak_, used_);
     }
@@ -63,6 +69,17 @@ class PlayoutQueue
             ++underruns_;
             target_ = std::min(1920u, target_ + 480);
         }
+    }
+    // Mean square of each output channel (the AudioOut port's order) since the last call, then
+    // reset: the per-channel level meters. Returns the output channel count, 0 when nothing came.
+    unsigned takeLevels(double *meanSquare) noexcept
+    {
+        const unsigned count = levelFrames_ ? outputChannels_ : 0;
+        for (unsigned c = 0; c < 8; ++c)
+            meanSquare[c] = levelFrames_ && c < outputChannels_ ? levelSum_[c] / levelFrames_ : 0.0;
+        levelSum_.fill(0.0);
+        levelFrames_ = 0;
+        return count;
     }
     unsigned frames() const noexcept
     {
@@ -90,5 +107,7 @@ class PlayoutQueue
     unsigned outputChannels_ = 2, read_ = 0, used_ = 0, peak_ = 0, dropped_ = 0, underruns_ = 0,
              target_ = 960, packetFrames_ = 0;
     bool primed_ = false;
+    std::array<double, 8> levelSum_{};
+    unsigned long long levelFrames_ = 0;
 };
 } // namespace opennow::audio

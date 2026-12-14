@@ -79,7 +79,7 @@ On the classic streamer, console tests ran 3840 × 2160 HEVC Main10 SDR at a ste
 - WebRTC streams are capped at 1440p120 by GeForce NOW. Settings > Streaming only offers the sizes and frame rates the account's plan allows (read from NVIDIA's membership service, which also gives the plan, play time left and cloud storage shown in Settings > Account). When NVIDIA lists no limits, every profile the PS5 decodes stays available. On a non-Ultimate account, Auto still relies on GeForce NOW refusing the classic request and falls back to WebRTC.
 - Classic streamer: HDR10 static metadata is not forwarded to the PS5 output (no known app-callable PS5 API for it; see [HDR10 static metadata](docs/CLASSIC_STREAMER.md#hdr10-static-metadata-research-not-forwarded)), and NACK has not yet been seen recovering real losses live.
 - The deeper decode pipeline applies to qualified UHD Main10. H.264 still uses depth one.
-- Audio is stereo only. The classic stream can decode 5.1 and 7.1, but the app's output is stereo. Broader game, display, firmware, and loader compatibility needs testing.
+- 5.1 and 7.1 audio are experimental. A classic 5.1 session has been seen receiving six independent channels; WebRTC surround, 7.1, and the 7.1 side/back order on the PS5 port are not yet verified, and NVIDIA may still send stereo. Broader game, display, firmware, and loader compatibility needs testing.
 - Software decoding supports H.264 SDR only. Hardware H.264 and HEVC Main10 modes are offered only after startup qualification. AV1 is not implemented; the current [PS5_Vulkan video limitations](https://github.com/mihawk-99/PS5_Vulkan/blob/f3cbf875f89978deae9f855b9be2610cec2818ae/docs/CTS_GAPS.md) do not provide an alternative decoder.
 
 ## Game home-screen tiles
@@ -148,7 +148,7 @@ Hardware H.264 requires fixed-resolution streaming. When switching from an adapt
 
 **Settings → Cover art & cache** controls persistent artwork storage under `/download0/opennow/artwork`. The cache has a 64 MiB budget and at most 128 images, with oldest-access eviction. Larger images can remain memory-only. Turning saving off retains existing disk content; Clear removes only cache files, even while saving is off. It does not remove your login, stream settings, or NVIDIA Library entries.
 
-Audio is stereo only, and **Settings → Display & audio** shows stereo as a fixed value. A saved Auto, 5.1, or 7.1 choice from an older build is kept in the settings file but plays as stereo. See [the original PS5 upstream audit](docs/PS5_UPSTREAM_SYNC.md) for the imported functionality and verification limits.
+**Settings → Display & audio** chooses the audio layout asked of NVIDIA: Stereo (the default), 5.1, 7.1, or Auto (the widest layout the startup AudioOut probe accepted). Surround is experimental. The pane also has a **Speaker test** that plays a burst on each output channel in turn, and shows the layout the last session requested and actually received. During a classic stream, the launcher overlay (Options + R3) shows a per-channel level line, and `classic-stream.log` records the levels every second (`CLASSIC-AUDIO levels`). See [the original PS5 upstream audit](docs/PS5_UPSTREAM_SYNC.md) for the imported functionality and verification limits.
 
 ## Privacy and saved login
 

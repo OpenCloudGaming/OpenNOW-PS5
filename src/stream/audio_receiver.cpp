@@ -2,6 +2,7 @@
 #include "AudioRtpUtils.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <opus/opus.h>
 #include <opus/opus_multistream.h>
 
@@ -110,6 +111,7 @@ void Receiver::receive(const std::uint8_t* data,std::size_t size,std::uint16_t s
     lastPacketSamples_=static_cast<unsigned>(packetSamples);
     lastArrival_=arrival;
     int samples=opus_multistream_decode(decoder_,payload.data,payload.size,decoded_.data(),5760,0);
+    stats_.lastPayload=static_cast<unsigned>(payload.size);stats_.lastToc=payload.data[0];stats_.lastDecode=samples;
     if(samples<=0&&channels_>2&&!surroundEstablished_){
         int error=OPUS_OK;
         auto* probe=opus_decoder_create(48000,2,&error);
@@ -153,6 +155,18 @@ void Receiver::close() noexcept {
     outputChannels_=0;
     stats_={};
     queue_.open(2);
+}
+
+unsigned Receiver::takeLevels(float* dbfs) noexcept {
+    double meanSquare[8];
+    unsigned count;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        count=queue_.takeLevels(meanSquare);
+    }
+    for(unsigned c=0;c<8;++c)
+        dbfs[c]=meanSquare[c]>0?static_cast<float>(10.0*std::log10(meanSquare[c]/(32768.0*32768.0))):-120.0f;
+    return count;
 }
 
 Stats Receiver::stats() const noexcept {

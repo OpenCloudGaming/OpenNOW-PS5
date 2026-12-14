@@ -128,9 +128,11 @@ struct Model {
     bool confirmClose=false; // the "Close OpenNOW?" sheet is open
     bool askBeforeClose=true; // Circle asks before closing (Settings > About)
     const AdView* ad=nullptr; // the queue ad, while one plays
+    const char* speakerTest=""; // Settings > Display & audio > Speaker test status, empty when idle
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";
-    const char* notice=nullptr; }; // notice: shown alone for a moment (touchpad click mode after Options + L3)
+    const char* notice=nullptr; // notice: shown alone for a moment (touchpad click mode after Options + L3)
+    const char* levels=""; }; // per-channel audio levels under the statistics (classic stream)
 void renderOverlay(ps5::demo::Canvas& canvas, const Overlay& overlay) noexcept;
 }

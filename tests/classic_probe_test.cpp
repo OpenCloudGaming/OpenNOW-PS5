@@ -105,6 +105,7 @@ int main() {
         classic::ProbeTarget surround;surround.audioChannels=channels;
         auto* root=cJSON_Parse(classic::createBody(surround,42,"x",false,"d","s").c_str());const auto* r=item(root,"sessionRequestData");
         assert(item(r,"requestedAudioFormat")->valueint==(channels==8?3:2));
+        assert(item(item(r,"requestedStreamingFeatures"),"audioChannelCount")->valueint==static_cast<int>(channels));
         const cJSON* entry;bool found=false;
         cJSON_ArrayForEach(entry,item(r,"metaData"))if(!std::strcmp(item(entry,"key")->valuestring,"surroundAudioInfo"))found=std::stoul(item(entry,"value")->valuestring)==channels;
         assert(found);cJSON_Delete(root);

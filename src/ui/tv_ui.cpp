@@ -1079,6 +1079,30 @@ void streamPane(Canvas& c, const Model& m) {
 }
 void displayPane(Canvas& c, const Model& m) {
     float y=rowsTop;
+    {
+        // Row 0: the channel layout asked of NVIDIA (saved with the stream settings).
+        const float h=84,cy=y+h/2,rx=rowsX+rowsW-22;
+        const auto mode=m.draft.audio_mode;
+        const unsigned capacity=m.audio.capacity,asked=audio::requestedChannels(mode,capacity);
+        char text[192];Color tone=muted;
+        if(mode==audio::Mode::automatic)std::snprintf(text,sizeof(text),"Experimental \xC2\xB7 the widest layout the startup audio port check accepted (%u channels)",capacity);
+        else if(mode==audio::Mode::stereo)std::snprintf(text,sizeof(text),"Asks NVIDIA for 2 channels");
+        else if(asked<(mode==audio::Mode::surround71?8U:6U)){std::snprintf(text,sizeof(text),"This PS5\xE2\x80\x99s audio port accepted %u channels, so OpenNOW asks for stereo",capacity);tone=yellow;}
+        else {std::snprintf(text,sizeof(text),"Experimental \xC2\xB7 asks NVIDIA for %u channels; the stream can still come back in stereo",asked);tone=yellow;}
+        rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==0);
+        rowText(c,rowsX,y,h,"Audio channels",text,tone,mode!=m.defaults.audio_mode,face,760);
+        const Option o[]={{"Auto",mode==audio::Mode::automatic,false},{"Stereo",mode==audio::Mode::stereo,false},
+                          {"5.1",mode==audio::Mode::surround51,capacity<6},{"7.1",mode==audio::Mode::surround71,capacity<8}};
+        segments(c,m,7,rx,cy,o,4);
+        y+=h+4;
+        // Row 1: a burst on each speaker in turn.
+        rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==1);
+        const bool playing=m.speakerTest&&*m.speakerTest;
+        rowText(c,rowsX,y,h,"Speaker test",playing?m.speakerTest:m.streaming?"Not available while a game streams.":
+                "Press Cross to play a burst on each channel in turn. On TV speakers, left channels play left and right channels right.",
+                playing?accent:muted,false,face,1000);
+        y+=h+4;
+    }
     const auto info=[&](const char* title,const char* desc,string_view value,float h=84){
         rowFrame(c,m,rowsX,y,rowsW,h,false);
         rowText(c,rowsX,y,h,title,desc,muted,false,face,560);
@@ -1090,7 +1114,6 @@ void displayPane(Canvas& c, const Model& m) {
     for(const auto& [on,text]:{std::pair{m.caps.hevcHdr,"HEVC Main10 HDR"},std::pair{m.caps.hevcSdr,"HEVC Main10"},std::pair{m.caps.h264Hardware,"H.264"}})
         if(on)std::snprintf(codecs+std::strlen(codecs),sizeof(codecs)-std::strlen(codecs),"%s%s",*codecs?" \xC2\xB7 ":"",text);
     info("Hardware video","Modes that passed the startup test streams",*codecs?codecs:"Software decoding only");
-    info("Audio channels","Surround is turned off for now","Stereo");
     const auto& a=m.audio;
     const float h=150;
     rowFrame(c,m,rowsX,y,rowsW,h,false);
@@ -1608,7 +1631,7 @@ void settings(Canvas& c, const Model& m) {
     panel(c,480,124,1344,792,40);
     const float pane=reveal(m,motionKey(paneAnim,2,static_cast<std::uint32_t>(m.pane)),30);
     layer(c,page.opacity*(0.4f+0.6f*pane),page.dx,page.dy+14*(1-pane));
-    if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller)draftCard(c,m);
+    if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller||m.pane==SettingsPane::display)draftCard(c,m);
     label(c,Face::black,34,537,175,paneName(m.pane),face,-0.01f);
     switch(m.pane) {
     case SettingsPane::stream: streamPane(c,m);break;
@@ -1626,12 +1649,14 @@ void settings(Canvas& c, const Model& m) {
     if(!m.settingsContent) {
         left[l++]={Glyph::circle,"Close app"};
         if(rows)right[r++]={Glyph::cross,"Select"};
-    } else if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller) {
+    } else if(m.pane==SettingsPane::stream||m.pane==SettingsPane::controller||m.pane==SettingsPane::display) {
         const bool canSave=changedRows(m.draft,m.defaults)&&!settingsProblem(m.draft,m.draftAvailable,planCheck(m.draft,m.defaults));
         left[l++]={Glyph::circle,"Sections"};
         left[l++]={Glyph::square,"Revert"};
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};
-        if(m.pane==SettingsPane::controller)
+        if(m.pane==SettingsPane::display)
+            right[r++]=m.settingsRow==0?Hint{Glyph::dpad,"Change"}:Hint{Glyph::cross,m.speakerTest&&*m.speakerTest?"Stop":"Test"};
+        else if(m.pane==SettingsPane::controller)
             right[r++]=m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings)?Hint{Glyph::dpad,"Adjust"}:
                        m.settingsRow==static_cast<unsigned>(ControllerRow::testVibration)?Hint{Glyph::cross,"Test"}:Hint{Glyph::cross,"Toggle"};
         else {
@@ -2038,6 +2063,11 @@ void renderOverlay(Canvas& c, const Overlay& o) noexcept {
         fitted(c,Face::mono,15,x+22,below+22,o.stats,w-44,muted);
         below+=56;
     }
+    if(o.levels&&*o.levels&&!k.open) {
+        c.roundRect(x,below,w,44,22,shell);
+        fitted(c,Face::mono,15,x+22,below+22,o.levels,w-44,muted);
+        below+=56;
+    }
     // Options + L3 in launcher mode: the mode notice under the bar.
     if(o.notice&&!k.open) {
         const float nw=textWidth(Face::mono,15,o.notice,0.12f)+76;
@@ -2092,7 +2122,7 @@ unsigned settingsRows(SettingsPane pane) noexcept {
     case SettingsPane::network: return 2;
     case SettingsPane::account: return 1;
     case SettingsPane::about: return 1;
-    case SettingsPane::display: return 0;
+    case SettingsPane::display: return 2;
     }
     return 0;
 }
