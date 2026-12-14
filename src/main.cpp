@@ -646,7 +646,8 @@ void classicServer(void*,const char* address) {
     pthread_mutex_lock(&viewMutex);std::snprintf(publishedNetwork.server,sizeof(publishedNetwork.server),"%s",address);pthread_mutex_unlock(&viewMutex);
 }
 void classicSinkStop(void*) {
-    pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
+    // The level line is classic-only: drop it so a later WebRTC overlay doesn't show stale levels.
+    pthread_mutex_lock(&viewMutex);publishedStream=false;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
     opennow_media_mirror_classic(0);
 }
@@ -1585,6 +1586,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     if(screen!=Screen::detail)detailOpen=false;
     if(screen!=Screen::settings){confirmSignOut=confirmClear=confirmFixed=false;numberEdit={};}
+#ifndef OPENNOW_HOST_PREVIEW
+    // The speaker test has its own AudioOut port: never let it play over a session, nor
+    // keep going once its Stop control is off screen.
+    if(speakerTest.active()&&(streaming||sessionOwned||screen!=Screen::settings||settingsPane!=SettingsPane::display))
+        speakerTest.stop();
+#endif
     const bool topLevel=screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||
                         screen==Screen::catalogLoading||screen==Screen::settings;
     if(searchInput.open) {
@@ -1701,7 +1708,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #ifndef OPENNOW_HOST_PREVIEW
                         if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_CROSS)) {
                             if(speakerTest.active())speakerTest.stop();
-                            else if(!streaming)speakerTest.start(opennow::audio::requestedChannels(draft.audio_mode==opennow::audio::Mode::stereo?opennow::audio::Mode::surround71:draft.audio_mode,audioCapacity));
+                            else if(!streaming&&!sessionOwned)speakerTest.start(opennow::audio::requestedChannels(draft.audio_mode==opennow::audio::Mode::stereo?opennow::audio::Mode::surround71:draft.audio_mode,audioCapacity));
                         }
 #endif
                         draftCommands(pressed);
