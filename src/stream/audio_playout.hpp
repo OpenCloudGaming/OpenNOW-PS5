@@ -27,7 +27,8 @@ class PlayoutQueue
     void push(const std::int16_t *pcm, unsigned frames, unsigned channels) noexcept
     {
         if (!pcm || !frames || frames > capacity ||
-            (channels != 2 && channels != 6 && channels != 8) || channels > outputChannels_)
+            (channels != 2 && channels != 6 && channels != 8) ||
+            (channels > outputChannels_ && outputChannels_ != 2)) // stereo port: outputFrame downmixes
             return;
         packetFrames_ = frames;
         const unsigned limit = std::min(capacity, std::max(target_ * 2, frames));

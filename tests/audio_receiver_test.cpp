@@ -101,8 +101,11 @@ static void routing(unsigned channels,unsigned outputChannels) {
     constexpr unsigned sevenOne[]={0,2,1,7,5,6,3,4};
     for(unsigned frame=0;frame<256;++frame){
         for(unsigned channel=0;channel<outputChannels;++channel){
-            const unsigned source=channels==2?channel:channels==6?fiveOne[channel%6]:sevenOne[channel];
-            const auto expected=channel<channels?decoded[frame*channels+source]:0;
+            std::int16_t expected=0;
+            if(channels>outputChannels){ // surround on a stereo port: the downmix of this frame
+                std::int16_t two[2]{};opennow::audio::outputFrame(decoded.data()+frame*channels,channels,two,2);expected=two[channel];
+            }else if(channel<channels)
+                expected=decoded[frame*channels+(channels==2?channel:channels==6?fiveOne[channel%6]:sevenOne[channel])];
             assert(block[frame*outputChannels+channel]==expected);
         }
     }
@@ -302,6 +305,6 @@ static void queueAndStress() {
 }
 
 int main() {
-    routing(2,2);routing(2,8);routing(6,8);routing(8,8);
+    routing(2,2);routing(2,8);routing(6,8);routing(8,8);routing(6,2);routing(8,2);
     recovery();ordering();invalidAndLifecycle();fallback();queueAndStress();
 }
