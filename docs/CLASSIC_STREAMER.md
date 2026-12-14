@@ -600,8 +600,15 @@ H.264), so the default 4K SDR profiles use HEVC on both engines.
 The channel request is the WebRTC one (`audio_mode` capped by the output capacity). Stereo keeps
 upstream's exact CloudMatch body; 5.1 / 7.1 send `surroundAudioInfo` 6/8 and
 `requestedAudioFormat` 2/3, and the decoder is configured as multistream Opus (5.1: 4 streams,
-2 coupled, mapping 0,4,1,2,3,5; 7.1: 5/3, 0,6,1,2,3,4,5,7), falling back to stereo. Surround is
-off app-wide since `00.002.046` (`audioCapacity` is 2), so sessions are stereo today.
+2 coupled, mapping 0,4,1,2,3,5; 7.1: 5/3, 0,6,1,2,3,4,5,7), falling back to stereo. The create body
+also carries `requestedStreamingFeatures.audioChannelCount` for surround, as the WebRTC body does. The
+audio output opens with the requested channel count (the eight-channel port for 5.1 and 7.1).
+Surround diagnostics in `classic-stream.log`: `CLASSIC-AUDIO sent` (the audio fields of the create
+body), `CLASSIC-AUDIO echo create/ready` (every CloudMatch field whose name mentions audio or
+surround), `CLASSIC-AUDIO describe` (the DESCRIBE lines that mention audio, surround or Opus),
+`AUDIO packet` (the first packets and decode errors: payload size, TOC byte and the decoder's result),
+and `CLASSIC-AUDIO levels` (dBFS of each output channel, every second in surround). The levels are
+measured after the Opus-to-PS5 channel reordering, in the port's order FL FR C LFE SL SR BL BR.
 
 ### Overlay
 
@@ -681,8 +688,12 @@ same seat; RTSP OPTIONS/DESCRIBE/ANNOUNCE/PLAY answered 200, HDR10 was on screen
   RTSP session); harmless, the CloudMatch `DELETE` answers 200 and releases the seat.
 * NACK (`0x0317`, section 10) is tried before RFI / IDR, but only for packets of a frame the assembler has seen; a frame with no packet at all still goes straight to RFI / IDR.
 * RTT is measured from STUN answers for the NACK timing (`CLASSIC-NACK` lines) but not shown on the overlay (`n/a`).
-* Surround is plumbed but untested live (output capacity is 2 app-wide); upstream's classic
-  client is stereo only, so the server's surround packet layout on classic is unverified.
+* Surround is experimental. A live 5.1 classic session (December 2026, LG TV speakers) got
+  6-channel Opus (4 streams, 2 coupled) with no decode errors, and every channel, LFE included,
+  carried independent levels in game. Left/right placement by ear and 7.1 are not yet checked
+  live. On the 7.1 port,
+  slots 4/5 get the stream's rear pair and 6/7 its side pair. A TV downmix can't confirm that
+  order, so it needs a 7.1 receiver.
 * A failed classic resume releases the seat (no WebRTC fallback). Closing the app from OpenNOW's
   own quit (Options + touchpad, or Circle on the home screen) releases the seat as before; only a
   kill or PS → Close application leaves it to resume.

@@ -29,6 +29,7 @@
 #include "stream/native/gpu_presenter.hpp"
 #ifndef OPENNOW_HOST_PREVIEW
 #include "stream/stream.hpp"
+#include "stream/speaker_test.hpp"
 #include "ad/ad_player.hpp"
 #include "classic_probe.hpp"
 #include "classic_play.hpp"
@@ -96,6 +97,7 @@ bool previewQueueAd=false;
 #endif
 #ifndef OPENNOW_HOST_PREVIEW
 opennow::Media media;
+opennow::audio::SpeakerTest speakerTest; // Settings > Display & audio > Speaker test
 // GeForce NOW free tier: the ad that plays while the session waits in line.
 opennow::ad::Player queueAd;
 bool drawQueueAd(ps5::demo::Canvas& c,int x,int y,float radius,void*) noexcept {return queueAd.draw(c,x,y,radius);}
@@ -124,9 +126,11 @@ opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
 opennow::Subscription publishedSubscription; // viewMutex: the signed-in account's plan (MES)
-constexpr unsigned audioCapacity=2;
+// Channels the AudioOut port accepted at startup (8 when the eight-channel port opens, else 2).
+unsigned audioCapacity=2;
 // One-line stream statistics for the launcher overlay (classic: per second; WebRTC: status).
 char publishedStats[192]{};
+char publishedLevels[160]{}; // classic surround test: per-channel level line under the statistics
 pthread_mutex_t viewMutex=PTHREAD_MUTEX_INITIALIZER;
 std::atomic_int command{0};
 opennow::Http* activeHttp=nullptr; // Set before UI loop; lifetime is the process.
@@ -468,6 +472,7 @@ void classicUdpClose(void*,int fd) {
     ps5_socket_close(fd);
 }
 std::uint64_t classicClock(void*) {return sceKernelGetProcessTime();}
+std::atomic<unsigned> classicAudioChannels{2}; // set before each classic run (probeTarget.audioChannels)
 bool classicSinkStart(void*,bool hevc,bool hdr,unsigned width,unsigned height,unsigned fps) {
     using opennow::VideoMode;
     // HDR: the WebRTC HDR path (Media in HEVC Main10 HDR mode takes an HDR10 or an SDR SPS and the
@@ -477,7 +482,11 @@ bool classicSinkStart(void*,bool hevc,bool hdr,unsigned width,unsigned height,un
     const bool qualified=acceptSettings(settings);
     // Decoder notes (NATIVE decode rc/error, HEVC SPS, VIDEO units) also go to classic-stream.log.
     opennow_media_mirror_classic(1);
-    const bool started=qualified&&media.start(settings,2);
+    // The audio output opens for the channel count the seat was asked for (5.1 and 7.1 use the
+    // eight-channel port); configureAudio later drops to stereo if the seat sends stereo.
+    auto withAudio=settings;const unsigned channels=classicAudioChannels.load();
+    withAudio.audio_mode=channels==8?opennow::audio::Mode::surround71:channels==6?opennow::audio::Mode::surround51:opennow::audio::Mode::stereo;
+    const bool started=qualified&&media.start(withAudio,channels==6||channels==8?channels:2);
     char line[160];std::snprintf(line,sizeof(line),"CLASSIC-PROBE stream decoder qualified=%d started=%d mode=%s %ux%u@%u",
         qualified,started,hevc?(hdr?"hevc-main10-hdr":"hevc-main10-sdr"):"h264",width,height,fps);opennow_classic_note(line);
     if(!started)return false;
@@ -566,7 +575,31 @@ void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
     std::snprintf(line,sizeof(line),"CLASSIC %ux%u %s%s%s %u fps \xC2\xB7 recv %.0f / dec %.0f / shown %.0f fps \xC2\xB7 %.1f Mb/s \xC2\xB7 lost %llu \xC2\xB7 FEC %llu \xC2\xB7 RFI %llu IDR %llu \xC2\xB7 %uch",
         s.width,s.height,s.hevc?"HEVC":"H.264",s.hevc?(s.bitDepth>=10?" 10-bit":" 8-bit"):"",range,s.targetFps,s.receivedFps,s.decodedFps,s.presentedFps,s.kbps/1000.0,
         s.lostFrames,s.fecRepaired,s.rfi,s.idr,s.audioChannels);
-    pthread_mutex_lock(&viewMutex);std::memcpy(publishedStats,line,sizeof(line));pthread_mutex_unlock(&viewMutex);
+    // Per-channel levels (dBFS over the last second, in the AudioOut port's order): the overlay line,
+    // and a log line every second in surround (every 10 s in stereo) to read the placement afterwards.
+    char levels[sizeof(publishedLevels)]{};
+    {
+        float dbfs[8];const unsigned count=media.audioLevels(dbfs);
+        static const char* const eight[]={"FL","FR","C","LFE","SL","SR","BL","BR"};static const char* const two[]={"L","R"};
+        const auto* names=count==8?eight:two;
+        int n=std::snprintf(levels,sizeof(levels),"%s",s.audioChannels>2?"LEVELS dBFS":"LEVELS dBFS (stereo)");
+        for(unsigned c=0;c<count&&n>0&&n<static_cast<int>(sizeof(levels));++c) {
+            if(dbfs[c]<=-90)n+=std::snprintf(levels+n,sizeof(levels)-n," \xC2\xB7 %s --",names[c]);
+            else n+=std::snprintf(levels+n,sizeof(levels)-n," \xC2\xB7 %s %.0f",names[c],dbfs[c]);
+        }
+        if(!count)levels[0]=0;
+        static unsigned tick=0;
+        if(count&&(s.audioChannels>2||++tick%10==0)) {
+            char note[200];int m=std::snprintf(note,sizeof(note),"CLASSIC-AUDIO levels decoded=%uch out=%uch",s.audioChannels,count);
+            for(unsigned c=0;c<count&&m>0&&m<static_cast<int>(sizeof(note));++c)m+=std::snprintf(note+m,sizeof(note)-m," %s=%.1f",names[c],dbfs[c]);
+            opennow_classic_note(note);
+        }
+    }
+    pthread_mutex_lock(&viewMutex);std::memcpy(publishedStats,line,sizeof(line));std::memcpy(publishedLevels,levels,sizeof(levels));
+    // Settings > Display & audio, "Last session audio": what the classic seat really sent.
+    if(s.audioChannels)publishedAudio.negotiated=s.audioChannels;
+    publishedAudio.fallback=media.audioStereoFallbacks.load()>0;
+    pthread_mutex_unlock(&viewMutex);
 }
 // One line per classic run: what was asked, what CloudMatch answered, what was announced and shown.
 void classicHdrResult(const opennow::classic::Result& r) {
@@ -613,7 +646,8 @@ void classicServer(void*,const char* address) {
     pthread_mutex_lock(&viewMutex);std::snprintf(publishedNetwork.server,sizeof(publishedNetwork.server),"%s",address);pthread_mutex_unlock(&viewMutex);
 }
 void classicSinkStop(void*) {
-    pthread_mutex_lock(&viewMutex);publishedStream=false;pthread_mutex_unlock(&viewMutex);
+    // The level line is classic-only: drop it so a later WebRTC overlay doesn't show stale levels.
+    pthread_mutex_lock(&viewMutex);publishedStream=false;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
     sceKernelUsleep(100000);media.stop();
     opennow_media_mirror_classic(0);
 }
@@ -1009,6 +1043,8 @@ void* worker(void*) {
                     opennow::classic::Result result;bool ran=false;
                     // session.bin: written by classicSeatReady once a playable seat is ready.
                     ClassicSeatRecord seatRecord{login.userId(),*classicSettings,probeTarget.audioChannels,false};
+                    classicAudioChannels=probeTarget.audioChannels;
+                    pthread_mutex_lock(&viewMutex);publishedAudio={audioCapacity,probeTarget.audioChannels,0,false};pthread_mutex_unlock(&viewMutex);
                     // HDR not qualified here: the seat streams SDR 10-bit, and that is the profile a resume asks for.
                     if(!probeTarget.hdr&&seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                     if(classicResume||cloud.allocationOrigin(login.cloudToken(),id,origin,sizeof(origin))) {
@@ -1037,7 +1073,7 @@ void* worker(void*) {
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
                             classicPlay.settings={classicSettings->controller_left_deadzone,classicSettings->controller_right_deadzone,classicSettings->mouse_sensitivity,store.defaults.swap_cross_circle};
                             env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
-                            pthread_mutex_lock(&viewMutex);publishedStats[0]=0;pthread_mutex_unlock(&viewMutex);
+                            pthread_mutex_lock(&viewMutex);publishedStats[0]=0;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
                             env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
                             env.server=classicServer;
@@ -1367,6 +1403,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
     static opennow::NetworkView network;
     static char stats[sizeof(publishedStats)];
+    static char levels[sizeof(publishedLevels)];
     unsigned cancelledRegion=0;
     static opennow::ui::HomeTile tile;
     static char tileStep[96];
@@ -1378,8 +1415,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
     network=publishedNetwork;askBeforeClose=closeConfirmWanted;
     opennow::ui::plan=publishedSubscription;
-    const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0;
-    std::memcpy(stats,publishedStats,sizeof(stats));
+    const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0||std::memcmp(levels,publishedLevels,sizeof(levels))!=0;
+    std::memcpy(stats,publishedStats,sizeof(stats));std::memcpy(levels,publishedLevels,sizeof(levels));
     cancelledRegion=supersededRegion;
     rumbleNotice=publishedRumble;rumbleSession=publishedStreamGeneration;
     pthread_mutex_unlock(&viewMutex);
@@ -1549,6 +1586,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     }
     if(screen!=Screen::detail)detailOpen=false;
     if(screen!=Screen::settings){confirmSignOut=confirmClear=confirmFixed=false;numberEdit={};}
+#ifndef OPENNOW_HOST_PREVIEW
+    // The speaker test has its own AudioOut port: never let it play over a session, nor
+    // keep going once its Stop control is off screen.
+    if(speakerTest.active()&&(streaming||sessionOwned||screen!=Screen::settings||settingsPane!=SettingsPane::display))
+        speakerTest.stop();
+#endif
     const bool topLevel=screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||
                         screen==Screen::catalogLoading||screen==Screen::settings;
     if(searchInput.open) {
@@ -1658,6 +1701,18 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                     if((pressed&PS5_PAD_BUTTON_UP)&&settingsRow>0)--settingsRow;
                     if((pressed&PS5_PAD_BUTTON_DOWN)&&settingsRow+1<rows)++settingsRow;
                     if(settingsPane==SettingsPane::stream)editStream(pressed,caps);
+                    else if(settingsPane==SettingsPane::display) {
+                        const int direction=(pressed&PS5_PAD_BUTTON_RIGHT)?1:(pressed&PS5_PAD_BUTTON_LEFT)?-1:0;
+                        if(settingsRow==0&&direction)
+                            draft.audio_mode=static_cast<opennow::audio::Mode>(std::clamp(static_cast<int>(draft.audio_mode)+direction,0,static_cast<int>(opennow::audio::Mode::surround71)));
+#ifndef OPENNOW_HOST_PREVIEW
+                        if(settingsRow==1&&(pressed&PS5_PAD_BUTTON_CROSS)) {
+                            if(speakerTest.active())speakerTest.stop();
+                            else if(!streaming&&!sessionOwned)speakerTest.start(opennow::audio::requestedChannels(draft.audio_mode==opennow::audio::Mode::stereo?opennow::audio::Mode::surround71:draft.audio_mode,audioCapacity));
+                        }
+#endif
+                        draftCommands(pressed);
+                    }
                     else if(settingsPane==SettingsPane::controller) {
                         using opennow::ui::ControllerRow;
                         const auto row=static_cast<ControllerRow>(settingsRow);
@@ -1736,7 +1791,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     [[maybe_unused]] const bool overlayClosed=previousOverlay&&!overlay;
     previousOverlay=overlay;previousOverlayReady=inputReady;
     const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server,stats,
-        touchpadNotice?(touchpadSelect?"TOUCHPAD CLICK \xC2\xB7 SELECT":"TOUCHPAD CLICK \xC2\xB7 MOUSE"):nullptr};
+        touchpadNotice?(touchpadSelect?"TOUCHPAD CLICK \xC2\xB7 SELECT":"TOUCHPAD CLICK \xC2\xB7 MOUSE"):nullptr,levels};
 #ifndef OPENNOW_HOST_PREVIEW
     if(streaming!=previousStreaming){opennow::gpu::invalidateVideo();previousStreaming=streaming;}
     if(streaming&&media.frames.load()) {
@@ -1786,6 +1841,26 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         if(key!=previousAdKey){previousAdKey=key;first=true;}
     }
     const opennow::ui::AdView* shownAd=&adView;
+    // Speaker test status line (Settings > Display & audio), redrawn whenever the slot changes.
+    static char speakerText[160];static int previousSpeaker=-2;static bool previousSpeakerFailed=false,previousSpeakerActive=false;
+    speakerTest.poll();
+    {
+        const int slot=speakerTest.current();const bool failed=speakerTest.failed();
+        if(slot>=0&&slot<8) {
+            const auto& s=opennow::audio::speakerSlots[slot];
+            std::snprintf(speakerText,sizeof(speakerText),"Playing %s (%d of %u). On TV speakers: %s. Cross stops.",s.name,slot+1,speakerTest.count(),s.onTv);
+        } else if(failed) {
+            using opennow::audio::SpeakerFailure;
+            const auto why=speakerTest.failure();
+            std::snprintf(speakerText,sizeof(speakerText),"%s",
+                why==SpeakerFailure::open?(speakerTest.count()==2?"The stereo audio port didn\xE2\x80\x99t open, so the test couldn\xE2\x80\x99t play.":"The eight-channel audio port didn\xE2\x80\x99t open, so the test couldn\xE2\x80\x99t play."):
+                why==SpeakerFailure::write?"The audio port stopped taking sound, so the test stopped. Cross tries again.":
+                why==SpeakerFailure::cleanup?"The previous test\xE2\x80\x99s audio port didn\xE2\x80\x99t close. Cross tries again.":
+                "The speaker test couldn\xE2\x80\x99t start. Cross tries again.");
+        }
+        else speakerText[0]=0;
+        if(slot!=previousSpeaker||failed!=previousSpeakerFailed||speakerTest.active()!=previousSpeakerActive){previousSpeaker=slot;previousSpeakerFailed=failed;previousSpeakerActive=speakerTest.active();first=true;}
+    }
 #else
     // Preview scene queued-ad: a test picture stands in for the ad.
     // Assigned here, not in a constant initializer: tests that build main.cpp without the renderer
@@ -1819,7 +1894,12 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
-        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose,shownAd});
+        numberEdit.open()&&acceptSettings(opennow::ui::applyEdit(numberEdit,draft)),disk,artworkWanted,confirmClear,proposal,confirmFixed,audio,detailAction,tile,&uiMotion,&network,vibrationTestStatus,touchpadSelect,confirmClose,askBeforeClose,shownAd,
+#ifndef OPENNOW_HOST_PREVIEW
+        speakerText,speakerTest.active()});
+#else
+        "",false});
+#endif
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -1932,6 +2012,7 @@ int main(int argc,char** argv) {
         publishedSettings.saved=true;
         if(name=="settings-stream"){settingsContent=true;settingsRow=0;}
         if(name.rfind("settings-display",0)==0)settingsPane=SettingsPane::display;
+        if(name=="settings-display-audio"){settingsContent=true;draft.audio_mode=opennow::audio::Mode::surround51;publishedAudio={8,6,6,false};}
         if(name=="settings-display-negotiated")publishedAudio={2,2,2,false};
         if(name=="settings-account"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
         if(name=="settings-signout")confirmSignOut=true;
@@ -2031,6 +2112,9 @@ int main(int argc,char** argv) {
 #else
     storageError=opennow::appStorage::initialize();
     opennow::gpu::initialize();
+    audioCapacity=opennow::Media::availableAudioChannels();
+    publishedAudio.capacity=audioCapacity;
+    {char note[96];std::snprintf(note,sizeof(note),"AUDIO startup port probe: %u channels",audioCapacity);opennow_media_note(note);}
     sceNetInit(); sceUserServiceInitialize(nullptr); scePadInit();
     opennow::physical::Devices::preload();
     {

@@ -15,7 +15,10 @@ namespace opennow {
 class Media {
 public:
  bool start(const StreamSettings& = {},unsigned audioChannels=2) noexcept;
+ static unsigned availableAudioChannels() noexcept;
  bool configureAudio(const audio::Format&) noexcept;
+ // Per-channel dBFS since the last call, in the AudioOut port's order; returns the channel count.
+ unsigned audioLevels(float* dbfs) noexcept {return audioReceiver_.takeLevels(dbfs);}
  unsigned audioCapacity() const noexcept {return audioOutput_.channels();}
  void stop() noexcept;
  void requireKeyframe() noexcept;
@@ -51,6 +54,7 @@ private:
  audio::Output audioOutput_;
  pthread_mutex_t lock_=PTHREAD_MUTEX_INITIALIZER;
  pthread_cond_t wake_=PTHREAD_COND_INITIALIZER;
+ unsigned audioNotes_=0,audioErrorNotes_=0;
  std::atomic_bool running_{false};void* videoThread_=nullptr;void* audioThread_=nullptr;
  StreamSettings settings_{};
 #ifdef OPENNOW_GPU

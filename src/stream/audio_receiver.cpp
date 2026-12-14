@@ -2,6 +2,7 @@
 #include "AudioRtpUtils.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <opus/opus.h>
 #include <opus/opus_multistream.h>
 
@@ -40,7 +41,8 @@ bool Receiver::configure(const Format& format) noexcept {
     releaseCodec();
     stats_.channels=0;
     queue_.open(outputChannels_?outputChannels_:2);
-    if(!outputChannels_||!validFormat(format)||format.channels>outputChannels_)return false;
+    // Surround on a stereo port is decoded in full and downmixed by outputFrame.
+    if(!outputChannels_||!validFormat(format)||(format.channels>outputChannels_&&outputChannels_!=2))return false;
     int error=OPUS_OK;
     decoder_=opus_multistream_decoder_create(48000,format.channels,format.streams,
                                             format.coupled,format.mapping.data(),&error);
@@ -56,6 +58,8 @@ void Receiver::receive(const std::uint8_t* data,std::size_t size,std::uint16_t s
                        std::uint8_t payloadType,std::uint32_t timestamp) noexcept {
     std::lock_guard<std::mutex> guard(mutex_);
     ++stats_.packets;
+    // Diagnostics describe this packet only: a packet rejected before decoding leaves them at 0.
+    stats_.lastPayload=0;stats_.lastToc=0;stats_.lastDecode=0;
     if(!decoder_||!data||!size||size>16384||
        (payloadType!=payload_&&payloadType!=redPayload_)){
         ++stats_.errors;probePackets_=0;return;
@@ -110,6 +114,7 @@ void Receiver::receive(const std::uint8_t* data,std::size_t size,std::uint16_t s
     lastPacketSamples_=static_cast<unsigned>(packetSamples);
     lastArrival_=arrival;
     int samples=opus_multistream_decode(decoder_,payload.data,payload.size,decoded_.data(),5760,0);
+    stats_.lastPayload=static_cast<unsigned>(payload.size);stats_.lastToc=payload.data[0];stats_.lastDecode=samples;
     if(samples<=0&&channels_>2&&!surroundEstablished_){
         int error=OPUS_OK;
         auto* probe=opus_decoder_create(48000,2,&error);
@@ -153,6 +158,18 @@ void Receiver::close() noexcept {
     outputChannels_=0;
     stats_={};
     queue_.open(2);
+}
+
+unsigned Receiver::takeLevels(float* dbfs) noexcept {
+    double meanSquare[8];
+    unsigned count;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        count=queue_.takeLevels(meanSquare);
+    }
+    for(unsigned c=0;c<8;++c)
+        dbfs[c]=meanSquare[c]>0?static_cast<float>(10.0*std::log10(meanSquare[c]/(32768.0*32768.0))):-120.0f;
+    return count;
 }
 
 Stats Receiver::stats() const noexcept {
