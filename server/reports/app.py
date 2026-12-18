@@ -50,22 +50,37 @@ SETTING_FIELDS = {"width": int, "height": int, "fps": int, "bitrate_kbps": int, 
                   "hdr": bool, "audio": str, "mode": str}
 
 # Anything that looks like a credential is cut before it is stored, whatever the client did:
-# long hex or base64url runs, JWTs, bearer values, query strings.
-SCRUB = [
-    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[jwt]"),
-    (re.compile(r"(?i)\b(authorization|cookie|set-cookie)\s*[:=][^\n]*"), r"\1: [redacted]"),
-    (re.compile(r"(?i)(bearer|gfnjwt|token|secret|password|session[_-]?id)([\"'=: ]+)[^\s\"',;]+"), r"\1\2[redacted]"),
-    (re.compile(r"\?[A-Za-z0-9_.\-]+=[^\s\"']*"), "?[query]"),
-    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[hex]"),
-    (re.compile(r"\b[A-Za-z0-9_-]{40,}\b"), "[blob]"),
-    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "[uuid]"),
-]
+# credential headers (quoted keys too), bearer and token values, query strings, JWTs, UUIDs,
+# long hex or base64url runs. Every pattern here runs in linear time on hostile input: the
+# token shapes are judged per run of [A-Za-z0-9_.-] in Python, not by backtracking regexes.
+HEADER = re.compile(r"(?i)\b(authorization|set-cookie|cookie)([\"']?)[ \t]*[:=][^\n]*")
+VALUE = re.compile(r"(?i)\b(bearer|gfnjwt|token|secret|password|session[_-]?id)([\"'=: ]{1,8})[^\s\"',;]+")
+QUERY = re.compile(r"\?[A-Za-z0-9_.\-]+=[^\s\"']*")
+TOKEN = re.compile(r"[A-Za-z0-9_.\-]+")
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+BASE64URL = re.compile(r"[A-Za-z0-9_\-]+")
+HEX = re.compile(r"[0-9a-fA-F]+")
+
+
+def _token(match: re.Match) -> str:
+    run = match.group(0)
+    if run.startswith("eyJ") and run.count(".") >= 2 and len(run) >= 24:
+        return "[jwt]"
+    parts = []
+    for part in run.split("."):
+        if len(part) >= 40 and BASE64URL.fullmatch(part):
+            parts.append("[blob]")
+            continue
+        part = UUID.sub("[uuid]", part)
+        parts.append("-".join("[hex]" if len(piece) >= 32 and HEX.fullmatch(piece) else piece for piece in part.split("-")))
+    return ".".join(parts)
 
 
 def scrub(text: str) -> str:
-    for pattern, replacement in SCRUB:
-        text = pattern.sub(replacement, text)
-    return text
+    text = HEADER.sub(lambda m: f"{m.group(1)}{m.group(2)}: [redacted]", text)
+    text = VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = QUERY.sub("?[query]", text)
+    return TOKEN.sub(_token, text)
 
 
 def clean(text: str, limit: int) -> str:
@@ -259,7 +274,17 @@ def esc(value: object) -> str:
 
 
 class AdminHandler(Handler):
+    def authorized(self) -> bool:
+        # Defence in depth: nginx sets this from the SSO check on every admin request. Without
+        # it (a request that reached the port some other way) nothing is shown.
+        if self.headers.get("X-TestVPS-SSO-User", "").strip():
+            return True
+        self.send(HTTPStatus.FORBIDDEN, page("Forbidden", "<p>Forbidden.</p>"), "text/html; charset=utf-8")
+        return False
+
     def do_GET(self) -> None:
+        if not self.authorized():
+            return
         url = urlsplit(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         if url.path == "/":
@@ -322,6 +347,8 @@ class AdminHandler(Handler):
         self.send(HTTPStatus.OK, page(code, body), "text/html; charset=utf-8")
 
     def do_POST(self) -> None:
+        if not self.authorized():
+            return
         match = re.fullmatch(r"/r/(OPN-[A-Z0-9]{6})", urlsplit(self.path).path)
         body = self.read_body()
         if body is None:

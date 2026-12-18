@@ -2,7 +2,7 @@
 
 When a launch fails, the stream ends, or a cloud session can't be stopped, the failure screen
 offers **△ Send a report**. The console sends the failure to this server and shows a code
-(`OPN-XXXXXX`). Later launches ask the server what became of the reports this console sent, and
+(`OPN-XXXXXX`). Once per app run, after sign-in, the console asks the server what became of the reports this console sent, and
 the home screen shows a change once (for example "fixed in OpenNOW 0.4.6").
 
 Players need no account, GitHub or other.

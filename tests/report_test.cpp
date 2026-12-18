@@ -22,9 +22,10 @@ void scrubbing() {
         "key " "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8 end\n"
         "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl done\n"
         "bearer=abcdef tail\n"
+        "{\"Authorization\":\"Basic dXNlcjpwYXNz\"}\n"
         "CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60 frames=12 server=203.0.113.9:49005\n";
     const auto out=scrub(in);
-    for(const char* leak:{"abc.def","token=1","8f2c1d3e","a1b2c3d4e5f6","eyJhbGci","abcdef tail"})
+    for(const char* leak:{"abc.def","token=1","8f2c1d3e","a1b2c3d4e5f6","eyJhbGci","abcdef tail","dXNlcjpwYXNz"})
         if(contains(out,leak)){std::fprintf(stderr,"leak %s in\n%s",leak,out.c_str());assert(false);}
     assert(contains(out,"why? ok"));
     assert(contains(out,"[uuid]")&&contains(out,"[hex]")&&contains(out,"[jwt]")&&contains(out,"?[query]"));

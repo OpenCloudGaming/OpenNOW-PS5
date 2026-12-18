@@ -715,6 +715,8 @@ struct ReportState {
     ReportStage stage=ReportStage::idle;
     char code[11]{};
     char error[96]{};
+    unsigned failure=0;  // the failure screen this state belongs to (render thread's count)
+    bool busy=false;     // render thread only: a report job is running, so Triangle waits
     bool operator==(const ReportState&) const=default;
 };
 ReportState publishedReport;            // viewMutex
@@ -726,11 +728,13 @@ constexpr unsigned reportNoticeCapacity=opennow::report::Book::capacity;
 ReportNotice publishedNotices[reportNoticeCapacity];  // viewMutex, oldest first
 unsigned publishedNoticeCount=0;                      // viewMutex
 std::atomic_bool reportRunning{false};
+std::atomic_bool reportStop{false};     // the app is closing: stop the report thread's requests
 enum class ReportTask { send, check, acknowledge };
 struct ReportJob {
     ReportTask task=ReportTask::send;
     ReportNotice seen[reportNoticeCapacity]{};  // acknowledge: the revisions the player saw
     unsigned seenCount=0;
+    unsigned failure=0;  // send: the failure screen it was sent from
     opennow::report::Kind kind=opennow::report::Kind::launchFailed;
     char message[256]{};
     char firmware[16]{};
@@ -738,9 +742,9 @@ struct ReportJob {
     opennow::StreamSettings settings{};
 };
 ReportJob reportJob;                    // written only while no report thread runs
-void publishReport(ReportStage stage,const char* code,const char* error) noexcept {
+void publishReport(ReportStage stage,const char* code,const char* error,unsigned failure) noexcept {
     pthread_mutex_lock(&viewMutex);
-    publishedReport.stage=stage;
+    publishedReport.stage=stage;publishedReport.failure=failure;
     std::snprintf(publishedReport.code,sizeof(publishedReport.code),"%s",code?code:"");
     std::snprintf(publishedReport.error,sizeof(publishedReport.error),"%s",error?error:"");
     pthread_mutex_unlock(&viewMutex);
@@ -775,16 +779,25 @@ opennow::report::Book loadReports() {
     if(!opennow::report::parseBook(text.c_str(),book))book={};
     return book;
 }
-void saveReports(const opennow::report::Book& book) {
+// Written beside the book and renamed over it only once complete, so a full disk never
+// costs the secrets of the reports already sent.
+bool saveReports(const opennow::report::Book& book) {
     const auto text=opennow::report::serialize(book);
-    const int fd=opennow::accountFile::open(opennow_storage_file("reports.bin"),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
-    if(fd<0)return;
-    (void)opennow::accountFile::write(fd,text.data(),text.size());
-    opennow::accountFile::close(fd);
+    char temporary[352];std::snprintf(temporary,sizeof(temporary),"%s.tmp",opennow_storage_file("reports.bin"));
+    const int fd=opennow::accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
+    if(fd<0)return false;
+    const bool written=opennow::accountFile::write(fd,text.data(),text.size())==static_cast<std::int64_t>(text.size())&&
+                       opennow::accountFile::sync(fd)==0;
+    const bool closed=opennow::accountFile::close(fd)==0;
+    if(!written||!closed||opennow::accountFile::rename(temporary,opennow_storage_file("reports.bin"))!=0) {
+        (void)opennow::accountFile::remove(temporary);
+        return false;
+    }
+    return true;
 }
 void sendReport(const ReportJob& job) {
     unsigned char raw[32];
-    if(!opennow::randomBytes(raw,sizeof(raw))){publishReport(ReportStage::failed,nullptr,"no random secret");return;}
+    if(!opennow::randomBytes(raw,sizeof(raw))){publishReport(ReportStage::failed,nullptr,"no random secret",job.failure);return;}
     char secret[65];
     for(unsigned i=0;i<sizeof(raw);++i)std::snprintf(secret+i*2,3,"%02x",raw[i]);
     opennow::report::Details details;
@@ -795,19 +808,21 @@ void sendReport(const ReportJob& job) {
     logs.classic=readTail("classic-stream.log",opennow::report::classicTail);
     logs.network=readTail("network.log",opennow::report::networkTail);
     const auto body=opennow::report::body(details,logs,secret);
-    const auto reply=body.empty()?opennow::report::Reply{0,{},"could not build the report"}:opennow::report::request("POST","/v1/reports",&body,nullptr);
+    const auto reply=body.empty()?opennow::report::Reply{0,{},"could not build the report"}:opennow::report::request("POST","/v1/reports",&body,nullptr,&reportStop);
     opennow::report::Entry entry;
     if(reply.status==201&&opennow::report::parseCode(reply.body.c_str(),entry.code,sizeof(entry.code))) {
         std::memcpy(entry.secret,secret,sizeof(entry.secret));
-        auto book=loadReports();book.add(entry);saveReports(book);
-        publishReport(ReportStage::sent,entry.code,nullptr);
+        auto book=loadReports();book.add(entry);
+        // Sent either way; unsaved, the console just can't follow it up later.
+        const bool saved=saveReports(book);
+        publishReport(ReportStage::sent,entry.code,saved?nullptr:"not saved on the console, so its status won\xE2\x80\x99t show here",job.failure);
         char note[64];std::snprintf(note,sizeof(note),"REPORT sent %s",entry.code);opennow_media_note(note);
     } else {
         char why[96];
         if(!reply.error.empty())std::snprintf(why,sizeof(why),"%.80s",reply.error.c_str());
         else if(reply.status==429)std::snprintf(why,sizeof(why),"too many reports from this network, try again in a minute");
         else std::snprintf(why,sizeof(why),"the report server answered %ld",reply.status);
-        publishReport(ReportStage::failed,nullptr,why);
+        publishReport(ReportStage::failed,nullptr,why,job.failure);
         char note[128];std::snprintf(note,sizeof(note),"REPORT not sent: %s",why);opennow_media_note(note);
     }
     opennow::secureErase(secret,sizeof(secret));opennow::secureErase(raw,sizeof(raw));
@@ -822,7 +837,8 @@ void checkReports() {
     for(unsigned i=0;i<book.count;++i) {
         auto entry=book.entries[i];
         char path[48];std::snprintf(path,sizeof(path),"/v1/reports/%s",entry.code);
-        const auto reply=opennow::report::request("GET",path,nullptr,entry.secret);
+        if(reportStop.load()){kept.add(entry);continue;}  // closing: keep the rest for next time
+        const auto reply=opennow::report::request("GET",path,nullptr,entry.secret,&reportStop);
         if(reply.status==404){changed=true;continue;}  // expired on the server (30 days)
         opennow::report::Status status;
         if(reply.status==200&&opennow::report::parseStatus(reply.body.c_str(),status)&&*status.updated&&std::strcmp(status.updated,entry.seen)) {
@@ -859,7 +875,7 @@ bool startReport(const ReportJob& job) noexcept {
     if(reportRunning.exchange(true))return false;
     if(reportThread){(void)scePthreadJoin(reportThread,nullptr);reportThread=nullptr;}
     reportJob=job;
-    if(job.task==ReportTask::send){firmwareVersion(reportJob.firmware,sizeof(reportJob.firmware));publishReport(ReportStage::sending,nullptr,nullptr);}
+    if(job.task==ReportTask::send){firmwareVersion(reportJob.firmware,sizeof(reportJob.firmware));publishReport(ReportStage::sending,nullptr,nullptr,job.failure);}
     void* attributes=nullptr;
     int result=scePthreadAttrInit(&attributes);
     if(result==0) {
@@ -869,7 +885,7 @@ bool startReport(const ReportJob& job) noexcept {
     }
     if(result!=0) {
         reportThread=nullptr;reportRunning.store(false);
-        if(job.task==ReportTask::send)publishReport(ReportStage::failed,nullptr,"could not start the report thread");
+        if(job.task==ReportTask::send)publishReport(ReportStage::failed,nullptr,"could not start the report thread",job.failure);
         return false;
     }
     return true;
@@ -877,7 +893,7 @@ bool startReport(const ReportJob& job) noexcept {
 #else
 const char* previewReportCode="OPN-7K2Q9M";
 bool startReport(const ReportJob& job) noexcept {
-    if(job.task==ReportTask::send)publishReport(ReportStage::sent,previewReportCode,nullptr);
+    if(job.task==ReportTask::send)publishReport(ReportStage::sent,previewReportCode,nullptr,job.failure);
     return true;
 }
 #endif
@@ -1772,15 +1788,20 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         speakerTest.stop();
 #endif
     const bool failureScreen=screen==Screen::launchFailed||screen==Screen::streamEnded||screen==Screen::cleanupFailed;
-    // A report belongs to the failure on screen: leaving it makes the next failure start fresh.
-    if(!failureScreen&&report.stage!=ReportStage::idle&&report.stage!=ReportStage::sending){publishReport(ReportStage::idle,nullptr,nullptr);report={};}
-    if(failureScreen&&!confirmClose&&(pressed&PS5_PAD_BUTTON_TRIANGLE)&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed)) {
+    // A report belongs to the failure it was sent from: each failure screen reached gets a new
+    // number, and a send that finishes after the player moved on leaves the new failure alone.
+    static unsigned failureGeneration=0;static bool onFailure=false;
+    if(failureScreen&&!onFailure)++failureGeneration;
+    onFailure=failureScreen;
+    if(report.failure!=failureGeneration)report=ReportState{};
+    report.failure=failureGeneration;report.busy=reportRunning.load();
+    if(failureScreen&&!confirmClose&&(pressed&PS5_PAD_BUTTON_TRIANGLE)&&!report.busy&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed)) {
         ReportJob job;
         job.kind=screen==Screen::streamEnded?opennow::report::Kind::streamEnded:screen==Screen::cleanupFailed?opennow::report::Kind::cleanupFailed:opennow::report::Kind::launchFailed;
         std::snprintf(job.message,sizeof(job.message),"%s",cv.message);
         std::snprintf(job.plan,sizeof(job.plan),"%s",opennow::ui::plan.tier);
-        job.settings=launch;
-        if(startReport(job)){pthread_mutex_lock(&viewMutex);report=publishedReport;pthread_mutex_unlock(&viewMutex);}
+        job.settings=launch;job.failure=failureGeneration;
+        if(startReport(job)){pthread_mutex_lock(&viewMutex);report=publishedReport;pthread_mutex_unlock(&viewMutex);report.busy=true;}
         pressed&=~PS5_PAD_BUTTON_TRIANGLE;
     }
     // Once per run, after sign-in: ask what became of the reports this console sent.
@@ -2113,11 +2134,14 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #endif
     const Section shownSection=screen==Screen::detail?detailSection:section;
     static char reportText[192];
-    const bool reportReady=report.stage==ReportStage::idle||report.stage==ReportStage::failed;
+    const bool reportReady=!report.busy&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed);
     switch(report.stage) {
     case ReportStage::idle: std::snprintf(reportText,sizeof(reportText),"Tell the OpenNOW developers what went wrong. No account needed.");break;
     case ReportStage::sending: std::snprintf(reportText,sizeof(reportText),"Sending the report\xE2\x80\xA6");break;
-    case ReportStage::sent: std::snprintf(reportText,sizeof(reportText),"Report %s sent. Thanks! The home screen will say when it\xE2\x80\x99s fixed.",report.code);break;
+    case ReportStage::sent:
+        if(*report.error)std::snprintf(reportText,sizeof(reportText),"Report %s sent. Thanks! It was %s.",report.code,report.error);
+        else std::snprintf(reportText,sizeof(reportText),"Report %s sent. Thanks! The home screen will say when it\xE2\x80\x99s fixed.",report.code);
+        break;
     case ReportStage::failed: std::snprintf(reportText,sizeof(reportText),"Report not sent: %s",report.error);break;
     }
     uiMotion.advance(now);
@@ -2318,7 +2342,7 @@ int main(int argc,char** argv) {
     } else if(name=="launch-failed"||name=="launch-failed-reported") {
         publishedCloud.state=CloudState::failed;publishedCloud.launchError=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"INTERNAL_ERROR_STATUS (statusCode 4, preview fixture)");
-        if(name=="launch-failed-reported")publishReport(ReportStage::sent,previewReportCode,nullptr);
+        if(name=="launch-failed-reported")publishReport(ReportStage::sent,previewReportCode,nullptr,1);
     }
     if(name=="library-report-notice")
         {publishedNoticeCount=1;std::snprintf(publishedNotices[0].text,sizeof(publishedNotices[0].text),"Report OPN-7K2Q9M: fixed in OpenNOW 0.4.6. The classic decoder now falls back to SDR on this firmware.");}
@@ -2392,6 +2416,7 @@ int main(int argc,char** argv) {
     cache.requestStop();
     tileCancel.store(true);
     if(tileThread)(void)scePthreadJoin(tileThread,nullptr);
+    reportStop.store(true);  // a status check or send in flight stops instead of holding the exit
     if(reportThread)(void)scePthreadJoin(reportThread,nullptr);
     if(artResult==0)(void)scePthreadJoin(artThread,nullptr);
     if(threadResult==0)(void)scePthreadJoin(thread,nullptr);

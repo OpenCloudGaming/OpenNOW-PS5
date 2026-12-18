@@ -59,9 +59,11 @@ std::string scrub(const std::string& t) {
                 const auto n=std::strlen(key);
                 std::size_t j=i+n;
                 if(!lowerEquals(t,i,key)||(j<t.size()&&word(t[j])))continue;
-                while(j<t.size()&&t[j]==' ')++j;
+                const bool quoted=j<t.size()&&(t[j]=='"'||t[j]=='\'');  // "Authorization": ... in JSON
+                if(quoted)++j;
+                while(j<t.size()&&(t[j]==' '||t[j]=='\t'))++j;
                 if(j>=t.size()||(t[j]!=':'&&t[j]!='='))continue;
-                out.append(t,i,n);out+=": [redacted]";
+                out.append(t,i,n+(quoted?1:0));out+=": [redacted]";
                 i=t.find('\n',j);if(i==std::string::npos)i=t.size();
                 done=true;break;
             }
@@ -237,10 +239,14 @@ std::size_t collect(char* bytes,std::size_t size,std::size_t count,void* ptr) no
     out.append(bytes,n);
     return n;
 }
+int progress(void* cancel,curl_off_t,curl_off_t,curl_off_t,curl_off_t) noexcept {
+    return cancel&&static_cast<const std::atomic_bool*>(cancel)->load()?1:0;
+}
 }
 
-Reply request(const char* method,const char* path,const std::string* payload,const char* secret) {
+Reply request(const char* method,const char* path,const std::string* payload,const char* secret,const std::atomic_bool* cancel) {
     Reply reply;
+    if(cancel&&cancel->load()){reply.error="cancelled";return reply;}
     if(!path||path[0]!='/'){reply.error="bad path";return reply;}
     char url[256];std::snprintf(url,sizeof(url),"%s%s",origin,path);
     CURL* easy=curl_easy_init();
@@ -262,6 +268,9 @@ Reply request(const char* method,const char* path,const std::string* payload,con
     curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(easy,CURLOPT_WRITEFUNCTION,&collect);
     curl_easy_setopt(easy,CURLOPT_WRITEDATA,&reply.body);
+    curl_easy_setopt(easy,CURLOPT_NOPROGRESS,0L);
+    curl_easy_setopt(easy,CURLOPT_XFERINFOFUNCTION,&progress);
+    curl_easy_setopt(easy,CURLOPT_XFERINFODATA,const_cast<std::atomic_bool*>(cancel));
     curl_easy_setopt(easy,CURLOPT_SSL_VERIFYPEER,1L);
     curl_easy_setopt(easy,CURLOPT_SSL_VERIFYHOST,2L);
 #ifdef OPENNOW_PS5

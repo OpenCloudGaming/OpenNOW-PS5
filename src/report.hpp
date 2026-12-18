@@ -4,6 +4,7 @@
 // code and a random secret, and later launches read the report's status back with that secret.
 // No account, no NVIDIA token, nothing but the fields below and the tails of the three logs.
 #include "stream/stream_settings.hpp"
+#include <atomic>
 #include <cstddef>
 #include <string>
 
@@ -60,5 +61,6 @@ std::string notice(const char* code,const Status&);
 
 // HTTPS to `origin` only (the console's CA bundle on PS5). Never NVIDIA headers or tokens.
 struct Reply { long status=0; std::string body; std::string error; };
-Reply request(const char* method,const char* path,const std::string* body,const char* secret);
+// cancel: when set (app closing), the transfer stops at the next progress callback.
+Reply request(const char* method,const char* path,const std::string* body,const char* secret,const std::atomic_bool* cancel=nullptr);
 }

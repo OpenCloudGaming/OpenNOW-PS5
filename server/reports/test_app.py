@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 
@@ -26,11 +27,13 @@ def body(**extra):
 
 
 class Server:
-    def __init__(self, handler):
+    def __init__(self, handler, default_headers=None):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.default_headers = default_headers or {}
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def request(self, method, path, payload=None, headers=None):
+        headers = {**self.default_headers, **(headers or {})}
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
         data = payload if isinstance(payload, (bytes, type(None))) else json.dumps(payload).encode()
         c.request(method, path, data, headers or {})
@@ -42,7 +45,8 @@ class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.public = Server(app.PublicHandler)
-        cls.admin = Server(app.AdminHandler)
+        cls.admin = Server(app.AdminHandler, {"X-TestVPS-SSO-User": "admin"})
+        cls.bare_admin = Server(app.AdminHandler)
 
     def post(self, value):
         return self.public.request("POST", "/v1/reports", value, {"Content-Type": "application/json"})
@@ -78,10 +82,22 @@ class ReportTests(unittest.TestCase):
         text = ("Authorization: GFNJWT abc.def\nurl https://x/y?token=1&a=2 why? ok\n"
                 "sessionId=8f2c1d3e-1111-2222-3333-444455556666\n" + "a1" * 20 + "\n"
                 "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl\n")
+        text += '{"Authorization":"Basic dXNlcjpwYXNz"} {\'cookie\' = sid=42}\n'
         out = app.scrub(text)
-        for leak in ("abc.def", "token=1", "8f2c1d3e", "a1" * 20, "eyJhbGci"):
+        for leak in ("abc.def", "token=1", "8f2c1d3e", "a1" * 20, "eyJhbGci", "dXNlcjpwYXNz", "sid=42"):
             self.assertNotIn(leak, out)
         self.assertIn("why? ok", out)
+        self.assertIn("CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60",
+                      app.scrub("CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60"))
+
+    def test_scrub_is_linear(self):
+        # Shapes that made backtracking patterns quadratic: a JWT prefix repeated with no dot,
+        # a long hex or base64 run glued to a word character, many query marks.
+        for text in ("eyJ" * 200000, "a" * 600000 + "G", "?" + "a" * 600000, "-" * 300000 + "a" * 300000,
+                     ("token=" * 100000)):
+            started = time.perf_counter()
+            app.scrub(text)
+            self.assertLess(time.perf_counter() - started, 2.0, text[:12])
 
     def test_admin_update_and_console_sees_it(self):
         code = json.loads(self.post(body())[1])["code"]
@@ -99,6 +115,10 @@ class ReportTests(unittest.TestCase):
         code = json.loads(self.post(body(note="<script>alert(1)</script>"))[1])["code"]
         raw = self.admin.request("GET", f"/r/{code}")[1]
         self.assertNotIn(b"<script>alert", raw)
+
+    def test_admin_needs_sso_header(self):
+        self.assertEqual(self.bare_admin.request("GET", "/")[0], 403)
+        self.assertEqual(self.bare_admin.request("POST", "/r/OPN-222222", f"csrf={app.CSRF}&status=fixed".encode())[0], 403)
 
     def test_purge(self):
         code = json.loads(self.post(body())[1])["code"]
