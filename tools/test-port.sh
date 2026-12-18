@@ -11,6 +11,9 @@ build/host-tests/gfn-persistence-test
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/gfn_async_test.cpp src/gfn.cpp build/host-tests/cJSON.o -pthread -o build/host-tests/gfn-async-test
 build/host-tests/gfn-async-test
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/http_test.cpp src/http.cpp -lcurl build/host-tests/app-paths.o -o build/host-tests/http-test
+${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -Isrc tests/report_test.cpp src/report.cpp build/host-tests/cJSON.o -lcurl -o build/host-tests/report-test
+build/host-tests/report-test
+python3 -I server/reports/test_app.py
 build/host-tests/http-test
 bash tools/test-app-storage.sh
 bash tools/test-forwarder.sh

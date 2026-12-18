@@ -1943,7 +1943,7 @@ void failure(Canvas& c, const Model& m) {
     if(*second)fitted(c,Face::semibold,16,148,y+70,second,930,muted);
     y+=ch+40;
     if(s==Screen::cleanupFailed) {
-        const Hint end{Glyph::options,"End session",Glyph::touchpad,"Hold"};
+        const Hint end{Glyph::options,"End session",Glyph::touchpad,"Hold",faceText}; // dark label: the button is white
         const float w=hintWidth(end)+48;
         c.roundRect(120,y,w,72,26,face);
         focusRing(c,m,0,120,y,w,72,26);
@@ -1953,6 +1953,13 @@ void failure(Canvas& c, const Model& m) {
         actionButton(c,{Glyph::cross,"Try again",true},120,y);
         focusRing(c,m,0,120,y,pw,72,26);
         actionButton(c,s==Screen::streamEnded?Button{Glyph::square,"Back to games"}:Button{Glyph::circle,"Back"},120+pw+14,y);
+    }
+    if(m.report&&*m.report) {
+        // Problem report: Triangle sends this failure (no account needed); the line then says how it went.
+        const float ry=y+72+44;
+        float rx=120;
+        if(m.reportReady)rx+=drawHint(c,{Glyph::triangle,"Send a report"},rx,ry)+22;
+        fitted(c,Face::semibold,17,rx,ry,m.report,1800-rx,m.reportReady?muted:face);
     }
     const Hint left[]={s==Screen::launchFailed?Hint{Glyph::circle,"Back"}:closeAppHint};
     hintRow(c,left,1,120);
@@ -2186,6 +2193,14 @@ void render(Canvas& c, const Model& m) noexcept {
     case Screen::keyboard: streamKeyboard(c,m);break;
     }
     c.resetClip();layer(c,1,0,0);
+    if(m.reportNotice&&*m.reportNotice&&(m.screen==Screen::grid||m.screen==Screen::catalogEmpty||m.screen==Screen::catalogError||m.screen==Screen::settings)) {
+        // A sent report changed status: one pill over the page title, until the launcher clears it.
+        const float h=60, nw=std::min(textWidth(Face::semibold,18,m.reportNotice)+84,1220.0f), nx=(1920-nw)/2, ny=36;
+        c.roundRect(nx,ny,nw,h,32,shell);
+        c.roundRectStroke(nx,ny,nw,h,32,1,face,seamAlpha);
+        dot(c,nx+32,ny+h/2,mint);
+        fitted(c,Face::semibold,18,nx+52,ny+h/2,m.reportNotice,nw-76,face);
+    }
     if(m.confirmClose){closeConfirm(c,m);c.resetClip();layer(c,1,0,0);}
 }
 }

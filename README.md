@@ -160,6 +160,8 @@ The app restores and renews the login automatically. Temporary network failures 
 
 Private diagnostics also live under `/download0/opennow` (`media.log`, and `classic-stream.log` for the classic streamer); an explicit local marker enables a short troubleshooting video capture. **Do not upload this directory, account files, or unredacted session logs in an issue.** Public source and release packages exclude credentials, personal configuration, console dumps, and captured gameplay.
 
+When a game doesn't start, the stream ends, or a cloud session can't be stopped, the failure screen offers **△ Send a report**. It sends only when you press it, and no account is needed. The report holds the OpenNOW version, firmware, plan, the stream settings of that launch, the error shown, and the newest lines of the three logs, with anything that looks like a credential cut out first. It never holds the account file or session file. The console shows a code (`OPN-XXXXXX`), and the home screen later says when that report is fixed. Reports are kept for 30 days. See [server/reports](server/reports/README.md).
+
 ## Build and test
 
 Clone the active repository:
