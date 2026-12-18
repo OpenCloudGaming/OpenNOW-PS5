@@ -728,7 +728,10 @@ constexpr unsigned reportNoticeCapacity=opennow::report::Book::capacity;
 ReportNotice publishedNotices[reportNoticeCapacity];  // viewMutex, oldest first
 unsigned publishedNoticeCount=0;                      // viewMutex
 std::atomic_bool reportRunning{false};
-std::atomic_bool reportStop{false};     // the app is closing: stop the report thread's requests
+std::atomic_bool reportStop{false};
+// Render thread: the last frame drawn showed the status pill. The pill's timer and its "seen"
+// record only run while this holds, so a pill hidden by a page opened the same frame stays unseen.
+bool reportNoticeOnScreen=false;     // the app is closing: stop the report thread's requests
 enum class ReportTask { send, check, acknowledge };
 struct ReportJob {
     ReportTask task=ReportTask::send;
@@ -1817,7 +1820,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if(*reportNotice) {
         const auto t=sceKernelGetProcessTime();
         const bool home=screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||screen==Screen::settings;
-        if(home&&!noticeShownAt)noticeShownAt=t;
+        // Counts only while the pill is drawn: leaving the page (detail, a launch, a stream) restarts it.
+        if(!home||!reportNoticeOnScreen)noticeShownAt=0;
+        else if(!noticeShownAt)noticeShownAt=t;
         if(noticeShownAt&&((pressed&&t-noticeShownAt>2000000)||t-noticeShownAt>20000000)) {
             pthread_mutex_lock(&viewMutex);
             if(publishedNoticeCount) {
@@ -2029,6 +2034,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     const bool overlayChanged=overlay&&(input||!previousOverlay||previousOverlayReady!=inputReady||statsChanged);
     [[maybe_unused]] const bool overlayClosed=previousOverlay&&!overlay;
     previousOverlay=overlay;previousOverlayReady=inputReady;
+    if(streaming)reportNoticeOnScreen=false;  // the game covers the launcher
     const opennow::ui::Overlay overlayModel{keyboard,launcher.active,launcher.speed,inputReady,network.server,stats,
         touchpadNotice?(touchpadSelect?"TOUCHPAD CLICK \xC2\xB7 SELECT":"TOUCHPAD CLICK \xC2\xB7 MOUSE"):nullptr,levels};
 #ifndef OPENNOW_HOST_PREVIEW
@@ -2145,6 +2151,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     case ReportStage::failed: std::snprintf(reportText,sizeof(reportText),"Report not sent: %s",report.error);break;
     }
     uiMotion.advance(now);
+    // The same pages tv_ui draws the pill on.
+    reportNoticeOnScreen=*reportNotice&&(screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||screen==Screen::settings);
     opennow::ui::render(c,{screen,shownSection,v,cv,lv,defaults,launch,choices,choiceCount,detailChoice,
         browserFor(shownSection).focus,searchInput,shownSearch,output,streaming,settingsPane,settingsContent,settingsRow,confirmSignOut,
         settings,artCache,++artFrame,keyboard,inputReady,draft,caps,acceptSettings(draft),adjusted,numberEdit,
