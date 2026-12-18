@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -109,17 +110,20 @@ class ReportTests(unittest.TestCase):
         status, raw = self.admin.request("GET", f"/r/{code}")
         self.assertEqual(status, 200)
         self.assertIn(b"CLASSIC-PROBE stream decoder", raw)
-        form = f"csrf={app.CSRF}&status=fixed&fixed_in=0.4.6&reply=Fixed%20in%200.4.6".encode()
-        self.assertEqual(self.admin.request("POST", f"/r/{code}", form)[0], 303)
-        self.assertEqual(self.admin.request("POST", f"/r/{code}", b"csrf=nope&status=open")[0], 400)
-        state = json.loads(self.public.request("GET", f"/v1/reports/{code}", headers={"Authorization": "Bearer " + SECRET})[1])
+        # Two saves in the same second (clock frozen): same `updated`, two revisions.
+        status_of = lambda: json.loads(self.public.request("GET", f"/v1/reports/{code}", headers={"Authorization": "Bearer " + SECRET})[1])
+        with mock.patch.object(app.time, "time", return_value=1797560000.25):
+            form = f"csrf={app.CSRF}&status=fixed&fixed_in=0.4.6&reply=Fixed%20in%200.4.6".encode()
+            self.assertEqual(self.admin.request("POST", f"/r/{code}", form)[0], 303)
+            state = status_of()
+            form = f"csrf={app.CSRF}&status=fixed&fixed_in=0.4.6&reply=Also%20in%200.4.7".encode()
+            self.assertEqual(self.admin.request("POST", f"/r/{code}", form)[0], 303)
+            again = status_of()
         self.assertEqual((state["status"], state["fixed_in"], state["reply"]), ("fixed", "0.4.6", "Fixed in 0.4.6"))
-        # Two saves in the same second still give two revisions.
-        form = f"csrf={app.CSRF}&status=fixed&fixed_in=0.4.6&reply=Also%20in%200.4.7".encode()
-        self.assertEqual(self.admin.request("POST", f"/r/{code}", form)[0], 303)
-        again = json.loads(self.public.request("GET", f"/v1/reports/{code}", headers={"Authorization": "Bearer " + SECRET})[1])
-        self.assertEqual(again["updated"] - state["updated"] <= 1, True)
+        self.assertEqual(again["reply"], "Also in 0.4.7")
+        self.assertEqual(again["updated"], state["updated"])
         self.assertEqual(again["revision"], state["revision"] + 1)
+        self.assertEqual(self.admin.request("POST", f"/r/{code}", b"csrf=nope&status=open")[0], 400)
         self.assertEqual(self.admin.request("GET", "/?status=fixed")[0], 200)
 
     def test_html_is_escaped(self):
