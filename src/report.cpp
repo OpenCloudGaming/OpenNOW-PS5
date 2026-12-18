@@ -163,11 +163,24 @@ bool parseStatus(const char* json,Status& status) noexcept {
     copyField(status.status,sizeof(status.status),cJSON_GetObjectItemCaseSensitive(root,"status"));
     copyField(status.fixedIn,sizeof(status.fixedIn),cJSON_GetObjectItemCaseSensitive(root,"fixed_in"));
     copyField(status.reply,sizeof(status.reply),cJSON_GetObjectItemCaseSensitive(root,"reply"));
+    const cJSON* updated=cJSON_GetObjectItemCaseSensitive(root,"updated");
+    if(cJSON_IsNumber(updated)&&updated->valuedouble>=0&&updated->valuedouble<1e11)
+        std::snprintf(status.updated,sizeof(status.updated),"%lld",static_cast<long long>(updated->valuedouble));
     cJSON_Delete(root);
     for(char* p=status.reply;*p;++p)if(static_cast<unsigned char>(*p)<32)*p=' ';
     static constexpr const char* known[]={"open","needinfo","fixed","wontfix"};
     for(const char* k:known)if(!std::strcmp(status.status,k))return true;
     status={};
+    return false;
+}
+
+bool worthShowing(const Status& s) noexcept {return std::strcmp(s.status,"open")!=0||*s.reply;}
+
+bool Book::markSeen(const char* code,const char* revision) noexcept {
+    for(unsigned i=0;i<count;++i)if(!std::strcmp(entries[i].code,code)) {
+        std::snprintf(entries[i].seen,sizeof(entries[i].seen),"%s",revision);
+        return true;
+    }
     return false;
 }
 

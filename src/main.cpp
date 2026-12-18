@@ -718,10 +718,19 @@ struct ReportState {
     bool operator==(const ReportState&) const=default;
 };
 ReportState publishedReport;            // viewMutex
-char publishedReportNotice[320]{};      // viewMutex
+// A sent report's new revision that has something to say. Shown one at a time on the home
+// screen; its revision is recorded in reports.bin only once the player has seen it, so a
+// notice the app closes over shows again next time.
+struct ReportNotice { char code[11]{}; char revision[12]{}; char text[320]{}; };
+constexpr unsigned reportNoticeCapacity=opennow::report::Book::capacity;
+ReportNotice publishedNotices[reportNoticeCapacity];  // viewMutex, oldest first
+unsigned publishedNoticeCount=0;                      // viewMutex
 std::atomic_bool reportRunning{false};
+enum class ReportTask { send, check, acknowledge };
 struct ReportJob {
-    bool check=false;
+    ReportTask task=ReportTask::send;
+    ReportNotice seen[reportNoticeCapacity]{};  // acknowledge: the revisions the player saw
+    unsigned seenCount=0;
     opennow::report::Kind kind=opennow::report::Kind::launchFailed;
     char message[256]{};
     char firmware[16]{};
@@ -803,29 +812,45 @@ void sendReport(const ReportJob& job) {
     }
     opennow::secureErase(secret,sizeof(secret));opennow::secureErase(raw,sizeof(raw));
 }
+// Every report whose revision moved since the player last saw it: a status, fixed-in version or
+// reply change queues a notice each; a revision with nothing to show is recorded at once.
 void checkReports() {
     auto book=loadReports();
     if(!book.count)return;
-    opennow::report::Book kept;bool changed=false;std::string latest;
+    opennow::report::Book kept;bool changed=false;
+    ReportNotice found[reportNoticeCapacity];unsigned foundCount=0;
     for(unsigned i=0;i<book.count;++i) {
         auto entry=book.entries[i];
         char path[48];std::snprintf(path,sizeof(path),"/v1/reports/%s",entry.code);
         const auto reply=opennow::report::request("GET",path,nullptr,entry.secret);
         if(reply.status==404){changed=true;continue;}  // expired on the server (30 days)
         opennow::report::Status status;
-        if(reply.status==200&&opennow::report::parseStatus(reply.body.c_str(),status)&&std::strcmp(status.status,entry.seen)) {
-            if(std::strcmp(status.status,"open"))latest=opennow::report::notice(entry.code,status);
-            std::snprintf(entry.seen,sizeof(entry.seen),"%s",status.status);changed=true;
+        if(reply.status==200&&opennow::report::parseStatus(reply.body.c_str(),status)&&*status.updated&&std::strcmp(status.updated,entry.seen)) {
+            if(opennow::report::worthShowing(status)&&foundCount<reportNoticeCapacity) {
+                auto& notice=found[foundCount++];
+                std::snprintf(notice.code,sizeof(notice.code),"%s",entry.code);
+                std::snprintf(notice.revision,sizeof(notice.revision),"%s",status.updated);
+                std::snprintf(notice.text,sizeof(notice.text),"%s",opennow::report::notice(entry.code,status).c_str());
+            } else {std::snprintf(entry.seen,sizeof(entry.seen),"%s",status.updated);changed=true;}
         }
         kept.add(entry);
     }
     if(changed)saveReports(kept);
-    if(!latest.empty()) {
-        pthread_mutex_lock(&viewMutex);std::snprintf(publishedReportNotice,sizeof(publishedReportNotice),"%s",latest.c_str());pthread_mutex_unlock(&viewMutex);
+    if(foundCount) {
+        pthread_mutex_lock(&viewMutex);
+        for(unsigned i=0;i<foundCount&&publishedNoticeCount<reportNoticeCapacity;++i)publishedNotices[publishedNoticeCount++]=found[i];
+        pthread_mutex_unlock(&viewMutex);
     }
 }
+void acknowledgeReports(const ReportJob& job) {
+    auto book=loadReports();
+    bool changed=false;
+    for(unsigned i=0;i<job.seenCount;++i)changed=book.markSeen(job.seen[i].code,job.seen[i].revision)||changed;
+    if(changed)saveReports(book);
+}
 void* reportWorker(void*) {
-    if(reportJob.check)checkReports();
+    if(reportJob.task==ReportTask::check)checkReports();
+    else if(reportJob.task==ReportTask::acknowledge)acknowledgeReports(reportJob);
     else sendReport(reportJob);
     reportRunning.store(false);
     return nullptr;
@@ -834,7 +859,7 @@ bool startReport(const ReportJob& job) noexcept {
     if(reportRunning.exchange(true))return false;
     if(reportThread){(void)scePthreadJoin(reportThread,nullptr);reportThread=nullptr;}
     reportJob=job;
-    if(!job.check){firmwareVersion(reportJob.firmware,sizeof(reportJob.firmware));publishReport(ReportStage::sending,nullptr,nullptr);}
+    if(job.task==ReportTask::send){firmwareVersion(reportJob.firmware,sizeof(reportJob.firmware));publishReport(ReportStage::sending,nullptr,nullptr);}
     void* attributes=nullptr;
     int result=scePthreadAttrInit(&attributes);
     if(result==0) {
@@ -844,7 +869,7 @@ bool startReport(const ReportJob& job) noexcept {
     }
     if(result!=0) {
         reportThread=nullptr;reportRunning.store(false);
-        if(!job.check)publishReport(ReportStage::failed,nullptr,"could not start the report thread");
+        if(job.task==ReportTask::send)publishReport(ReportStage::failed,nullptr,"could not start the report thread");
         return false;
     }
     return true;
@@ -852,7 +877,7 @@ bool startReport(const ReportJob& job) noexcept {
 #else
 const char* previewReportCode="OPN-7K2Q9M";
 bool startReport(const ReportJob& job) noexcept {
-    if(!job.check)publishReport(ReportStage::sent,previewReportCode,nullptr);
+    if(job.task==ReportTask::send)publishReport(ReportStage::sent,previewReportCode,nullptr);
     return true;
 }
 #endif
@@ -1571,8 +1596,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::memcpy(stats,publishedStats,sizeof(stats));std::memcpy(levels,publishedLevels,sizeof(levels));
     cancelledRegion=supersededRegion;
     rumbleNotice=publishedRumble;rumbleSession=publishedStreamGeneration;
-    static ReportState report;static char reportNotice[sizeof(publishedReportNotice)];
-    report=publishedReport;std::memcpy(reportNotice,publishedReportNotice,sizeof(reportNotice));
+    static ReportState report;static char reportNotice[sizeof(ReportNotice::text)];
+    report=publishedReport;std::snprintf(reportNotice,sizeof(reportNotice),"%s",publishedNoticeCount?publishedNotices[0].text:"");
     pthread_mutex_unlock(&viewMutex);
     if(v.state!=State::authenticated||streaming||sessionOwned)regionPending=false;
     if(regionPending&&(network.selectionRequest==regionSequence||cancelledRegion==regionSequence))regionPending=false;
@@ -1761,20 +1786,30 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     // Once per run, after sign-in: ask what became of the reports this console sent.
     static bool reportsChecked=false;
     if(!reportsChecked&&v.state==State::authenticated&&!streaming&&!sessionOwned&&!reportRunning.load()) {
-        ReportJob job;job.check=true;
+        ReportJob job;job.task=ReportTask::check;
         reportsChecked=startReport(job);
     }
-    // The status pill stays until a button is pressed (after a short moment) or 20 s go by.
+    // Each status pill stays until a button is pressed (after a short moment) or 20 s go by, then
+    // the next one shows. A pill the player saw is recorded in reports.bin by the report thread.
     static std::uint64_t noticeShownAt=0;
+    static ReportJob seenNotices;seenNotices.task=ReportTask::acknowledge;
     if(*reportNotice) {
         const auto t=sceKernelGetProcessTime();
         const bool home=screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||screen==Screen::settings;
         if(home&&!noticeShownAt)noticeShownAt=t;
         if(noticeShownAt&&((pressed&&t-noticeShownAt>2000000)||t-noticeShownAt>20000000)) {
-            pthread_mutex_lock(&viewMutex);publishedReportNotice[0]=0;pthread_mutex_unlock(&viewMutex);
-            reportNotice[0]=0;noticeShownAt=0;
+            pthread_mutex_lock(&viewMutex);
+            if(publishedNoticeCount) {
+                if(seenNotices.seenCount<reportNoticeCapacity)seenNotices.seen[seenNotices.seenCount++]=publishedNotices[0];
+                for(unsigned i=1;i<publishedNoticeCount;++i)publishedNotices[i-1]=publishedNotices[i];
+                --publishedNoticeCount;
+            }
+            std::snprintf(reportNotice,sizeof(reportNotice),"%s",publishedNoticeCount?publishedNotices[0].text:"");
+            pthread_mutex_unlock(&viewMutex);
+            noticeShownAt=0;
         }
     }
+    if(seenNotices.seenCount&&!reportRunning.load()&&startReport(seenNotices))seenNotices.seenCount=0;
     const bool topLevel=screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||
                         screen==Screen::catalogLoading||screen==Screen::settings;
     if(searchInput.open) {
@@ -2005,7 +2040,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::NetworkView previousNetwork;
     static opennow::Subscription previousPlan;
     static ReportState previousReport;
-    static char previousReportNotice[sizeof(publishedReportNotice)];
+    static char previousReportNotice[sizeof(ReportNotice::text)];
     static opennow::art::DiskStats previousDisk;
     static bool first=true,previousReady=false,previousKeyboard=false,previousAsk=true;
     static opennow::ui::Motion uiMotion;
@@ -2286,7 +2321,7 @@ int main(int argc,char** argv) {
         if(name=="launch-failed-reported")publishReport(ReportStage::sent,previewReportCode,nullptr);
     }
     if(name=="library-report-notice")
-        std::snprintf(publishedReportNotice,sizeof(publishedReportNotice),"Report OPN-7K2Q9M: fixed in OpenNOW 0.4.6. The classic decoder now falls back to SDR on this firmware.");
+        {publishedNoticeCount=1;std::snprintf(publishedNotices[0].text,sizeof(publishedNotices[0].text),"Report OPN-7K2Q9M: fixed in OpenNOW 0.4.6. The classic decoder now falls back to SDR on this firmware.");}
     browsers[0].revision=publishedLibrary.revision;browsers[1].revision=publishedCloud.revision;
     static opennow::art::Cache cache(previewFetch,nullptr,"build/preview-cache");
     artCache=&cache;

@@ -33,17 +33,25 @@ std::string scrub(const std::string& text);
 // The POST /v1/reports body; secret is 64 lowercase hex characters.
 std::string body(const Details&,const Logs&,const char* secret);
 bool parseCode(const char* json,char* code,std::size_t size) noexcept;
-struct Status { char status[12]{}; char fixedIn[17]{}; char reply[201]{}; };
+// updated: the server's revision of the report (seconds since 1970, as text); it changes when the
+// status, the fixed-in version or the reply changes.
+struct Status { char status[12]{}; char fixedIn[17]{}; char reply[201]{}; char updated[12]{}; };
 bool parseStatus(const char* json,Status&) noexcept;
+// A revision the console hasn't shown yet that has something to say: a status other than open,
+// or a reply. A new revision with neither is only recorded.
+bool worthShowing(const Status&) noexcept;
 bool validCode(const char* code) noexcept;
 
-// reports.bin: the reports this console sent, newest last, at most `capacity`.
+// reports.bin: the reports this console sent, newest last, at most `capacity`. seen: the last
+// revision (Status::updated) the player saw or that had nothing to show.
 struct Entry { char code[11]{}; char secret[65]{}; char seen[12]{}; };
 struct Book {
     static constexpr unsigned capacity=8;
     Entry entries[capacity]{};
     unsigned count=0;
     void add(const Entry&) noexcept;  // the oldest goes when full
+    // Records a shown revision; false when the code isn't in the book.
+    bool markSeen(const char* code,const char* revision) noexcept;
 };
 std::string serialize(const Book&);
 bool parseBook(const char* text,Book&) noexcept;

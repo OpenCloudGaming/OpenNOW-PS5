@@ -80,6 +80,12 @@ void replies() {
     assert(notice("OPN-74MKSG",s)=="Report OPN-74MKSG: fixed in OpenNOW 0.4.6. Thanks bye");
     assert(!parseStatus("{\"status\":\"weird\"}",s)&&!*s.status);
     assert(parseStatus("{\"status\":\"needinfo\"}",s)&&notice("OPN-74MKSG",s)=="Report OPN-74MKSG: more details needed.");
+    // The revision moves with any change; a reply on an open report is worth showing, a bare open one isn't.
+    assert(parseStatus("{\"status\":\"open\",\"reply\":\"\",\"updated\":1797560234}",s)&&!std::strcmp(s.updated,"1797560234"));
+    assert(!worthShowing(s));
+    assert(parseStatus("{\"status\":\"open\",\"reply\":\"Which firmware?\",\"updated\":1797560300}",s)&&worthShowing(s));
+    assert(notice("OPN-74MKSG",s)=="Report OPN-74MKSG: received. Which firmware?");
+    assert(parseStatus("{\"status\":\"fixed\",\"updated\":\"x\"}",s)&&!*s.updated&&worthShowing(s));
 }
 
 void books() {
@@ -93,6 +99,8 @@ void books() {
     Book back;
     assert(parseBook(serialize(book).c_str(),back)&&back.count==Book::capacity);
     assert(!std::strcmp(back.entries[7].code,"OPN-AAAAA9")&&!std::strcmp(back.entries[7].seen,"fixed")&&!*back.entries[0].seen);
+    assert(back.markSeen("OPN-AAAAA3","1797560234")&&!std::strcmp(back.entries[1].seen,"1797560234"));
+    assert(!back.markSeen("OPN-ZZZZZZ","1"));
     assert(parseBook("",back)&&back.count==0);
     assert(!parseBook("OPN-AAAAA1 short -\n",back));
     assert(!parseBook("garbage",back));
