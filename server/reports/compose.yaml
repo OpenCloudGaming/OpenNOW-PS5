@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Isolated: no host network, no Docker socket, no host paths but its own data folder,
+# read-only root, no capabilities. Both ports are bound to loopback; nginx exposes them.
+services:
+  reports:
+    build: .
+    image: opennow-reports:local
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 64
+    tmpfs: ["/tmp:size=16m"]
+    volumes: ["./data:/data"]
+    ports:
+      - "127.0.0.1:8710:8710"   # public API, via reports.testvps.xyz
+      - "127.0.0.1:8711:8711"   # admin, via reports-admin.testvps.xyz (tailnet + SSO)
+    logging: {driver: local, options: {max-size: "5m", max-file: "2"}}

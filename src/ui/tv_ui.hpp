@@ -130,6 +130,11 @@ struct Model {
     const AdView* ad=nullptr; // the queue ad, while one plays
     const char* speakerTest=""; // Settings > Display & audio > Speaker test status, empty when idle
     bool speakerTestActive=false; // the test is playing (Cross stops it); the status may also hold an error
+    // Failure screens: the problem report line under the buttons (Triangle sends one). reportReady: Triangle works now.
+    const char* report="";
+    bool reportReady=false;
+    // Home: what a sent report became (fixed in a version, a reply), shown once.
+    const char* reportNotice="";
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

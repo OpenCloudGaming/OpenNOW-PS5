@@ -35,7 +35,7 @@ OpenNOW PS5 lets you sign in to NVIDIA, browse the GeForce NOW catalog, and stre
 
 **[Open Cloud Gaming releases](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases)** is the download location for new versions. Development, issues, and pull requests now live in **[OpenCloudGaming/OpenNOW-PS5](https://github.com/OpenCloudGaming/OpenNOW-PS5)**.
 
-The latest release is **[0.4.5](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.5)**, with native content version `00.004.005`. It brings back 5.1 and 7.1 audio (experimental; Stereo stays the default) in Settings > Display & audio, now also in classic sessions, with a speaker test that plays each channel in turn. Download `OpenNOW-PS5-0.4.5.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
+The latest release is **[0.4.6](https://github.com/OpenCloudGaming/OpenNOW-PS5/releases/tag/0.4.6)**, with native content version `00.004.006`. When a launch fails, a stream ends or a session can't be stopped, the failure screen now offers **△ Send a report**: no account needed, and the home screen later says when your report is fixed or has a reply. Download `OpenNOW-PS5-0.4.6.zip` and `SHA256SUMS` from that release's Assets section. The manifest and the source archive are also there.
 
 Older releases, up to 0.1, are still available from the [previous repository](https://github.com/Portablelle/OpenNOW-PS5/releases). They come from a separate development history. They do **not** include this repository's newer signaling and sandbox-login fixes, and their controls and setup can differ. Follow the notes attached to the version you download. A matching PS5 content-version number does not mean that two packages contain the same code.
 
@@ -159,6 +159,8 @@ The account file has owner-only permissions but is **not encrypted**. Keep it pr
 The app restores and renews the login automatically. Temporary network failures retain the credentials and retry. NVIDIA can require sign-in again if credentials expire or are revoked. The UI shows whether the account is saved. **Settings → Account → Sign out** removes the saved login after confirmation; closing the app or stopping a game does not.
 
 Private diagnostics also live under `/download0/opennow` (`media.log`, and `classic-stream.log` for the classic streamer); an explicit local marker enables a short troubleshooting video capture. **Do not upload this directory, account files, or unredacted session logs in an issue.** Public source and release packages exclude credentials, personal configuration, console dumps, and captured gameplay.
+
+When a game doesn't start, the stream ends, or a cloud session can't be stopped, the failure screen offers **△ Send a report**. It sends only when you press it, and no account is needed. The report holds the OpenNOW version, firmware, plan, the stream settings of that launch, the error shown, and the newest lines of the three logs, with anything that looks like a credential cut out first. It never holds the account file or session file. The console shows a code (`OPN-XXXXXX`). Each time OpenNOW starts and you sign in, it checks the reports this console sent, and the home screen says when one is fixed or has a reply; to check again later, restart the app. Reports are kept for 30 days. See [server/reports](server/reports/README.md).
 
 ## Build and test
 
