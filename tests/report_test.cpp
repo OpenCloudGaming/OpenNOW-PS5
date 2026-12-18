@@ -22,6 +22,7 @@ void scrubbing() {
         "key " "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8 end\n"
         "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl done\n"
         "bearer=abcdef tail\n"
+        "id prefix.eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJl\n"
         "{\"Authorization\":\"Basic dXNlcjpwYXNz\"}\n"
         "CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60 frames=12 server=203.0.113.9:49005\n";
     const auto out=scrub(in);
@@ -82,11 +83,12 @@ void replies() {
     assert(!parseStatus("{\"status\":\"weird\"}",s)&&!*s.status);
     assert(parseStatus("{\"status\":\"needinfo\"}",s)&&notice("OPN-74MKSG",s)=="Report OPN-74MKSG: more details needed.");
     // The revision moves with any change; a reply on an open report is worth showing, a bare open one isn't.
-    assert(parseStatus("{\"status\":\"open\",\"reply\":\"\",\"updated\":1797560234}",s)&&!std::strcmp(s.updated,"1797560234"));
+    assert(parseStatus("{\"status\":\"open\",\"reply\":\"\",\"updated\":1797560234,\"revision\":3}",s)&&!std::strcmp(s.revision,"3"));
     assert(!worthShowing(s));
-    assert(parseStatus("{\"status\":\"open\",\"reply\":\"Which firmware?\",\"updated\":1797560300}",s)&&worthShowing(s));
+    assert(parseStatus("{\"status\":\"open\",\"reply\":\"Which firmware?\",\"revision\":4}",s)&&worthShowing(s));
     assert(notice("OPN-74MKSG",s)=="Report OPN-74MKSG: received. Which firmware?");
-    assert(parseStatus("{\"status\":\"fixed\",\"updated\":\"x\"}",s)&&!*s.updated&&worthShowing(s));
+    assert(parseStatus("{\"status\":\"fixed\",\"revision\":\"x\"}",s)&&!*s.revision&&worthShowing(s));
+    assert(parseStatus("{\"status\":\"fixed\",\"revision\":0}",s)&&!*s.revision);
 }
 
 void books() {

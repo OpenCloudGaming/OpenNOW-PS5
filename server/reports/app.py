@@ -62,12 +62,29 @@ BASE64URL = re.compile(r"[A-Za-z0-9_\-]+")
 HEX = re.compile(r"[0-9a-fA-F]+")
 
 
+def _jwt(parts: list[str]) -> list[str]:
+    """Replaces every JWT (eyJ header, then two dot-separated segments of 8+) inside a run's
+    dot-separated parts, wherever it starts. One find per part: linear in the run."""
+    out, i = [], 0
+    while i < len(parts):
+        start = parts[i].find("eyJ")
+        if (start >= 0 and i + 2 < len(parts) and len(parts[i]) - start >= 11 and len(parts[i + 1]) >= 8
+                and len(parts[i + 2]) >= 8 and BASE64URL.fullmatch(parts[i + 1]) and BASE64URL.fullmatch(parts[i + 2])):
+            out.append(parts[i][:start] + "[jwt]")
+            i += 3
+            continue
+        out.append(parts[i])
+        i += 1
+    return out
+
+
 def _token(match: re.Match) -> str:
     run = match.group(0)
-    if run.startswith("eyJ") and run.count(".") >= 2 and len(run) >= 24:
-        return "[jwt]"
     parts = []
-    for part in run.split("."):
+    for part in _jwt(run.split(".")):
+        if "[jwt]" in part:
+            parts.append(part)
+            continue
         if len(part) >= 40 and BASE64URL.fullmatch(part):
             parts.append("[blob]")
             continue
@@ -103,6 +120,10 @@ def db() -> sqlite3.Connection:
             reply TEXT NOT NULL DEFAULT '', app TEXT, firmware TEXT, loader TEXT, kind TEXT, engine TEXT,
             plan TEXT, message TEXT, note TEXT, settings TEXT, logs TEXT)""")
         _db.execute("CREATE INDEX IF NOT EXISTS reports_created ON reports(created)")
+        # revision: +1 on every admin save, so two saves in the same second still differ.
+        columns = {row[1] for row in _db.execute("PRAGMA table_info(reports)")}
+        if "revision" not in columns:
+            _db.execute("ALTER TABLE reports ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
     return _db
 
 
@@ -182,11 +203,11 @@ def status_for(code: str, secret: str) -> dict | None:
     if not CODE_RE.match(code) or not SECRET_RE.match(secret):
         return None
     with _db_lock:
-        row = db().execute("SELECT secret_hash, status, fixed_in, reply, updated FROM reports WHERE code=?",
+        row = db().execute("SELECT secret_hash, status, fixed_in, reply, updated, revision FROM reports WHERE code=?",
                            (code,)).fetchone()
     if not row or not hmac.compare_digest(row[0], hashlib.sha256(secret.encode()).hexdigest()):
         return None
-    return {"code": code, "status": row[1], "fixed_in": row[2], "reply": row[3], "updated": row[4]}
+    return {"code": code, "status": row[1], "fixed_in": row[2], "reply": row[3], "updated": row[4], "revision": row[5]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -359,7 +380,7 @@ class AdminHandler(Handler):
         fixed_in = re.sub(r"[^0-9A-Za-z.\-]", "", form.get("fixed_in", ""))[:16]
         reply = clean(form.get("reply", "").replace("\n", " "), 200)
         with _db_lock:
-            db().execute("UPDATE reports SET status=?, fixed_in=?, reply=?, updated=? WHERE code=?",
+            db().execute("UPDATE reports SET status=?, fixed_in=?, reply=?, updated=?, revision=revision+1 WHERE code=?",
                          (form["status"], fixed_in, reply, int(time.time()), match.group(1)))
         self.send_response(HTTPStatus.SEE_OTHER)
         self.send_header("Location", f"/r/{match.group(1)}")

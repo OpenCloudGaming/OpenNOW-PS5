@@ -87,6 +87,11 @@ class ReportTests(unittest.TestCase):
         for leak in ("abc.def", "token=1", "8f2c1d3e", "a1" * 20, "eyJhbGci", "dXNlcjpwYXNz", "sid=42"):
             self.assertNotIn(leak, out)
         self.assertIn("why? ok", out)
+        # A JWT inside a longer run (after "prefix." or "x_") is still cut.
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl"
+        for wrapped in ("prefix." + jwt, "x_" + jwt, "a.b." + jwt + ".tail"):
+            self.assertNotIn("eyJhbGci", app.scrub(wrapped), wrapped)
+        self.assertEqual(app.scrub("eyJ.short.x"), "eyJ.short.x")
         self.assertIn("CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60",
                       app.scrub("CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60"))
 
@@ -109,6 +114,12 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.admin.request("POST", f"/r/{code}", b"csrf=nope&status=open")[0], 400)
         state = json.loads(self.public.request("GET", f"/v1/reports/{code}", headers={"Authorization": "Bearer " + SECRET})[1])
         self.assertEqual((state["status"], state["fixed_in"], state["reply"]), ("fixed", "0.4.6", "Fixed in 0.4.6"))
+        # Two saves in the same second still give two revisions.
+        form = f"csrf={app.CSRF}&status=fixed&fixed_in=0.4.6&reply=Also%20in%200.4.7".encode()
+        self.assertEqual(self.admin.request("POST", f"/r/{code}", form)[0], 303)
+        again = json.loads(self.public.request("GET", f"/v1/reports/{code}", headers={"Authorization": "Bearer " + SECRET})[1])
+        self.assertEqual(again["updated"] - state["updated"] <= 1, True)
+        self.assertEqual(again["revision"], state["revision"] + 1)
         self.assertEqual(self.admin.request("GET", "/?status=fixed")[0], 200)
 
     def test_html_is_escaped(self):

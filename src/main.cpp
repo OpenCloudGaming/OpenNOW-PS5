@@ -844,13 +844,13 @@ void checkReports() {
         const auto reply=opennow::report::request("GET",path,nullptr,entry.secret,&reportStop);
         if(reply.status==404){changed=true;continue;}  // expired on the server (30 days)
         opennow::report::Status status;
-        if(reply.status==200&&opennow::report::parseStatus(reply.body.c_str(),status)&&*status.updated&&std::strcmp(status.updated,entry.seen)) {
+        if(reply.status==200&&opennow::report::parseStatus(reply.body.c_str(),status)&&*status.revision&&std::strcmp(status.revision,entry.seen)) {
             if(opennow::report::worthShowing(status)&&foundCount<reportNoticeCapacity) {
                 auto& notice=found[foundCount++];
                 std::snprintf(notice.code,sizeof(notice.code),"%s",entry.code);
-                std::snprintf(notice.revision,sizeof(notice.revision),"%s",status.updated);
+                std::snprintf(notice.revision,sizeof(notice.revision),"%s",status.revision);
                 std::snprintf(notice.text,sizeof(notice.text),"%s",opennow::report::notice(entry.code,status).c_str());
-            } else {std::snprintf(entry.seen,sizeof(entry.seen),"%s",status.updated);changed=true;}
+            } else {std::snprintf(entry.seen,sizeof(entry.seen),"%s",status.revision);changed=true;}
         }
         kept.add(entry);
     }

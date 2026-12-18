@@ -27,7 +27,7 @@ in `reports.bin`, and the server stores only that secret's SHA-256.
 | Request | Answer |
 | --- | --- |
 | `POST /v1/reports` JSON body (≤ 600 KiB), see `parse_report` in `app.py` | `201 {"code": "OPN-XXXXXX"}` |
-| `GET /v1/reports/<code>` with `Authorization: Bearer <secret>` | `200 {"status", "fixed_in", "reply", "updated"}`, else `404` |
+| `GET /v1/reports/<code>` with `Authorization: Bearer <secret>` | `200 {"status", "fixed_in", "reply", "updated", "revision"}` (revision goes up on every admin save), else `404` |
 
 nginx limits each address to 6 reports a minute and 30 status reads a minute.
 
