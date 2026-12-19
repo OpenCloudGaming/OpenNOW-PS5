@@ -89,7 +89,7 @@ bool Stream::start(const Session& s,const char* device) {
  if(!ws_->connect()){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
  peerInfo();std::snprintf(status_,sizeof(status_),"Waiting for NVIDIA stream offer");return true;
 }
-void Stream::fail(const char* reason){if(!failed_){if(pc_){const auto ice=peer_connection_get_state(pc_);if(ice==PEER_CONNECTION_NEW||ice==PEER_CONNECTION_CHECKING||ice==PEER_CONNECTION_CONNECTED)noteIce("at failure");}failed_=true;inputReady_=false;rumble_.reset();sessionTimer_.active=false;std::snprintf(status_,sizeof(status_),"%s",reason);}}
+void Stream::fail(const char* reason){if(!failed_){if(pc_&&answerSent_){const auto ice=peer_connection_get_state(pc_);if(ice==PEER_CONNECTION_NEW||ice==PEER_CONNECTION_CHECKING||ice==PEER_CONNECTION_CONNECTED)noteIce("at failure");}failed_=true;inputReady_=false;rumble_.reset();sessionTimer_.active=false;std::snprintf(status_,sizeof(status_),"%s",reason);}}
 void Stream::stop(){release();failed_=false;}
 void Stream::release() {
  capture_.close();
