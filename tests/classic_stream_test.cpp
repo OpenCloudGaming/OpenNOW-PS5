@@ -60,10 +60,16 @@ const char* freeSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId"
  "finalizedStreamingFeatures":{"bitDepth":0,"chromaFormat":0,"trueHdr":false},
  "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example.nvidiagrid.net:322"},
                    {"usage":17,"ip":"203.0.113.9","port":47999},{"usage":2,"ip":"203-0-113-9.seat.example","port":47998}]}})";
-bool useBareSeat=false,useFreeSeat=false;
+// The same grant naming HEVC: refused, since this PS5 decodes HEVC only as Main10.
+const char* namedSeat=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,
+ "monitorSettings":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60,"sdrHdrMode":0}],
+ "negotiatedStreamProfile":{"resolution":"1920x1080","fps":60,"codec":"H265","bitDepth":8},
+ "connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example.nvidiagrid.net:322"},
+                   {"usage":17,"ip":"203.0.113.9","port":47999},{"usage":2,"ip":"203-0-113-9.seat.example","port":47998}]}})";
+bool useBareSeat=false,useFreeSeat=false,useNamedSeat=false;
 std::vector<std::string> methods;
 Response cloud(void*,const char* method,const char*,const char*,const char*,const char*){
-    methods.emplace_back(method);const char* body=!std::strcmp(method,"DELETE")?"{}":useFreeSeat?freeSeat:useBareSeat?bareSeat:seat;return {200,const_cast<char*>(body),std::strlen(body),nullptr};
+    methods.emplace_back(method);const char* body=!std::strcmp(method,"DELETE")?"{}":useNamedSeat?namedSeat:useFreeSeat?freeSeat:useBareSeat?bareSeat:seat;return {200,const_cast<char*>(body),std::strlen(body),nullptr};
 }
 constexpr std::uint32_t peer=0xcb007109u; // 203.0.113.9
 constexpr std::uint32_t stunServer=0xc6336401u; // 198.51.100.1
@@ -406,6 +412,13 @@ int main() {
         useFreeSeat=true;const auto granted=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});useFreeSeat=false;
         assert(granted.released&&granted.bitDepth==8&&!granted.hdrAnnounced);
         assert(logged("CLASSIC-PROBE stream start 1920x1080@60 codec=H264 bitDepth=8")&&logged("CLASSIC-PROBE seat grants 8 bits: announcing H.264"));
+        notes.clear();
+        Channel named;named.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply};
+        Net unused;unused.channel=&named;Decoder never;
+        env.rtsp={&named,open,send,receive,close,ping};env.udp={&unused,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};env.sink={&never,sinkStart,sinkFrame,sinkStats,sinkStop};
+        useNamedSeat=true;const auto refused=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});useNamedSeat=false;
+        assert(refused.released&&refused.rtspSetup!=200&&!never.started&&!std::strcmp(refused.reason,"the seat granted 8-bit HEVC, which this PS5 cannot decode"));
+        assert(logged("CLASSIC-PROBE seat names 8-bit HEVC")&&!logged("CLASSIC-PROBE stream start"));
     }
     {   // Level 4: playable session until the user quits.
         notes.clear();methods.clear();
