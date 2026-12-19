@@ -125,6 +125,14 @@ static void acceptedProfileTests() {
   Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1,settingsFor(StreamProfile::native_hdr120));
   assert(client.view().state==CloudState::queued&&client.session().settings.mode==VideoMode::h264Hardware&&!client.session().settings.hdr());
   assert(client.session().settings.width==1920&&client.session().settings.height==1080&&client.session().settings.fps==60);
+  // Every later poll echoes the same HDR monitor while the session already holds H.264: it stays H.264 SDR.
+  const std::string seat=R"("sessionRequestData":{"sdrHdrMode":0,"clientRequestMonitorSettings":[{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"sdrHdrMode":1}]},"monitorSettings":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60,"sdrHdrMode":0}],"finalizedStreamingFeatures":{"bitDepth":0,"chromaFormat":0,"trueHdr":false}}})";
+  const std::string queued=R"({"requestStatus":{"statusCode":1},"session":{"status":1,)"+seat,ready=R"({"requestStatus":{"statusCode":1},"session":{"status":2,"signalingUrl":"wss://test.geforcenow.com/nvst/",)"+seat;
+  mock.poll=queued.c_str();client.tick("fixture-jwt","fixture-device",4);
+  assert(client.view().state==CloudState::queued&&client.session().settings.mode==VideoMode::h264Hardware&&!client.session().settings.hdr());
+  mock.poll=ready.c_str();client.tick("fixture-jwt","fixture-device",8);
+  assert(client.view().state==CloudState::ready&&client.session().settings.mode==VideoMode::h264Hardware&&!client.session().settings.hdr());
+  assert(client.session().settings.width==1920&&client.session().settings.height==1080&&client.session().settings.fps==60);
   assert(client.stop("fixture-jwt","fixture-device"));
   // A seat that names HEVC at 8 bits is still refused: this PS5 decodes HEVC only as Main10.
   Mock named;named.created=R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-id","status":1,"sdrHdrMode":0,"monitorSettings":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60}],"finalizedStreamingFeatures":{"codec":2,"bitDepth":0,"chromaFormat":0}}})";
