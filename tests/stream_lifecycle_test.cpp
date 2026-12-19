@@ -480,7 +480,7 @@ int main() {
     assert(candidates.front() == "a=candidate:100 1 UDP 2130706431 198.51.100.55 443 typ host");
     // Candidates are logged by transport and type only: never an address or a port.
     assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE local udp/host")!=diagnostics.end());
-    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote udp/host")!=diagnostics.end());
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote fallback udp/host")!=diagnostics.end());
     for(const auto& note:diagnostics)if(note.rfind("ICE ",0)==0)assert(note.find("198.51.100.55")==std::string::npos&&note.find("192.168.1.2")==std::string::npos&&note.find(" 443")==std::string::npos);
     stream.stop();
     clean();
