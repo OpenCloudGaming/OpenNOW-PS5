@@ -226,7 +226,10 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     config.width=static_cast<unsigned>(result.width>0?result.width:probe.width>0?probe.width:3840);
     config.height=static_cast<unsigned>(result.height>0?result.height:probe.height>0?probe.height:2160);
     config.fps=static_cast<unsigned>(result.fps>0?result.fps:probe.fps>0?probe.fps:120);
-    config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
+    // The ANNOUNCE picks the codec. A seat that grants 8 bits (the FREE plan's 1080p60 SDR for a 4K HDR
+    // request) gets H.264: this PS5 decodes HEVC only as Main10, and an 8-bit HEVC stream never shows a picture.
+    config.hevc=!probe.h264&&result.bitDepth!=8;config.bitDepth=config.hevc?10:8;
+    if(!probe.h264&&!config.hevc)note(env,"CLASSIC-PROBE seat grants 8 bits: announcing H.264 instead of HEVC");
     // HDR follows the request, as upstream's accepted mode (it reads the echoed client monitor): the
     // CloudMatch echo alone has not been reliable, the SPS the seat then sends decides.
     config.hdr=probe.hdr&&config.hevc&&config.bitDepth==10;result.hdrAnnounced=config.hdr;

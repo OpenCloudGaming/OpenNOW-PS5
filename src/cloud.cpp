@@ -215,6 +215,9 @@ const char* acceptedProfile(const cJSON* session,const Session& baseline,bool al
     for(const auto* source:{request,monitor,finalized,session})if(const auto* value=obj(source,"sdrHdrMode")){if(!integer(value,hdr)||(hdr!=0&&hdr!=1))return "Cloud service returned an invalid accepted HDR mode";hdrReported=true;}
     for(const auto* source:{finalized,normalized})if(const auto* value=obj(source,"enableHdr")){if(!cJSON_IsBool(value))return "Cloud service returned an invalid accepted HDR mode";hdr=cJSON_IsTrue(value)?1:0;hdrReported=true;}
     if(!allowMissing&&!hdrReported)return "Existing session is missing its accepted HDR mode";
+    // A seat that grants 8 bits without naming a codec (the FREE plan's 1080p60 SDR for a 4K HDR
+    // request) takes H.264: the codec is the client's choice, and this PS5 decodes HEVC only as Main10.
+    if(codec==2&&depth==8&&!obj(finalized,"codec")&&!obj(normalized,"codec")){codec=1;hdr=0;}
     if((codec!=1&&codec!=2)||chroma!=0||(codec==1&&(depth!=8||hdr))||(codec==2&&depth!=10))return "Cloud service accepted an unsupported video profile";
     profile.mode=codec==2?(hdr?VideoMode::hevcMain10HdrHardware:VideoMode::hevcMain10SdrHardware):(baseline.settings.hardware()?VideoMode::h264Hardware:VideoMode::h264Software);
     int value;
