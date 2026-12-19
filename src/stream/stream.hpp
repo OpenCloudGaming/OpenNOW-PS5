@@ -41,7 +41,7 @@ private:
  bool sendInput(const wire::Bytes&,bool partial=false,bool meaningful=true);bool releaseKey(std::uint64_t now);
  std::uint64_t inputTime(std::uint64_t now) const {return now>=handshakeAt_?now-handshakeAt_:0;}
  void openChannels();void updateInputReady();
- void remoteCandidate(std::string);void checkVideoProgress(std::uint64_t now);
+ void remoteCandidate(std::string,bool replay=false);void noteRemoteCandidate(const char* source,const std::string& candidate);void checkVideoProgress(std::uint64_t now);
  void message(const std::string&);void payload(cJSON*);void send(cJSON*);
  void sendCandidates();
  void recoverVideoLoss();

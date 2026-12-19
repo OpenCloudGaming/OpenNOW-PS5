@@ -422,9 +422,23 @@ int main() {
     queuePayload("candidate", "candidate:1 1 udp 2122260223 10.0.0.5 47998 typ host");
     stream.tick(1000002);
     assert(candidates.back() == "a=candidate:1 1 udp 2122260223 198.51.100.55 443 typ host");
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote offer udp/host")!=diagnostics.end());
+    // A malformed candidate (no transport, the address where it would be) is logged as "?", never echoed.
+    diagnostics.clear();queuePayload("candidate", "candidate:1 1 203.0.113.77 443 typ host");stream.tick(1000003);
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote ?")!=diagnostics.end());
+    for(const auto& note:diagnostics)assert(note.find("203.0.113.77")==std::string::npos);
     stream.stop();
     assert(!stream.failed());
     clean();
+    {   // A candidate that arrives before the answer is queued, then applied: logged and counted once.
+        assert(stream.start(launch, "test"));diagnostics.clear();
+        queuePayload("candidate", "candidate:7 1 udp 2122260223 203.0.113.10 47998 typ srflx");stream.tick(1000000);
+        assert(candidates.empty());
+        queuePayload("sdp", answer);stream.tick(1000001);
+        assert(candidates.size() == 1 && std::count(diagnostics.begin(),diagnostics.end(),std::string("ICE remote udp/srflx")) == 1);
+        stream.stop();
+        clean();
+    }
 
     for (bool audioBundle : {false, true}) {
         std::strcpy(launch.signaling, "wss://signaling.example/nvst/sign_in?discard=1");

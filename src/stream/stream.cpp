@@ -27,15 +27,21 @@ void mediaSdp(const char* stage,const std::string& s){
   start=end+1;
  }
 }
-// "udp/host", "tcp/srflx"...: a candidate's transport and type for media.log, never its address.
-std::string candidateKind(const std::string& line){
+// "udp/host", "tcp/srflx"...: a candidate's transport and type for media.log. Only known values are
+// written, as fixed labels; anything else (a malformed line can put an address there) is "?".
+const char* candidateKind(const std::string& line){
+ static const char* const kinds[]={"udp/host","udp/srflx","udp/prflx","udp/relay","tcp/host","tcp/srflx","tcp/prflx","tcp/relay"};
  char transport[8]{},type[8]{};
- const auto colon=line.find(':');if(colon==std::string::npos)return "?";
- const auto typ=line.find(" typ ");if(typ==std::string::npos)return "?";
+ const auto colon=line.find(':'),typ=line.find(" typ ");
+ if(colon==std::string::npos||typ==std::string::npos)return "?";
  if(std::sscanf(line.c_str()+colon+1,"%*s %*s %7s",transport)!=1||std::sscanf(line.c_str()+typ+5,"%7s",type)!=1)return "?";
  for(char* c=transport;*c;++c)*c=static_cast<char>(*c>='A'&&*c<='Z'?*c+32:*c);
- return std::string(transport)+"/"+type;
+ const bool udp=!std::strcmp(transport,"udp"),tcp=!std::strcmp(transport,"tcp");
+ for(unsigned i=0;i<4;++i)if(!std::strcmp(type,kinds[i]+4))return udp?kinds[i]:tcp?kinds[i+4]:"?";
+ return "?";
 }
+// Candidate lines per side and stream in media.log: the file's general budget is shared by the whole run.
+constexpr unsigned candidateNotes=8;
 const cJSON* get(const cJSON* j,const char* k){return cJSON_GetObjectItemCaseSensitive(j,k);}
 const char* text(const cJSON* j,const char* k){auto* p=get(j,k);return cJSON_IsString(p)?p->valuestring:"";}
 bool integer(const cJSON* value){return cJSON_IsNumber(value)&&value->valueint>=0&&value->valuedouble==value->valueint;}
@@ -110,12 +116,12 @@ void Stream::sendCandidates(){
  for(const auto& line:candidates_){auto* c=cJSON_CreateObject();cJSON_AddStringToObject(c,"candidate",line.c_str());cJSON_AddStringToObject(c,"sdpMid",candidateMid_.c_str());cJSON_AddNumberToObject(c,"sdpMLineIndex",candidateMLine_);payload(c);cJSON_Delete(c);}
  candidates_.clear();
 }
-void Stream::remoteCandidate(std::string candidate){
+void Stream::remoteCandidate(std::string candidate,bool replay){
  if(failed_||!pc_)return;
  if(candidate.empty()||candidate.size()>4096){fail("Invalid remote ICE candidate");return;}
  candidate=sdp::RewriteGfnMediaCandidate(candidate,session_.mediaIp,session_.mediaPort,session_.signaling);
  if(candidate.rfind("a=",0))candidate="a="+candidate;
- if(remoteCandidateCount_<64){++remoteCandidateCount_;opennow_media_note(("ICE remote "+candidateKind(candidate)).c_str());}
+ if(!replay)noteRemoteCandidate("ICE remote ",candidate);
  if(!answerSent_){
   if(remoteCandidates_.size()==64){fail("Too many queued ICE candidates");return;}
   remoteCandidates_.push_back(std::move(candidate));return;
@@ -151,7 +157,9 @@ void Stream::message(const std::string& message) {
    if(offer.size()<60000&&!offer.empty()){
     const auto audioFormat=audio::selectFormat(offer,std::min(session_.audioChannels,media_.audioCapacity()));
     if(!audio::validFormat(audioFormat)){fail("Server did not offer supported audio");}else{
-    mediaSdp("OFFER",offer);peer_connection_set_remote_description(pc_,offer.c_str(),SDP_TYPE_OFFER);
+    mediaSdp("OFFER",offer);
+    for(std::size_t pos=0;pos<offer.size();){auto end=offer.find('\n',pos);if(end==std::string::npos)end=offer.size();if(!offer.compare(pos,12,"a=candidate:"))noteRemoteCandidate("ICE remote offer ",offer.substr(pos,end-pos));pos=end+1;}
+    peer_connection_set_remote_description(pc_,offer.c_str(),SDP_TYPE_OFFER);
     const bool audioReady=peer_connection_set_audio_payload_types(pc_,audioFormat.payload,audioFormat.redPayload)==0&&media_.configureAudio(audioFormat);
     const char* raw=audioReady?peer_connection_create_answer(pc_):nullptr;
     if(!audioReady){fail("Could not configure offered audio");}
@@ -163,8 +171,8 @@ void Stream::message(const std::string& message) {
      int section=-1;
      for(std::size_t pos=0;pos<answer.size();){auto end=answer.find("\r\n",pos);if(end==std::string::npos)end=answer.size();const auto line=answer.substr(pos,end-pos);if(line.rfind("m=",0)==0)++section;if(line=="a=mid:"+candidateMid_){candidateMLine_=section;break;}pos=end+2;}
      sendCandidates();
-     for(auto& candidate:remoteCandidates_)remoteCandidate(std::move(candidate));remoteCandidates_.clear();
-     int pairs=0;if(!failed_&&peer_connection_get_ice_candidate_pair_stats(pc_,&pairs,nullptr,nullptr,nullptr,nullptr)==0&&pairs==0){auto manual=sdp::BuildManualMediaCandidate(session_.signaling,session_.mediaIp,session_.mediaPort,100);if(!manual.empty()&&peer_connection_add_ice_candidate(pc_,manual.data())<0)fail("Could not add fallback ICE candidate");}
+     for(auto& candidate:remoteCandidates_)remoteCandidate(std::move(candidate),true);remoteCandidates_.clear();
+     int pairs=0;if(!failed_&&peer_connection_get_ice_candidate_pair_stats(pc_,&pairs,nullptr,nullptr,nullptr,nullptr)==0&&pairs==0){auto manual=sdp::BuildManualMediaCandidate(session_.signaling,session_.mediaIp,session_.mediaPort,100);if(!manual.empty()){noteRemoteCandidate("ICE remote fallback ",manual);if(peer_connection_add_ice_candidate(pc_,manual.data())<0)fail("Could not add fallback ICE candidate");}}
      if(!failed_)std::snprintf(status_,sizeof(status_),"Negotiating secure media connection");
     }}else{fail(entropyFailed?"Secure entropy failed":"Unable to create WebRTC answer");}
     }
@@ -173,7 +181,10 @@ void Stream::message(const std::string& message) {
   cJSON_Delete(data);
  }}cJSON_Delete(root);
 }
-void Stream::ice(char* s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_||self.failed_)return;std::string lines=s?s:"";std::size_t pos=0;while(pos<lines.size()){auto end=lines.find('\n',pos);if(end==std::string::npos)end=lines.size();auto line=lines.substr(pos,end-pos);if(line.size()&&line.back()=='\r')line.pop_back();if(line.rfind("a=candidate:",0)==0){if(self.candidates_.size()==16||line.size()>4096){self.fail("Local ICE candidate exceeds limits");return;}self.candidates_.push_back(line.substr(2));++self.localCandidates_;opennow_media_note(("ICE local "+candidateKind(line)).c_str());}pos=end+1;}}
+void Stream::ice(char* s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_||self.failed_)return;std::string lines=s?s:"";std::size_t pos=0;while(pos<lines.size()){auto end=lines.find('\n',pos);if(end==std::string::npos)end=lines.size();auto line=lines.substr(pos,end-pos);if(line.size()&&line.back()=='\r')line.pop_back();if(line.rfind("a=candidate:",0)==0){if(self.candidates_.size()==16||line.size()>4096){self.fail("Local ICE candidate exceeds limits");return;}self.candidates_.push_back(line.substr(2));if(++self.localCandidates_<=candidateNotes)opennow_media_note((std::string("ICE local ")+candidateKind(line)).c_str());}pos=end+1;}}
+void Stream::noteRemoteCandidate(const char* source,const std::string& candidate){
+ if(++remoteCandidateCount_<=candidateNotes)opennow_media_note((std::string(source)+candidateKind(candidate)).c_str());
+}
 void Stream::noteIce(const char* event){
  if(!pc_)return;int total=0,frozen=0,progress=0,succeeded=0,failed=0;peer_connection_get_ice_candidate_pair_stats(pc_,&total,&frozen,&progress,&succeeded,&failed);
  const auto now=sceKernelGetProcessTime();char note[224];
