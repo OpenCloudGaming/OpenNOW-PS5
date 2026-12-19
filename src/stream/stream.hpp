@@ -37,7 +37,7 @@ public:
  const ServerTermination& serverTermination() const {return serverTermination_;}
  bool takeRumble(Rumble&);
 private:
- void fail(const char*);void release();
+ void fail(const char*);void release();void noteIce(const char* event);
  bool sendInput(const wire::Bytes&,bool partial=false,bool meaningful=true);bool releaseKey(std::uint64_t now);
  std::uint64_t inputTime(std::uint64_t now) const {return now>=handshakeAt_?now-handshakeAt_:0;}
  void openChannels();void updateInputReady();
@@ -53,7 +53,7 @@ private:
  Media& media_;PeerConnection* pc_=nullptr;WebSocketClient* ws_=nullptr;
  StreamSettings settings_{};Session session_{};char status_[192]{};std::string name_;int peerId_=0,remoteId_=1,ack_=0,protocol_=2;
  bool failed_=false,runtimeReady_=false,answerSent_=false,inputReady_=false;std::vector<std::string> candidates_,remoteCandidates_;
- std::string candidateMid_;int candidateMLine_=0;
+ std::string candidateMid_;int candidateMLine_=0;unsigned localCandidates_=0,remoteCandidateCount_=0;
  std::uint64_t nextHeartbeat_=0,started_=0,lastInput_=0,nextChannelAttempt_=0;
  unsigned channelRequests_=0;
  bool handshakeReceived_=false;

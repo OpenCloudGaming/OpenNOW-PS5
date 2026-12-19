@@ -27,6 +27,15 @@ void mediaSdp(const char* stage,const std::string& s){
   start=end+1;
  }
 }
+// "udp/host", "tcp/srflx"...: a candidate's transport and type for media.log, never its address.
+std::string candidateKind(const std::string& line){
+ char transport[8]{},type[8]{};
+ const auto colon=line.find(':');if(colon==std::string::npos)return "?";
+ const auto typ=line.find(" typ ");if(typ==std::string::npos)return "?";
+ if(std::sscanf(line.c_str()+colon+1,"%*s %*s %7s",transport)!=1||std::sscanf(line.c_str()+typ+5,"%7s",type)!=1)return "?";
+ for(char* c=transport;*c;++c)*c=static_cast<char>(*c>='A'&&*c<='Z'?*c+32:*c);
+ return std::string(transport)+"/"+type;
+}
 const cJSON* get(const cJSON* j,const char* k){return cJSON_GetObjectItemCaseSensitive(j,k);}
 const char* text(const cJSON* j,const char* k){auto* p=get(j,k);return cJSON_IsString(p)?p->valuestring:"";}
 bool integer(const cJSON* value){return cJSON_IsNumber(value)&&value->valueint>=0&&value->valuedouble==value->valueint;}
@@ -46,7 +55,7 @@ constexpr ModifierKey modifierKeys[]={{modifierShift,0xa0,0x2a},{modifierCtrl,0x
 bool Stream::start(const Session& s,const char* device) {
  if(validateSettings(s.settings)!=SettingsError::none){stop();fail("Invalid stream settings");return false;}
  if((s.audioChannels!=2&&s.audioChannels!=6&&s.audioChannels!=8)||audio::requestedChannels(s.settings.audio_mode,s.audioChannels)!=s.audioChannels){stop();fail("Invalid audio channel request");return false;}
- stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;physicalHeld_=0;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;
+ stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;physicalHeld_=0;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;localCandidates_=remoteCandidateCount_=0;
  qos_={};nextQos_=0;protocol_=2;channelRequests_=0;nextChannelAttempt_=0;handshakeReceived_=false;handshakeAt_=0;
  decodedFrames_=presentedFrames_=0;lastDecodedAt_=recoveryRequestedAt_=0;videoSeen_=false;sessionTimer_={};serverTermination_={};rumble_.reset();
  capture_.arm(OPENNOW_STORAGE_ROOT,settings_.codec()==VideoCodec::hevc,sceKernelGetProcessTime());
@@ -80,7 +89,7 @@ bool Stream::start(const Session& s,const char* device) {
  if(!ws_->connect()){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
  peerInfo();std::snprintf(status_,sizeof(status_),"Waiting for NVIDIA stream offer");return true;
 }
-void Stream::fail(const char* reason){if(!failed_){failed_=true;inputReady_=false;rumble_.reset();sessionTimer_.active=false;std::snprintf(status_,sizeof(status_),"%s",reason);}}
+void Stream::fail(const char* reason){if(!failed_){if(pc_){const auto ice=peer_connection_get_state(pc_);if(ice==PEER_CONNECTION_NEW||ice==PEER_CONNECTION_CHECKING||ice==PEER_CONNECTION_CONNECTED)noteIce("at failure");}failed_=true;inputReady_=false;rumble_.reset();sessionTimer_.active=false;std::snprintf(status_,sizeof(status_),"%s",reason);}}
 void Stream::stop(){release();failed_=false;}
 void Stream::release() {
  capture_.close();
@@ -106,6 +115,7 @@ void Stream::remoteCandidate(std::string candidate){
  if(candidate.empty()||candidate.size()>4096){fail("Invalid remote ICE candidate");return;}
  candidate=sdp::RewriteGfnMediaCandidate(candidate,session_.mediaIp,session_.mediaPort,session_.signaling);
  if(candidate.rfind("a=",0))candidate="a="+candidate;
+ if(remoteCandidateCount_<64){++remoteCandidateCount_;opennow_media_note(("ICE remote "+candidateKind(candidate)).c_str());}
  if(!answerSent_){
   if(remoteCandidates_.size()==64){fail("Too many queued ICE candidates");return;}
   remoteCandidates_.push_back(std::move(candidate));return;
@@ -163,8 +173,16 @@ void Stream::message(const std::string& message) {
   cJSON_Delete(data);
  }}cJSON_Delete(root);
 }
-void Stream::ice(char* s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_||self.failed_)return;std::string lines=s?s:"";std::size_t pos=0;while(pos<lines.size()){auto end=lines.find('\n',pos);if(end==std::string::npos)end=lines.size();auto line=lines.substr(pos,end-pos);if(line.size()&&line.back()=='\r')line.pop_back();if(line.rfind("a=candidate:",0)==0){if(self.candidates_.size()==16||line.size()>4096){self.fail("Local ICE candidate exceeds limits");return;}self.candidates_.push_back(line.substr(2));}pos=end+1;}}
-void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(self.failed_||!self.pc_)return;const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);if(s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED)self.fail(status.c_str());else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
+void Stream::ice(char* s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_||self.failed_)return;std::string lines=s?s:"";std::size_t pos=0;while(pos<lines.size()){auto end=lines.find('\n',pos);if(end==std::string::npos)end=lines.size();auto line=lines.substr(pos,end-pos);if(line.size()&&line.back()=='\r')line.pop_back();if(line.rfind("a=candidate:",0)==0){if(self.candidates_.size()==16||line.size()>4096){self.fail("Local ICE candidate exceeds limits");return;}self.candidates_.push_back(line.substr(2));++self.localCandidates_;opennow_media_note(("ICE local "+candidateKind(line)).c_str());}pos=end+1;}}
+void Stream::noteIce(const char* event){
+ if(!pc_)return;int total=0,frozen=0,progress=0,succeeded=0,failed=0;peer_connection_get_ice_candidate_pair_stats(pc_,&total,&frozen,&progress,&succeeded,&failed);
+ const auto now=sceKernelGetProcessTime();char note[224];
+ std::snprintf(note,sizeof(note),"ICE %s t=%llums pairs=%d frozen=%d checking=%d succeeded=%d failed=%d local=%u remote=%u answer=%d signaling=%d rtt=%dms",
+  event,static_cast<unsigned long long>(started_&&now>started_?(now-started_)/1000:0),total,frozen,progress,succeeded,failed,localCandidates_,remoteCandidateCount_,answerSent_?1:0,ws_&&ws_->is_connected()?1:0,peer_connection_get_rtt_ms(pc_));
+ opennow_media_note(note);
+}
+void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(self.failed_||!self.pc_)return;const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);
+ self.noteIce((std::string("state=")+peer_connection_state_to_string(s)).c_str());if(s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED)self.fail(status.c_str());else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
 void Stream::recoverVideoLoss(){
  PeerVideoRtpStats stats{};peer_connection_get_video_rtp_stats(pc_,&stats);
  if(stats.access_units_dropped!=lastVideoLoss_){lastVideoLoss_=stats.access_units_dropped;media_.requireKeyframe();}
