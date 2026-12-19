@@ -186,21 +186,23 @@ void capture(const cJSON* session,Result& result) {
     }
     if(std::string endpoint;rtsp::endpoint(session,endpoint))std::snprintf(result.rtsps,sizeof(result.rtsps),"%s",endpoint.c_str());
     if(const auto* m=cJSON_GetArrayItem(obj(session,"monitorSettings"),0)){result.width=field(m,"widthInPixels",0);result.height=field(m,"heightInPixels",0);result.fps=field(m,"framesPerSecond",0);result.hdr=field(m,"sdrHdrMode");}
-    bool profileCodec=false; // this poll's profile names the codec: it wins over the finalized one
+    bool profileCodec=false,profileDepth=false; // this poll's profile names them: they win over the finalized ones
     if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
         if(const char* resolution=str(p,"resolution");*resolution){int w=0,h=0;if(std::sscanf(resolution,"%dx%d",&w,&h)==2){result.width=w;result.height=h;}}
         if(field(p,"width")>0)result.width=field(p,"width");
         if(field(p,"height")>0)result.height=field(p,"height");
         if(field(p,"fps")>0)result.fps=field(p,"fps");
         if(*str(p,"codec")){std::snprintf(result.codec,sizeof(result.codec),"%s",str(p,"codec"));profileCodec=true;}
+        profileDepth=true;
         if(field(p,"bitDepth")>=0)result.bitDepth=field(p,"bitDepth");
         else if(!std::strcmp(str(p,"colorQuality"),"10bit_420"))result.bitDepth=10;
         else if(!std::strcmp(str(p,"colorQuality"),"8bit_420"))result.bitDepth=8;
+        else profileDepth=false;
         if(field(p,"enableHdr")>=0)result.hdr=field(p,"enableHdr");
     }
     if(const int hdr=seatHdr(session);hdr>=0)result.hdr=hdr;
     if(const auto* f=obj(session,"finalizedStreamingFeatures")) {
-        if(result.bitDepth<0){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
+        if(!profileDepth){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
         // Each poll's own value, so a later grant is never read through an earlier poll's codec.
         if(!profileCodec){const int wire=field(f,"codec");if(wire==1||wire==2)std::snprintf(result.codec,sizeof(result.codec),"%s",wire==2?"H265":"H264");}
     }
