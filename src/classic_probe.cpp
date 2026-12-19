@@ -186,19 +186,26 @@ void capture(const cJSON* session,Result& result) {
     }
     if(std::string endpoint;rtsp::endpoint(session,endpoint))std::snprintf(result.rtsps,sizeof(result.rtsps),"%s",endpoint.c_str());
     if(const auto* m=cJSON_GetArrayItem(obj(session,"monitorSettings"),0)){result.width=field(m,"widthInPixels",0);result.height=field(m,"heightInPixels",0);result.fps=field(m,"framesPerSecond",0);result.hdr=field(m,"sdrHdrMode");}
+    bool profileCodec=false,profileDepth=false; // this poll's profile names them: they win over the finalized ones
     if(const auto* p=obj(session,"negotiatedStreamProfile");cJSON_IsObject(p)) {
         if(const char* resolution=str(p,"resolution");*resolution){int w=0,h=0;if(std::sscanf(resolution,"%dx%d",&w,&h)==2){result.width=w;result.height=h;}}
         if(field(p,"width")>0)result.width=field(p,"width");
         if(field(p,"height")>0)result.height=field(p,"height");
         if(field(p,"fps")>0)result.fps=field(p,"fps");
-        if(*str(p,"codec"))std::snprintf(result.codec,sizeof(result.codec),"%s",str(p,"codec"));
+        if(*str(p,"codec")){std::snprintf(result.codec,sizeof(result.codec),"%s",str(p,"codec"));profileCodec=true;}
+        profileDepth=true;
         if(field(p,"bitDepth")>=0)result.bitDepth=field(p,"bitDepth");
         else if(!std::strcmp(str(p,"colorQuality"),"10bit_420"))result.bitDepth=10;
         else if(!std::strcmp(str(p,"colorQuality"),"8bit_420"))result.bitDepth=8;
+        else profileDepth=false;
         if(field(p,"enableHdr")>=0)result.hdr=field(p,"enableHdr");
     }
     if(const int hdr=seatHdr(session);hdr>=0)result.hdr=hdr;
-    if(result.bitDepth<0)if(const auto* f=obj(session,"finalizedStreamingFeatures")){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
+    if(const auto* f=obj(session,"finalizedStreamingFeatures")) {
+        if(!profileDepth){const int wire=field(f,"bitDepth");if(wire==0||wire==1)result.bitDepth=wire?10:8;}
+        // Each poll's own value, so a later grant is never read through an earlier poll's codec.
+        if(!profileCodec){const int wire=field(f,"codec");if(wire==1||wire==2)std::snprintf(result.codec,sizeof(result.codec),"%s",wire==2?"H265":"H264");}
+    }
 }
 void noteSink(void* context,const char* line) {const auto& env=*static_cast<const Environment*>(context);if(env.note)env.note(env.noteContext,line);}
 std::uint64_t steadyMicros(void*) {return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
@@ -226,7 +233,19 @@ void streamAttempt(const Environment& env,Exchange& exchangeTo,const std::string
     config.width=static_cast<unsigned>(result.width>0?result.width:probe.width>0?probe.width:3840);
     config.height=static_cast<unsigned>(result.height>0?result.height:probe.height>0?probe.height:2160);
     config.fps=static_cast<unsigned>(result.fps>0?result.fps:probe.fps>0?probe.fps:120);
-    config.hevc=!probe.h264;config.bitDepth=config.hevc&&result.bitDepth!=8?10:8;
+    // The ANNOUNCE picks the codec. A seat that grants 8 bits (the FREE plan's 1080p60 SDR for a 4K HDR
+    // request) gets H.264: this PS5 decodes HEVC only as Main10, and an 8-bit HEVC stream never shows a picture.
+    // A seat that names HEVC at 8 bits is refused instead, whatever was asked (as WebRTC refuses it):
+    // this stream could not show a picture.
+    if(result.bitDepth==8) {
+        const std::string named=result.codec;
+        if(named=="H265"||named=="h265"||named=="HEVC"||named=="hevc") {
+            note(env,"CLASSIC-PROBE seat names 8-bit HEVC, which this PS5 cannot decode: not streaming");
+            std::snprintf(result.reason,sizeof(result.reason),"the seat granted 8-bit HEVC, which this PS5 cannot decode");return;
+        }
+        if(!probe.h264)note(env,"CLASSIC-PROBE seat grants 8 bits: announcing H.264 instead of HEVC");
+    }
+    config.hevc=!probe.h264&&result.bitDepth!=8;config.bitDepth=config.hevc?10:8;
     // HDR follows the request, as upstream's accepted mode (it reads the echoed client monitor): the
     // CloudMatch echo alone has not been reliable, the SPS the seat then sends decides.
     config.hdr=probe.hdr&&config.hevc&&config.bitDepth==10;result.hdrAnnounced=config.hdr;
@@ -613,7 +632,7 @@ Result resume(const Environment& env,const char* controlBase,const char* keyboar
         if(r.error)return kept("NVIDIA could not be reached");
         if(!notPaused&&(r.status<200||r.status>=300||field(status,"statusCode")!=1))return kept("NVIDIA refused the resume");
     }
-    result.status=result.bitDepth=-1;result.rtsps[0]=0; // read the seat afresh after RESUME (no stale depth from before it)
+    result.status=result.bitDepth=-1;result.rtsps[0]=0;result.codec[0]=0; // read the seat afresh after RESUME (no stale depth from before it)
     return attach(env,control,control,sessionId,jwt,device,target,result,20);
 }
 namespace {

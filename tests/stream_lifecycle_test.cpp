@@ -172,6 +172,7 @@ int peer_connection_get_ice_candidate_pair_stats(PeerConnection*, int* total, in
     *total = static_cast<int>(candidates.size()) + (remoteSdp.find("a=candidate:") != std::string::npos);
     return 0;
 }
+int peer_connection_get_rtt_ms(PeerConnection*) { return 42; }
 const char* peer_connection_state_to_string(PeerConnectionState state) { return state == PEER_CONNECTION_FAILED ? "failed" : "closed"; }
 PeerConnectionState peer_connection_get_state(PeerConnection* pc) { return pc->state; }
 int peer_connection_loop(PeerConnection* pc) {
@@ -339,8 +340,12 @@ int main() {
         assert(stream.start(launch, "test"));
         media.frames = 1;
         nextState = state;
+        diagnostics.clear();
         stream.tick(1000000);
         assert(stream.failed());
+        // Each state change goes to media.log with the candidate pairs, so a report shows where ICE stopped.
+        if (state == PEER_CONNECTION_FAILED)
+            assert(std::any_of(diagnostics.begin(),diagnostics.end(),[](const auto& note){return note.rfind("ICE state=failed t=",0)==0&&note.find(" rtt=42ms")!=std::string::npos;}));
         clean();
     }
 
@@ -417,9 +422,23 @@ int main() {
     queuePayload("candidate", "candidate:1 1 udp 2122260223 10.0.0.5 47998 typ host");
     stream.tick(1000002);
     assert(candidates.back() == "a=candidate:1 1 udp 2122260223 198.51.100.55 443 typ host");
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote offer udp/host")!=diagnostics.end());
+    // A malformed candidate (no transport, the address where it would be) is logged as "?", never echoed.
+    diagnostics.clear();queuePayload("candidate", "candidate:1 1 203.0.113.77 443 typ host");stream.tick(1000003);
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote ?")!=diagnostics.end());
+    for(const auto& note:diagnostics)assert(note.find("203.0.113.77")==std::string::npos);
     stream.stop();
     assert(!stream.failed());
     clean();
+    {   // A candidate that arrives before the answer is queued, then applied: logged and counted once.
+        assert(stream.start(launch, "test"));diagnostics.clear();
+        queuePayload("candidate", "candidate:7 1 udp 2122260223 203.0.113.10 47998 typ srflx");stream.tick(1000000);
+        assert(candidates.empty());
+        queuePayload("sdp", answer);stream.tick(1000001);
+        assert(candidates.size() == 1 && std::count(diagnostics.begin(),diagnostics.end(),std::string("ICE remote udp/srflx")) == 1);
+        stream.stop();
+        clean();
+    }
 
     for (bool audioBundle : {false, true}) {
         std::strcpy(launch.signaling, "wss://signaling.example/nvst/sign_in?discard=1");
@@ -459,6 +478,10 @@ int main() {
     stream.tick(1000000);
     assert(candidates.size() == 1);
     assert(candidates.front() == "a=candidate:100 1 UDP 2130706431 198.51.100.55 443 typ host");
+    // Candidates are logged by transport and type only: never an address or a port.
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE local udp/host")!=diagnostics.end());
+    assert(std::find(diagnostics.begin(),diagnostics.end(),"ICE remote fallback udp/host")!=diagnostics.end());
+    for(const auto& note:diagnostics)if(note.rfind("ICE ",0)==0)assert(note.find("198.51.100.55")==std::string::npos&&note.find("192.168.1.2")==std::string::npos&&note.find(" 443")==std::string::npos);
     stream.stop();
     clean();
 

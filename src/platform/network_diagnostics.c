@@ -31,12 +31,16 @@ static unsigned media_mirrored;
 void opennow_media_mirror_classic(int enabled) {__atomic_store_n(&media_mirror,enabled,__ATOMIC_RELAXED);}
 
 // Whitelisted media counters/SDP codec lines only, never ICE credentials or payloads.
+// ICE state changes and failure summaries have their own budget: a long first stream spends the
+// general one (2 s stats), and a later stream that fails must still say where ICE stopped.
+static int media_ice_line(const char* m) {return m&&(!strncmp(m,"ICE state=",10)||!strncmp(m,"ICE at failure",14));}
 void opennow_media_note(const char* message) {
-    static unsigned count;
+    static unsigned count,ice;
     if (message&&__atomic_load_n(&media_mirror,__ATOMIC_RELAXED)&&__atomic_fetch_add(&media_mirrored,1,__ATOMIC_RELAXED)<40) {
         char line[400];snprintf(line,sizeof(line),"MEDIA %.390s",message);opennow_classic_note(line);
     }
-    if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=160) return;
+    if (media_ice_line(message)){if(__atomic_fetch_add(&ice,1,__ATOMIC_RELAXED)>=48)return;}
+    else if (__atomic_fetch_add(&count,1,__ATOMIC_RELAXED)>=160) return;
     int fd=sceKernelOpen(opennow_storage_file("media.log"),O_WRONLY|O_CREAT|O_APPEND,0644);
     if(fd<0)return;
     sceKernelWrite(fd,message,strnlen(message,384));sceKernelWrite(fd,"\n",1);sceKernelClose(fd);
