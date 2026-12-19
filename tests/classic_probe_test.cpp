@@ -145,6 +145,13 @@ int main() {
         cJSON_Delete(root);
     }
 
+    // The codec is read from each poll: an earlier poll's H.264 never hides a later 8-bit HEVC grant.
+    {
+        Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"finalizedStreamingFeatures":{"codec":1,"bitDepth":0}}})",
+            R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":2,"monitorSettings":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":60,"sdrHdrMode":0}],"finalizedStreamingFeatures":{"codec":2,"bitDepth":0},"connectionInfo":[{"usage":14,"appLevelProtocol":6,"resourcePath":"rtsps://seat.example:48322/nvst"}]}})"};
+        const auto result=classic::run(environment(m),"https://alloc.example/","fr-FR","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.ready&&!std::strcmp(result.codec,"H265")&&result.bitDepth==8);
+    }
     // Queued, then ready: logs the grant, polls and deletes on the learned control origin.
     {
         Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"queuePosition":3}})",readySeat};

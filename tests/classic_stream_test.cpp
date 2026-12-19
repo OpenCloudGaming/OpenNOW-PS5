@@ -419,6 +419,15 @@ int main() {
         useNamedSeat=true;const auto refused=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,classic::ProbeTarget{});useNamedSeat=false;
         assert(refused.released&&refused.rtspSetup!=200&&!never.started&&!std::strcmp(refused.reason,"the seat granted 8-bit HEVC, which this PS5 cannot decode"));
         assert(logged("CLASSIC-PROBE seat names 8-bit HEVC")&&!logged("CLASSIC-PROBE stream start"));
+        // An H.264 request does not change that: the seat named HEVC.
+        notes.clear();
+        Channel namedH264;namedH264.replies={"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n",describeReply};
+        Net unusedH264;unusedH264.channel=&namedH264;Decoder neverH264;
+        env.rtsp={&namedH264,open,send,receive,close,ping};env.udp={&unusedH264,udpOpen,udpPort,udpRoute,udpSend,udpReceive,udpClose};env.sink={&neverH264,sinkStart,sinkFrame,sinkStats,sinkStop};
+        classic::ProbeTarget h264;assert(classic::parseTarget("1920x1080@60 sdr h264",h264)&&h264.h264);
+        useNamedSeat=true;const auto refusedH264=classic::run(env,"https://alloc.example/","en-US","jwt","device",game,h264);useNamedSeat=false;
+        assert(refusedH264.released&&!neverH264.started&&!std::strcmp(refusedH264.reason,"the seat granted 8-bit HEVC, which this PS5 cannot decode"));
+        assert(logged("CLASSIC-PROBE seat names 8-bit HEVC")&&!logged("CLASSIC-PROBE stream start"));
     }
     {   // Level 4: playable session until the user quits.
         notes.clear();methods.clear();
