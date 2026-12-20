@@ -107,6 +107,9 @@ static void conflictTests() {
   client.dismissLaunchError();assert(!client.view().launchError&&!client.view().notEntitled);
   mock.created=R"({"requestStatus":{"statusCode":4,"statusDescription":"INTERNAL_ERROR_STATUS"}})";mock.createStatus=500;
   client.launch("fixture-jwt","fixture-device",0);assert(client.view().launchError&&!client.view().notEntitled);
+  // Another entitlement-service failure is not an ownership refusal: it stays reportable.
+  client.dismissLaunchError();mock.created=R"({"requestStatus":{"statusCode":180,"statusDescription":"ENTITLEMENT_SERVICE_UNAVAILABLE"}})";mock.createStatus=503;
+  client.launch("fixture-jwt","fixture-device",0);assert(client.view().launchError&&!client.view().notEntitled);
  }
 }
 static void retainedProfileTests() {

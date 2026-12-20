@@ -46,6 +46,9 @@ CODE_RE = re.compile(r"^OPN-[%s]{6}$" % CODE_ALPHABET)
 SECRET_RE = re.compile(r"^[0-9a-f]{64}$")
 SHORT_FIELDS = {"app": 32, "firmware": 32, "loader": 48, "kind": 32, "engine": 16, "message": 600,
                 "note": 600, "plan": 32}
+# NVIDIA's entitlement refusal (CloudMatch requestStatus 18): the account does not own that store
+# version. Not an OpenNOW bug; 0.4.9+ no longer offers a report for it, older consoles still send one.
+NOT_A_BUG_RE = re.compile(r"ENTITLEMENT_FAILURE|\bcode 18\b|refused this store version", re.IGNORECASE)
 SETTING_FIELDS = {"width": int, "height": int, "fps": int, "bitrate_kbps": int, "codec": str,
                   "hdr": bool, "audio": str, "mode": str}
 
@@ -181,6 +184,11 @@ def parse_report(payload: object) -> dict:
     return out
 
 
+def not_a_bug(report: dict) -> bool:
+    """A launch failure the player fixes on their side (refused with 422, never stored)."""
+    return report["kind"] == "launch_failed" and bool(NOT_A_BUG_RE.search(report["message"]))
+
+
 def store(report: dict, now: int | None = None) -> str:
     now = int(now if now is not None else time.time())
     with _db_lock:
@@ -258,6 +266,9 @@ class PublicHandler(Handler):
             report = parse_report(json.loads(body))
         except (ValueError, UnicodeDecodeError) as error:
             return self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)[:120]})
+        if not_a_bug(report):
+            return self.send_json(HTTPStatus.UNPROCESSABLE_ENTITY,
+                                  {"error": "not a bug: NVIDIA says this account does not own that store version"})
         self.send_json(HTTPStatus.CREATED, {"code": store(report)})
 
     def do_GET(self) -> None:

@@ -1800,7 +1800,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     onFailure=failureScreen;
     if(report.failure!=failureGeneration)report=ReportState{};
     report.failure=failureGeneration;report.busy=reportRunning.load();
-    if(failureScreen&&!confirmClose&&(pressed&PS5_PAD_BUTTON_TRIANGLE)&&!report.busy&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed)) {
+    // NVIDIA refusing a store version the account does not own is not an OpenNOW bug: no report for it.
+    const bool reportable=failureScreen&&!(screen==Screen::launchFailed&&cv.notEntitled);
+    if(reportable&&!confirmClose&&(pressed&PS5_PAD_BUTTON_TRIANGLE)&&!report.busy&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed)) {
         ReportJob job;
         job.kind=screen==Screen::streamEnded?opennow::report::Kind::streamEnded:screen==Screen::cleanupFailed?opennow::report::Kind::cleanupFailed:opennow::report::Kind::launchFailed;
         std::snprintf(job.message,sizeof(job.message),"%s",cv.message);
@@ -2157,6 +2159,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         break;
     case ReportStage::failed: std::snprintf(reportText,sizeof(reportText),"Report not sent: %s",report.error);break;
     }
+    // Same rule as Triangle: the not-entitled screen offers no report, so the line goes.
+    if(screen==Screen::launchFailed&&cv.notEntitled)*reportText=0;
     uiMotion.advance(now);
     // The same pages tv_ui draws the pill on.
     reportNoticeOnScreen=*reportNotice&&(screen==Screen::grid||screen==Screen::catalogEmpty||screen==Screen::catalogError||screen==Screen::settings);
