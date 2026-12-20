@@ -75,6 +75,18 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(self.public.request("POST", "/v1/reports", b"{", {"Content-Type": "application/json"})[0], 400)
         self.assertEqual(self.public.request("POST", "/v1/reports", b"x", {"Content-Length": str(app.MAX_BODY + 1)})[0], 413)
 
+    def test_refuses_entitlement_failures(self):
+        before = app.db().execute("SELECT COUNT(*) FROM reports").fetchone()[0]
+        for message in ("HTTP 403 code 18 / ENTITLEMENT_FAILURE_STATUS 8A910006 / unified -1970208762 / session 0",
+                        "NVIDIA refused this store version (code 18, ENTITLEMENT_FAILURE_STATUS 8A910006)"):
+            status, raw = self.post(body(kind="launch_failed", message=message))
+            self.assertEqual(status, 422)
+            self.assertIn("not a bug", json.loads(raw)["error"])
+        self.assertEqual(app.db().execute("SELECT COUNT(*) FROM reports").fetchone()[0], before)
+        # Other launch failures, and code 18 inside a longer number, still go through.
+        self.assertEqual(self.post(body(kind="launch_failed", message="HTTP 500 code 180"))[0], 201)
+        self.assertEqual(self.post(body(kind="stream_ended", message="WebRTC: closed"))[0], 201)
+
     def test_public_has_no_admin(self):
         self.assertEqual(self.public.request("GET", "/")[0], 404)
         self.assertEqual(self.public.request("POST", "/r/OPN-222222", b"status=fixed")[0], 404)
