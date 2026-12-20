@@ -553,7 +553,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
              r.status,field(status,"statusCode"),str(status,"statusDescription"),
              cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
              r.error?" transport-error":"");
-        if(field(status,"statusCode")==18||std::strstr(str(status,"statusDescription"),"ENTITLEMENT")) {
+        if(field(status,"statusCode")==18||std::strstr(str(status,"statusDescription"),"ENTITLEMENT_FAILURE")) {
             result.notEntitled=true;
             std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused this store version (code %d, %.40s)",field(status,"statusCode"),str(status,"statusDescription"));
         }
