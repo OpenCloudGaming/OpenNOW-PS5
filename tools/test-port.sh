@@ -68,6 +68,11 @@ ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc/
 build/host-tests/websocket-queue-test
 bash tools/test-websocket.sh
 bash tools/test-classic-media.sh
+# libpeer's data-channel stream table, without usrsctp; mbedtls headers come from the stream
+# sources test-websocket.sh just set up.
+${CC:-cc} -std=c11 -D_DEFAULT_SOURCE -DLOG_LEVEL=-1 -DCONFIG_USE_USRSCTP=0 -fsanitize=address,undefined -ffunction-sections -fdata-sections \
+    -I.deps/stream-sources/mbedtls/include -Ivendor/libpeer/src tests/sctp_channel_state_test.c vendor/libpeer/src/sctp.c "${link_flags[@]}" -o build/host-tests/sctp-channel-state-test
+build/host-tests/sctp-channel-state-test
 
 ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc tests/audio_rtp_utils_test.cpp -o build/host-tests/audio-rtp-test
 build/host-tests/audio-rtp-test
@@ -112,3 +117,11 @@ for test in nvst_qos_test video_capture_test compressed_queue_test surface_finge
  ${CXX:-c++} -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -Isrc "tests/$test.cpp" -o "build/host-tests/$test"
  "build/host-tests/$test"
 done
+
+# Repository scripts end to end (dry runs, no network). The tools need bash 4 or later, which
+# macOS does not ship; the two toolchain tests skip without the PS5 toolchain or Ninja.
+if bash -c 'exit $(( BASH_VERSINFO[0] < 4 ))'; then
+ python3 -m unittest tests/test_tools.py tests/test_executable_writer.py tests/test_incremental_build.py
+else
+ printf 'Skipping tests/test_tools.py: bash 4 or later is required\n'
+fi
