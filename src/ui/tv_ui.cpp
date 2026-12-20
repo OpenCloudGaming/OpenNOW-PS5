@@ -1963,7 +1963,7 @@ void failure(Canvas& c, const Model& m) {
         const float pw=buttonWidth({Glyph::cross,"Back",true});
         actionButton(c,{Glyph::cross,"Back",true},120,y);
         focusRing(c,m,0,120,y,pw,72,26);
-        actionButton(c,{Glyph::square,"Try again"},120+pw+14,y);
+        if(m.canRetry)actionButton(c,{Glyph::square,"Try again"},120+pw+14,y);
     } else {
         const float pw=buttonWidth({Glyph::cross,"Try again",true});
         actionButton(c,{Glyph::cross,"Try again",true},120,y);
@@ -1984,7 +1984,8 @@ void failure(Canvas& c, const Model& m) {
         hintRow(c,&end,1,1800-hintRowWidth(&end,1));
     } else if(s==Screen::launchFailed&&cv.notEntitled) {
         const Hint right[]={{Glyph::square,"Try again"},{Glyph::cross,"Back"}};
-        hintRow(c,right,2,1800-hintRowWidth(right,2));
+        const unsigned n=m.canRetry?2:1;
+        hintRow(c,right+2-n,n,1800-hintRowWidth(right+2-n,n));
     } else {
         const Hint right[]={{Glyph::square,"Back to games"},{Glyph::cross,"Try again"}};
         const unsigned n=s==Screen::streamEnded?2:1;

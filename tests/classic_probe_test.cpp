@@ -221,6 +221,25 @@ int main() {
         const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
         assert(!result.allocated&&m.calls.size()==1&&logged(m,"create http=403 statusCode=3 statusDescription=INVALID_REQUEST unifiedErrorCode=-1"));
     }
+    // Entitlement refusal (live: 403 code 18 naming a session, then poll 404): flagged, and the reason says so
+    // instead of "did not become ready".
+    {
+        Mock m;m.created=R"({"requestStatus":{"statusCode":18,"statusDescription":"ENTITLEMENT_FAILURE_STATUS 8A910006","unifiedErrorCode":-1970208762},"session":{"sessionId":"seat-secret-id","status":0}})";m.createStatus=403;
+        m.polls={R"({"requestStatus":{"statusCode":22}})"};
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.notEntitled&&!result.ready&&std::strstr(result.reason,"refused this store version")&&std::strstr(result.reason,"code 18"));
+    }
+    {
+        Mock m;m.created=R"({"requestStatus":{"statusCode":18,"statusDescription":"ENTITLEMENT_FAILURE_STATUS"}})";m.createStatus=403;
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(result.notEntitled&&!result.allocated&&m.calls.size()==1&&std::strstr(result.reason,"refused this store version"));
+    }
+    // A refusal for another reason is not an entitlement one.
+    {
+        Mock m;m.created=R"({"requestStatus":{"statusCode":3,"statusDescription":"INVALID_REQUEST"}})";m.createStatus=403;
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(!result.notEntitled&&std::strstr(result.reason,"refused the classic session"));
+    }
     // HDR request shapes: upstream keeps the native body; capabilities adds its fields.
     {
         classic::ProbeTarget t;t.hdr=true;

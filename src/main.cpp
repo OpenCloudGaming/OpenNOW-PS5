@@ -279,8 +279,8 @@ unsigned launchChoices(const opennow::StreamSettings& defaults,opennow::StreamSe
     for(unsigned i=0;i<count&&n<capacity;++i)out[n++]=opennow::ui::presetFor(presets[i],defaults);
     return n;
 }
-void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Game& game) noexcept {
-    view.launchError=true;view.current=game;
+void rejectLaunch(opennow::CloudView& view,const char* reason,const opennow::Game& game,bool notEntitled=false) noexcept {
+    view.launchError=true;view.notEntitled=notEntitled;view.current=game;
     std::snprintf(view.message,sizeof(view.message),"Not started: %s",reason);
 }
 #ifndef OPENNOW_HOST_PREVIEW
@@ -1033,6 +1033,7 @@ void* worker(void*) {
         }
     };
     char rejected[128]{};
+    bool rejectedNotEntitled=false; // rejected is a Classic-only entitlement refusal (status 18)
     opennow::Game rejectedGame{};
     pthread_mutex_lock(&viewMutex);publishedDefaults=store.defaults;publishedSettings=store.info;pthread_mutex_unlock(&viewMutex);
     unsigned publishTick=0;
@@ -1049,7 +1050,7 @@ void* worker(void*) {
             // Close, sign-out and stop end the queued session: its ad stops with it.
             queueAd.stop();
 #endif
-            streamAttempted=false;rejected[0]=0;
+            streamAttempted=false;rejected[0]=0;rejectedNotEntitled=false;
             login.finishAsync(sceKernelGetProcessTime()/1000000);
             const bool hadSession=*cloud.session().id;
             const bool stopped=(action==11&&!hadSession)||cloud.stop(login.cloudToken(),id);
@@ -1145,11 +1146,11 @@ void* worker(void*) {
                 streamFailure[0]=0;
                 const auto& list=request.source==1?cloud.library():cloud.view();
                 rejectedGame=static_cast<unsigned>(request.index)<list.count?list.games[request.index]:opennow::Game{};
-                std::snprintf(rejected,sizeof(rejected),"%s",opennow::ui::settingsProblem(request.settings,opennow::gpu::settingsAvailable(request.settings)));
+                rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s",opennow::ui::settingsProblem(request.settings,opennow::gpu::settingsAvailable(request.settings)));
                 pthread_mutex_lock(&viewMutex);publishedLaunch=request.settings;pthread_mutex_unlock(&viewMutex);
             }
             if(action==5&&chosen&&!*cloud.session().id&&cloud.recoveryRequired()&&request.index>=0) {
-                rejected[0]=0;
+                rejected[0]=0;rejectedNotEntitled=false;
                 const auto& entries=request.source==1?cloud.library():cloud.view();
                 if(static_cast<unsigned>(request.index)<entries.count)recoverSession(now/1000000,false,&entries.games[request.index]);
             }
@@ -1185,7 +1186,7 @@ void* worker(void*) {
                     streamFailure[0]=0;
                     const auto& entries=request.source==1?cloud.library():cloud.view();
                     if(static_cast<unsigned>(request.index)<entries.count)rejectedGame=entries.games[request.index];
-                    std::snprintf(rejected,sizeof(rejected),"Classic engine: %s",skip?skip:"not available");
+                    rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"Classic engine: %s",skip?skip:"not available");
                     probed=true;
                 } else if(!classicLaunch&&skip&&chosen->engine==opennow::StreamEngine::automatic) {
                     char line[160];std::snprintf(line,sizeof(line),"CLASSIC-STREAM not used: %s (WebRTC)",skip);opennow_classic_note(line);
@@ -1211,7 +1212,7 @@ void* worker(void*) {
             }
             const opennow::StreamSettings* classicSettings=classicResume?&resumeSettings:chosen?&*chosen:nullptr;
             if(classicLaunch&&classicSettings) {
-                streamFailure[0]=0;rejected[0]=0;
+                streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                 const auto& entries=request.source==1?cloud.library():cloud.view();
                 const opennow::Game* game=classicResume?&cloud.view().current:static_cast<unsigned>(request.index)<entries.count?&entries.games[request.index]:nullptr;
                 if(game) {
@@ -1309,7 +1310,7 @@ void* worker(void*) {
                     if(ran&&result.userQuit)opennow_classic_note("CLASSIC-STREAM session ended by the user");
                     else if(ran&&result.seatHeld()&&!result.pictureShown()) {
                         // DELETE failed: a replacement (SDR retry, WebRTC) would meet the seat still held.
-                        std::snprintf(rejected,sizeof(rejected),"Classic stream: %.70s (the cloud seat was not released; try again shortly)",why);
+                        rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"Classic stream: %.70s (the cloud seat was not released; try again shortly)",why);
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started, seat not released (no fallback): %.150s",why);opennow_classic_note(line);
                     } else if(!classicDebug&&!classicResume&&classicSettings->engine==opennow::StreamEngine::automatic&&!(ran&&result.pictureShown())) {
                         // Nothing was shown yet and the seat is released: start the same game on WebRTC.
@@ -1321,7 +1322,8 @@ void* worker(void*) {
                         std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
                     } else {
-                        std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
+                        rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
+                        rejectedNotEntitled=ran&&result.notEntitled;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started: %.180s",why);opennow_classic_note(line);
                     }
                 }
@@ -1329,7 +1331,7 @@ void* worker(void*) {
             }
 #endif
             if(action==5&&!probed&&chosen&&idle&&!cloud.recoveryRequired()&&request.index>=0) {
-                streamFailure[0]=0;rejected[0]=0;
+                streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                     resumeAllowed=true;profileSaveFailed=false;
                     launchSettings=*chosen;
                     pthread_mutex_lock(&viewMutex);
@@ -1345,12 +1347,12 @@ void* worker(void*) {
             if((action==6||action==7)&&idle){streamFailure[0]=0;cloud.loadPage(CatalogSource::browse,request.index>0?static_cast<unsigned>(request.index):0,login.cloudToken(),id,request.direction);}
             if(action==12&&idle)cloud.loadPage(CatalogSource::library,request.index>0?static_cast<unsigned>(request.index):0,login.cloudToken(),id,request.direction);
             if(action==15&&idle) {
-                streamFailure[0]=0;rejected[0]=0;
+                streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                 if(cloud.recoveryRequired())recoverSession(now/1000000);
                 else cloud.dismissLaunchError();
             }
             if(action==19&&idle) {
-                streamFailure[0]=0;rejected[0]=0;
+                streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                 cloud.dismissLaunchError();
             }
             if(action==8&&idle){
@@ -1434,7 +1436,7 @@ void* worker(void*) {
 #ifndef OPENNOW_HOST_PREVIEW
         if(stream.active()){publishedAudio.negotiated=media.audioChannels.load();publishedAudio.fallback=media.audioStereoFallbacks.load()>0;}
 #endif
-        if(*rejected)rejectLaunch(publishedCloud,rejected,rejectedGame);
+        if(*rejected)rejectLaunch(publishedCloud,rejected,rejectedGame,rejectedNotEntitled);
         if(*classicNotice&&(publishedCloud.state==CloudState::starting||publishedCloud.state==CloudState::queued||publishedCloud.state==CloudState::ready)) {
             char line[sizeof(publishedCloud.message)];
             std::snprintf(line,sizeof(line),"WebRTC fallback (classic: %.80s) | %.100s",classicNotice,publishedCloud.message);
@@ -1908,7 +1910,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             else if(pressed&PS5_PAD_BUTTON_SQUARE)submit(15,{});
         } else if(screen==Screen::launchFailed&&cv.notEntitled) {
             // NVIDIA refused this store version: Cross goes back (the default), Square retries anyway.
-            if(pressed&PS5_PAD_BUTTON_CROSS)submit(19,{});
+            // A forwarded launch has no catalog to go back to: leave forward mode as Circle does (18).
+            if(pressed&PS5_PAD_BUTTON_CROSS)submit(forwardLaunchMode.load()?18:19,{});
             else if((pressed&PS5_PAD_BUTTON_SQUARE)&&hasLastLaunch)submit(5,lastLaunch);
         } else if(screen==Screen::launchFailed) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
@@ -2166,7 +2169,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #else
         "",false,
 #endif
-        reportText,reportReady,reportNotice});
+        reportText,reportReady,reportNotice,hasLastLaunch});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -2357,6 +2360,7 @@ int main(int argc,char** argv) {
         if(name=="launch-failed-reported")publishReport(ReportStage::sent,previewReportCode,nullptr,1);
     }
     if(name=="launch-not-entitled"||name=="launch-not-entitled-steam") {
+        hasLastLaunch=name=="launch-not-entitled"; // the Steam scene shows the forwarded case: no retry
         publishedCloud.state=CloudState::failed;publishedCloud.launchError=publishedCloud.notEntitled=true;
         publishedCloud.current=publishedCloud.games[name=="launch-not-entitled"?4:5];
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"HTTP 403 code 18 / ENTITLEMENT_FAILURE_STATUS 8A910006 / unified -1970208762 / session 0");
