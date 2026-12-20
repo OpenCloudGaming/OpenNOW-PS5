@@ -1906,6 +1906,10 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         if(screen==Screen::streamEnded) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
             else if(pressed&PS5_PAD_BUTTON_SQUARE)submit(15,{});
+        } else if(screen==Screen::launchFailed&&cv.notEntitled) {
+            // NVIDIA refused this store version: Cross goes back (the default), Square retries anyway.
+            if(pressed&PS5_PAD_BUTTON_CROSS)submit(19,{});
+            else if((pressed&PS5_PAD_BUTTON_SQUARE)&&hasLastLaunch)submit(5,lastLaunch);
         } else if(screen==Screen::launchFailed) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
             else if(pressed&PS5_PAD_BUTTON_CROSS)submit(15,{});
@@ -2351,6 +2355,11 @@ int main(int argc,char** argv) {
         publishedCloud.state=CloudState::failed;publishedCloud.launchError=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"INTERNAL_ERROR_STATUS (statusCode 4, preview fixture)");
         if(name=="launch-failed-reported")publishReport(ReportStage::sent,previewReportCode,nullptr,1);
+    }
+    if(name=="launch-not-entitled"||name=="launch-not-entitled-steam") {
+        publishedCloud.state=CloudState::failed;publishedCloud.launchError=publishedCloud.notEntitled=true;
+        publishedCloud.current=publishedCloud.games[name=="launch-not-entitled"?4:5];
+        std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"HTTP 403 code 18 / ENTITLEMENT_FAILURE_STATUS 8A910006 / unified -1970208762 / session 0");
     }
     if(name=="library-report-notice")
         {publishedNoticeCount=1;std::snprintf(publishedNotices[0].text,sizeof(publishedNotices[0].text),"Report OPN-7K2Q9M: fixed in OpenNOW 0.4.6. The classic decoder now falls back to SDR on this firmware.");}

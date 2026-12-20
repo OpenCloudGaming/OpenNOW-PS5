@@ -96,7 +96,17 @@ static void conflictTests() {
   assert(client.recover("fixture-jwt","fixture-device",32,StreamSettings{})==RecoveryResult::none&&mock.lists==1&&mock.attempts==1);
  }
  {
-  Mock mock;mock.createStatus=401;mock.created=R"({"requestStatus":{"statusCode":11}})";Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);assert(!client.view().sessionConflict&&client.view().launchError&&!*client.session().id);
+  Mock mock;mock.createStatus=401;mock.created=R"({"requestStatus":{"statusCode":11}})";Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);assert(!client.view().sessionConflict&&client.view().launchError&&!client.view().notEntitled&&!*client.session().id);
+ }
+ {
+  // NVIDIA's entitlement refusal (statusCode 18) is flagged so the UI can explain it; the raw code stays in the message.
+  Mock mock;mock.createStatus=403;mock.created=R"({"requestStatus":{"statusCode":18,"statusDescription":"ENTITLEMENT_FAILURE_STATUS 8A910006","unifiedErrorCode":-1970208762},"session":{"sessionId":"","status":0,"errorCode":0}})";
+  Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",0);
+  assert(client.view().launchError&&client.view().notEntitled&&!client.view().sessionConflict&&!*client.session().id);
+  assert(std::strstr(client.view().message,"code 18")&&std::strstr(client.view().message,"ENTITLEMENT_FAILURE_STATUS")&&!std::strcmp(client.view().current.store,"XBOX"));
+  client.dismissLaunchError();assert(!client.view().launchError&&!client.view().notEntitled);
+  mock.created=R"({"requestStatus":{"statusCode":4,"statusDescription":"INTERNAL_ERROR_STATUS"}})";mock.createStatus=500;
+  client.launch("fixture-jwt","fixture-device",0);assert(client.view().launchError&&!client.view().notEntitled);
  }
 }
 static void retainedProfileTests() {

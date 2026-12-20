@@ -477,7 +477,7 @@ bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capa
     copy(parsed.message,parsed.count?"Choose a game and store":ownedOnly?"No games in your library":"No games found in this catalog page");out=parsed;return true;
 }
 void Cloud::fail(const char* text) noexcept {view_.state=CloudState::failed;std::snprintf(view_.message,sizeof(view_.message),"%s",text);}
-void Cloud::failLaunch(const char* text) noexcept {fail(text);view_.launchError=true;view_.stopFailed=false;}
+void Cloud::failLaunch(const char* text) noexcept {fail(text);view_.launchError=true;view_.stopFailed=false;view_.notEntitled=false;}
 void Cloud::clearSession() noexcept {
     secureErase(&session_,sizeof(session_));session_={};allocationSettings_={};controlBase_[0]=0;
     nextPoll_=resumeDeadline_=0;pollFailures_=resumePolls_=unusableReadyPolls_=0;audioCapacity_=2;resumePending_=false;
@@ -704,12 +704,12 @@ void Cloud::launchId(const char* appId,const char* store,const char* jwt,const c
 }
 void Cloud::dismissLaunchError() noexcept {
     if(*session_.id||!view_.launchError)return;
-    view_.launchError=false;view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");
+    view_.launchError=view_.notEntitled=false;view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");
 }
 void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint64_t now,const StreamSettings& requested,unsigned audioChannels) noexcept {
     if(*session_.id||view_.state==CloudState::starting||view_.state==CloudState::queued||view_.state==CloudState::ready)return;
     if(recoveryBlocked_){failLaunch("Check the existing cloud session before launching again");return;}
-    view_.current=game;view_.launchError=false;
+    view_.current=game;view_.launchError=view_.notEntitled=false;
     int launchId;if(!appId(game.id,launchId)){failLaunch("Catalog variant has no positive bounded launch ID");return;}
     const StreamSettings settings=requested;
     if(validateSettings(settings)!=SettingsError::none){failLaunch("Invalid stream settings");return;}
@@ -1066,7 +1066,9 @@ bool Cloud::parseSession(const Response& r) noexcept {
             r.status,num(status,"statusCode",-1),str(status,"statusDescription"),
             str(status,"unifiedErrorCode"),num(sess,"errorCode",-1));
         if(cJSON_IsNumber(obj(status,"unifiedErrorCode")))std::snprintf(text,sizeof(text),"HTTP %ld code %d / %.64s / unified %d / session %d",r.status,num(status,"statusCode",-1),str(status,"statusDescription"),num(status,"unifiedErrorCode"),num(sess,"errorCode",-1));
-        failLaunch(text);return false;}
+        failLaunch(text);
+        view_.notEntitled=number(status,"statusCode")==18||containsInsensitive(str(status,"statusDescription"),"ENTITLEMENT");
+        return false;}
     if(!cJSON_IsObject(sess)&&!patching){failLaunch("Cloud session response missing session");return false;}
     const char* returnedId=str(sess,"sessionId");
     if(obj(sess,"sessionId")&&(!safeId(returnedId)||std::strlen(returnedId)>=sizeof(session_.id)||(*session_.id&&std::strcmp(session_.id,returnedId)))){failLaunch("Cloud session response has a different or invalid ID");return false;}
