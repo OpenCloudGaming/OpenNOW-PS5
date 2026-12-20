@@ -1928,6 +1928,16 @@ void failure(Canvas& c, const Model& m) {
         stuck?"It is still running on your account. End it, then start your game again.":
         s==Screen::cleanupFailed?"It may still be running on your account. End it before starting another game.":
         "The cloud session could not be started or confirmed. You can try again or go back.";
+    // NVIDIA's entitlement check failed: retrying cannot help, so say what to change instead.
+    char entitlement[256]{};
+    if(s==Screen::launchFailed&&cv.notEntitled) {
+        head="This store version isn\xE2\x80\x99t on your account";
+        const auto info=storeInfo(cv.current.store);
+        if(info.key==marks::Store::xbox)std::snprintf(entitlement,sizeof(entitlement),"NVIDIA couldn\xE2\x80\x99t confirm you own it on %s. Link your Xbox account in GeForce NOW, or pick the store where you bought the game.",info.name);
+        else if(info.name)std::snprintf(entitlement,sizeof(entitlement),"NVIDIA couldn\xE2\x80\x99t confirm you own it on %s. Pick the store where you bought the game, or check that this store is connected in GeForce NOW.",info.name);
+        else std::snprintf(entitlement,sizeof(entitlement),"NVIDIA couldn\xE2\x80\x99t confirm you own this store version. Pick the store where you bought the game.");
+        text=entitlement;
+    }
     const unsigned lines=drawWrapped(c,Face::black,72,120,250,80,head,1200,2,face);
     float y=250+lines*80.0f+16;
     y+=drawWrapped(c,Face::semibold,22,120,y,33,text,900,2,muted)*33.0f+32;
@@ -1948,6 +1958,12 @@ void failure(Canvas& c, const Model& m) {
         c.roundRect(120,y,w,72,26,face);
         focusRing(c,m,0,120,y,w,72,26);
         drawHint(c,end,144,y+36,hintSize,hintLabel);
+    } else if(s==Screen::launchFailed&&cv.notEntitled) {
+        // Retrying the same store version fails the same way: Back is the default, Try again moves to Square.
+        const float pw=buttonWidth({Glyph::cross,"Back",true});
+        actionButton(c,{Glyph::cross,"Back",true},120,y);
+        focusRing(c,m,0,120,y,pw,72,26);
+        if(m.canRetry)actionButton(c,{Glyph::square,"Try again"},120+pw+14,y);
     } else {
         const float pw=buttonWidth({Glyph::cross,"Try again",true});
         actionButton(c,{Glyph::cross,"Try again",true},120,y);
@@ -1966,6 +1982,10 @@ void failure(Canvas& c, const Model& m) {
     if(s==Screen::cleanupFailed) {
         const Hint end{Glyph::options,"End session",Glyph::touchpad,"Hold"};
         hintRow(c,&end,1,1800-hintRowWidth(&end,1));
+    } else if(s==Screen::launchFailed&&cv.notEntitled) {
+        const Hint right[]={{Glyph::square,"Try again"},{Glyph::cross,"Back"}};
+        const unsigned n=m.canRetry?2:1;
+        hintRow(c,right+2-n,n,1800-hintRowWidth(right+2-n,n));
     } else {
         const Hint right[]={{Glyph::square,"Back to games"},{Glyph::cross,"Try again"}};
         const unsigned n=s==Screen::streamEnded?2:1;

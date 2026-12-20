@@ -135,6 +135,8 @@ struct Model {
     bool reportReady=false;
     // Home: what a sent report became (fixed in a version, a reply), shown once.
     const char* reportNotice="";
+    // Launch failed: a retry payload exists (a forwarded launch has none), so Try again can act.
+    bool canRetry=true;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

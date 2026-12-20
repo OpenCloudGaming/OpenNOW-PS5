@@ -553,6 +553,10 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
              r.status,field(status,"statusCode"),str(status,"statusDescription"),
              cJSON_IsNumber(obj(status,"unifiedErrorCode"))?std::to_string(field(status,"unifiedErrorCode")).c_str():str(status,"unifiedErrorCode"),
              r.error?" transport-error":"");
+        if(field(status,"statusCode")==18||std::strstr(str(status,"statusDescription"),"ENTITLEMENT")) {
+            result.notEntitled=true;
+            std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused this store version (code %d, %.40s)",field(status,"statusCode"),str(status,"statusDescription"));
+        }
         if(root.p&&conflict(root.p)){result.conflict=true;std::snprintf(result.reason,sizeof(result.reason),"another cloud session is active");FINISH("another cloud session is active; stop it first (nothing allocated)");}
         if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
         if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
@@ -562,7 +566,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
         if(!*sessionId){
             if(r.error)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA could not be reached");
-            else std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
+            else if(!result.notEntitled)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
             FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
         }
     }
@@ -690,7 +694,8 @@ Result attach(const Environment& env,const char* control,const char* allocationB
         if(*result.rtsps||poll%5==4){note(env,"CLASSIC-PROBE endpoint poll %u status=%d rtsps=%d",poll,result.status,*result.rtsps?1:0);describeTo(session,env.note,env.noteContext);}
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
-    if(!result.ready&&!cancelled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
+    // An entitlement refusal can still name a session (live: 403 code 18 with a sessionId, then poll 404): keep its reason.
+    if(!result.ready&&!cancelled&&!result.notEntitled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
     if(result.ready&&env.seatReady)env.seatReady(env.seatContext,sessionId);
     if(result.ready&&env.stage){SeatProgress connecting;connecting.stage=Stage::connecting;env.stage(env.progressContext,connecting);}
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);

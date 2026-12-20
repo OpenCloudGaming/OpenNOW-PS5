@@ -30,6 +30,9 @@ struct CloudView {
     bool hasNext=false;
     bool launchError=false;
     bool sessionConflict=false;
+    // NVIDIA refused the launch because the account is not entitled to this store version
+    // (requestStatus 18, ENTITLEMENT_FAILURE_STATUS): not owned there, or the store account is not linked.
+    bool notEntitled=false;
     // True only when ending the session was attempted and failed; a retained session that cannot continue leaves it false.
     bool stopFailed=false;
     // Set by the worker while it resumes a session left running when OpenNOW was closed (session.bin):

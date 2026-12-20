@@ -53,6 +53,9 @@ using Sleep=void(*)(void*,unsigned milliseconds);
 int seatHdr(const cJSON* session) noexcept;
 struct Result {
     bool allocated=false,ready=false,released=false,conflict=false,userQuit=false,serverEnded=false;
+    // CloudMatch refused the create with ENTITLEMENT_FAILURE_STATUS (statusCode 18): the account is not
+    // entitled to this store version, so retrying or another engine fails the same way.
+    bool notEntitled=false;
     int status=-1,width=0,height=0,fps=0,bitDepth=-1,hdr=-1;
     int rtspOptions=-1,rtspDescribe=-1; // RTSP status codes, -1 when not reached.
     int rtspSetup=-1,rtspAnnounce=-1,rtspPlay=-1;
