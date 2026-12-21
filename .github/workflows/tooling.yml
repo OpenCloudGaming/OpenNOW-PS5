@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Host validation
 
+# One run per commit: pull requests test their commits, push tests main after the merge.
+# A push to a PR branch or a release tag would only repeat a run; other branches can use
+# workflow_dispatch.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
