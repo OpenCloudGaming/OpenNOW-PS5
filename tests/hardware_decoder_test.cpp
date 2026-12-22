@@ -254,7 +254,7 @@ int main() {
  assert(HardwareDecoder::setQualifiedMain10Depth(hdr,1)&&HardwareDecoder::setQualifiedMain10Depth(main10Sdr,1));
  allowDeepQuery=false;
  assert(decoder.open(mode));
- assert(lastConfig.maxDpbFrames==4);
+ assert(lastConfig.maxDpbFrames==6);
  assert(decoder.decode(au,sizeof(au),0,picture)==HardwareDecoder::Result::picture);
  const auto stale=picture;
  // Even shutdown must wait until the presenter has completed its GPU fence.

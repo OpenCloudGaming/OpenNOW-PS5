@@ -18,10 +18,11 @@ struct NativeMode {
  bool hdr;
  bool full_range=false;
 };
-// GFN's four-reference HEVC stream signals a five-picture DPB in its SPS.
-// Reserve six including reorder/current-picture headroom, not four references.
-inline unsigned nativeDpbFrames(const NativeMode& mode) {
- return mode.codec==NativeCodec::h264?4u:6u;
+// GFN's four-reference streams (both HEVC and Classic H.264) signal a five-picture DPB
+// in their SPS. Reserve six including reorder/current-picture headroom, not four references;
+// this avoids 0x811d0302 (SCE_VIDEODEC2_ERROR_OVERSIZE_DECODE) and fits within HardwareDecoder::slots.
+inline unsigned nativeDpbFrames(const NativeMode&) {
+ return 6u;
 }
 inline std::optional<NativeMode> nativeMode(NativeCodec codec,unsigned width,unsigned height,unsigned fps) {
  if(width<320||height<180||width>3840||height>2160||(width&1)||(height&1))return {};
