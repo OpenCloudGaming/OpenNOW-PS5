@@ -3,6 +3,7 @@
 #include "../demo_renderer.hpp"
 #include "../gfn.hpp"
 #include "../cloud.hpp"
+#include "../provider.hpp"
 #include "../catalog_search.hpp"
 #include "../stream/stream_settings.hpp"
 #include "../input/stream_keyboard.hpp"
@@ -137,6 +138,8 @@ struct Model {
     const char* reportNotice="";
     // Launch failed: a retry payload exists (a forwarded launch has none), so Try again can act.
     bool canRetry=true;
+    // Available sign-in providers (NVIDIA Global first, followed by Alliance Partners).
+    const ProviderView* providers=nullptr;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

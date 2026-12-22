@@ -127,6 +127,8 @@ bool closeConfirmWanted=true; // viewMutex: Circle asks before closing (settings
 opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
+opennow::ProviderView publishedProviders=opennow::defaultProviderView();
+unsigned selectedProviderIndex=0;
 opennow::Subscription publishedSubscription; // viewMutex: the signed-in account's plan (MES)
 // Channels the AudioOut port accepted at startup (8 when the eight-channel port opens, else 2).
 unsigned audioCapacity=2;
@@ -163,7 +165,7 @@ constexpr unsigned long long touchpadNoticeUs=2500000;
 bool padConnected=false;
 char pendingSearch[128]{};
 char shownSearch[128]{};
-struct Request { int index=-1; int source=-1; int direction=1; bool hasSettings=false; opennow::StreamSettings settings{}; char region[opennow::regionNameSize]{}; unsigned regionRequest=0; };
+struct Request { int index=-1; int source=-1; int direction=1; bool hasSettings=false; opennow::StreamSettings settings{}; char region[opennow::regionNameSize]{}; unsigned regionRequest=0; char providerId[opennow::providerIdSize]{}; char providerName[opennow::providerNameSize]{}; };
 Request pendingRequest;
 char pendingRegion[opennow::regionNameSize]{};
 bool regionPending=false;
@@ -947,6 +949,15 @@ void* worker(void*) {
     std::snprintf(restoring.message,sizeof(restoring.message),"Checking saved NVIDIA login...");
     publish(restoring);
     login.restore(id,sceKernelGetProcessTime()/1000000);
+    cloud.setProvider(login.providerId());
+    opennow::ProviderView providers=opennow::defaultProviderView();
+    bool providersAttempted=false;
+    const auto publishProviders=[&]{
+        pthread_mutex_lock(&viewMutex);
+        publishedProviders=providers;
+        pthread_mutex_unlock(&viewMutex);
+    };
+    publishProviders();
     bool catalogLoaded=false,streamAttempted=false,skipCatalogRecovery=false;
     // The account's plan: read after the catalog, then every 10 minutes between sessions (play
     // time left changes); a failed read retries after a minute. Cleared with the catalog.
@@ -1064,7 +1075,7 @@ void* worker(void*) {
             }
             if(stopped||action==11) {
                 if(action==11&&hadSession&&!stopped)signOutCleanupFailed=true;
-                if(action!=18)login.cancel();
+                if(action!=18){login.cancel();if(!providers.loaded)providersAttempted=false;}
                 cloud.reset();catalogLoaded=false;streamFailure[0]=0;
             }
             refreshHttp.cancelled.store(false);
@@ -1085,10 +1096,25 @@ void* worker(void*) {
             refreshHttp.cancelled.store(true);login.stopAsync();refreshHttp.cancelled.store(false);
             if(!*cloud.session().id) {cloud.reset();catalogLoaded=false;}
             streamAttempted=false;streamFailure[0]=0;
+            const char* targetId=*request.providerId?request.providerId:opennow::defaultProviderId;
+            const char* targetName=*request.providerName?request.providerName:opennow::defaultProviderName;
             opennow::View v; v.state=State::requesting;
-            std::snprintf(v.message,sizeof(v.message),"Contacting NVIDIA securely..."); publish(v);
-            if (!login.restore(id,sceKernelGetProcessTime()/1000000))
-                login.begin(id,sceKernelGetProcessTime()/1000000);
+            std::snprintf(v.providerName,sizeof(v.providerName),"%s",targetName);
+            std::snprintf(v.message,sizeof(v.message),"Contacting %s securely...",opennow::isDefaultProvider(targetId)?"NVIDIA":targetName); publish(v);
+            if (!login.restore(id,sceKernelGetProcessTime()/1000000)) {
+                cloud.setProvider(targetId);
+                login.begin(id,sceKernelGetProcessTime()/1000000,targetId,targetName);
+            } else {
+                cloud.setProvider(login.providerId());
+            }
+        }
+        const auto loginState=login.view().state;
+        const bool onSignInIdle=loginState!=State::authenticated&&loginState!=State::waiting&&loginState!=State::requesting;
+        if((action==22||(!providersAttempted&&!forwardLaunchMode.load()))&&onSignInIdle) {
+            providers.loading=true;publishProviders();
+            cloud.fetchProviders(providers);
+            providersAttempted=true;
+            publishProviders();
         }
         if(action==16&&request.hasSettings)store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);
         if(action==17)store.reset(OPENNOW_SETTINGS_PATH);
@@ -1600,6 +1626,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::uint64_t rumbleSession=0;
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
     static opennow::NetworkView network;
+    static opennow::ProviderView providers;
     static char stats[sizeof(publishedStats)];
     static char levels[sizeof(publishedLevels)];
     unsigned cancelledRegion=0;
@@ -1611,7 +1638,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
-    network=publishedNetwork;askBeforeClose=closeConfirmWanted;
+    network=publishedNetwork;providers=publishedProviders;askBeforeClose=closeConfirmWanted;
     opennow::ui::plan=publishedSubscription;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0||std::memcmp(levels,publishedLevels,sizeof(levels))!=0;
     std::memcpy(stats,publishedStats,sizeof(stats));std::memcpy(levels,publishedLevels,sizeof(levels));
@@ -1620,6 +1647,9 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static ReportState report;static char reportNotice[sizeof(ReportNotice::text)];
     report=publishedReport;std::snprintf(reportNotice,sizeof(reportNotice),"%s",publishedNoticeCount?publishedNotices[0].text:"");
     pthread_mutex_unlock(&viewMutex);
+    if(providers.count==0)providers=opennow::defaultProviderView();
+    if(selectedProviderIndex>=providers.count)selectedProviderIndex=0;
+    providers.selected=selectedProviderIndex;
     if(v.state!=State::authenticated||streaming||sessionOwned)regionPending=false;
     if(regionPending&&(network.selectionRequest==regionSequence||cancelledRegion==regionSequence))regionPending=false;
     if(regionPending) {
@@ -1905,7 +1935,21 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
-    } else if (!streaming && (pressed&PS5_PAD_BUTTON_CROSS) && v.state!=State::waiting && v.state!=State::requesting && v.state!=State::authenticated) submit(1,{});
+    } else if (!streaming && screen==Screen::signIn && v.state!=State::waiting && v.state!=State::requesting && providers.count>1 && (pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT))) {
+        const int delta=(pressed&PS5_PAD_BUTTON_RIGHT)?1:-1;
+        selectedProviderIndex=(selectedProviderIndex+providers.count+delta)%providers.count;
+        providers.selected=selectedProviderIndex;
+        pressed&=~(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT);
+    } else if (!streaming && screen==Screen::signIn && v.state!=State::waiting && v.state!=State::requesting && providers.count<=1 && !providers.loading && (pressed&PS5_PAD_BUTTON_SQUARE)) {
+        submit(22,{});
+        pressed&=~PS5_PAD_BUTTON_SQUARE;
+    } else if (!streaming && (pressed&PS5_PAD_BUTTON_CROSS) && v.state!=State::waiting && v.state!=State::requesting && v.state!=State::authenticated) {
+        Request req;
+        const auto& chosen=opennow::selectedProvider(providers);
+        std::snprintf(req.providerId,sizeof(req.providerId),"%s",chosen.idpId);
+        std::snprintf(req.providerName,sizeof(req.providerName),"%s",chosen.name);
+        submit(1,req);
+    }
     if(v.state==State::authenticated&&!streaming&&!sessionOwned&&pressed) {
         if(screen==Screen::streamEnded) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
@@ -2074,6 +2118,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::ui::SettingsInfo previousSettings;
     static opennow::ui::AudioInfo previousAudio;
     static opennow::NetworkView previousNetwork;
+    static opennow::ProviderView previousProviders;
     static opennow::Subscription previousPlan;
     static ReportState previousReport;
     static char previousReportNotice[sizeof(ReportNotice::text)];
@@ -2135,13 +2180,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
        previousReady==inputReady&&previousKeyboard==keyboard.open&&previousAsk==askBeforeClose&&diskSame&&previousTile==tile.revision&&
-       std::memcmp(&previousNetwork,&network,sizeof(network))==0&&previousPlan==opennow::ui::plan&&previousReport==report&&
+       std::memcmp(&previousNetwork,&network,sizeof(network))==0&&std::memcmp(&previousProviders,&providers,sizeof(providers))==0&&previousPlan==opennow::ui::plan&&previousReport==report&&
        std::strcmp(previousReportNotice,reportNotice)==0)
         return false;
     previousReport=report;std::snprintf(previousReportNotice,sizeof(previousReportNotice),"%s",reportNotice);
     first=false;previous=v;previousCloud=cv;previousLibrary=lv;previousDefaults=defaults;previousLaunch=launch;previousDisk=disk;
     previousSettings=settings;previousAudio=audio;previousArt=artGeneration;previousTile=tile.revision;previousReady=inputReady;previousKeyboard=keyboard.open;
-    previousNetwork=network;previousAsk=askBeforeClose;previousPlan=opennow::ui::plan;
+    previousNetwork=network;previousProviders=providers;previousAsk=askBeforeClose;previousPlan=opennow::ui::plan;
 #ifndef OPENNOW_HOST_PREVIEW
     const char* output=opennow::gpu::outputLabel();
 #else
@@ -2173,7 +2218,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #else
         "",false,
 #endif
-        reportText,reportReady,reportNotice,hasLastLaunch});
+        reportText,reportReady,reportNotice,hasLastLaunch,&providers});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -2233,7 +2278,25 @@ int main(int argc,char** argv) {
     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Choose a game and store");
     if(name.rfind("signin",0)==0) {
         published=opennow::View{};
-        if(name=="signin-code") {
+        publishedProviders=opennow::defaultProviderView();
+        publishedProviders.loaded=true;
+        publishedProviders.count=4;
+        std::snprintf(publishedProviders.items[1].idpId,opennow::providerIdSize,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs");
+        std::snprintf(publishedProviders.items[1].code,opennow::providerCodeSize,"GCS");
+        std::snprintf(publishedProviders.items[1].name,opennow::providerNameSize,"GFN.AM");
+        publishedProviders.items[1].priority=16;
+        std::snprintf(publishedProviders.items[2].idpId,opennow::providerIdSize,"QwbAt7Fqmb5vmdOCuXtIlAF3YOACR4rot7xirVFlnkE");
+        std::snprintf(publishedProviders.items[2].code,opennow::providerCodeSize,"STR");
+        std::snprintf(publishedProviders.items[2].name,opennow::providerNameSize,"StarHub");
+        publishedProviders.items[2].priority=9;
+        std::snprintf(publishedProviders.items[3].idpId,opennow::providerIdSize,"Q0g4IWPZrHIiXS2nh3I5fg59Aq09xhtd5xjd19nhJJM");
+        std::snprintf(publishedProviders.items[3].code,opennow::providerCodeSize,"BPC");
+        std::snprintf(publishedProviders.items[3].name,opennow::providerNameSize,"Brothers Pictures");
+        publishedProviders.items[3].priority=19;
+        if(name=="signin-partner") {
+            selectedProviderIndex=1;
+            publishedProviders.selected=1;
+        } else if(name=="signin-code") {
             published.state=State::waiting;published.expiresIn=892;
             std::snprintf(published.code,sizeof(published.code),"K7QX-4MZP");
             std::snprintf(published.url,sizeof(published.url),"https://static-login.nvidia.com/service/gfn/pin");
@@ -2288,7 +2351,8 @@ int main(int argc,char** argv) {
         if(name.rfind("settings-display",0)==0)settingsPane=SettingsPane::display;
         if(name=="settings-display-audio"){settingsContent=true;draft.audio_mode=opennow::audio::Mode::surround51;publishedAudio={8,6,6,false};}
         if(name=="settings-display-negotiated")publishedAudio={2,2,2,false};
-        if(name=="settings-account"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
+        if(name=="settings-account"||name=="settings-account-partner"||name=="settings-signout"){settingsPane=SettingsPane::account;settingsContent=true;}
+        if(name=="settings-account-partner")std::snprintf(published.providerName,sizeof(published.providerName),"GFN.AM");
         if(name=="settings-signout")confirmSignOut=true;
         if(name=="settings-account-plan"||name=="settings-stream-plan") {
             auto& plan=publishedSubscription;

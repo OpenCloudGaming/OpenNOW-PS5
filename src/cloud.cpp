@@ -494,6 +494,86 @@ void Cloud::reset() noexcept {
     for(auto& cursor:browseCursors_)cursor[0]=0;
     for(auto& cursor:libraryCursors_)cursor[0]=0;
 }
+void Cloud::setProvider(const char* idpId) noexcept {
+    const char* target=validProviderId(idpId)?idpId:defaultProviderId;
+    if(!std::strcmp(providerId(),target))return;
+    copy(providerId_,target);
+    base_[0]=allocationBase_[0]=vpc_[0]=0;
+    network_.count=0;network_.preferred[0]=0;
+    network_.endpoint[0]=network_.server[0]=network_.error[0]=0;
+    for(unsigned i=0;i<maxRegions;++i){network_.latencyMs[i]=0;regionOrigins_[i][0]=0;}
+}
+bool parseProviders(const Response& r,ProviderView& out) noexcept {
+    if(r.error||r.status!=200)return false;
+    Json j(r);
+    const cJSON* endpoints=obj(obj(j.p,"gfnServiceInfo"),"gfnServiceEndpoints");
+    if(!cJSON_IsArray(endpoints))return false;
+    ProviderView parsed;
+    const cJSON* entry;
+    cJSON_ArrayForEach(entry,endpoints) {
+        const char* id=str(entry,"idpId");
+        const char* url=str(entry,"streamingServiceUrl");
+        if(!validProviderId(id)||!trustedCloudUrl(url))continue;
+        bool duplicate=false;
+        for(unsigned i=0;i<parsed.count;++i)if(!std::strcmp(parsed.items[i].idpId,id)){duplicate=true;break;}
+        if(duplicate||parsed.count>=maxProviders)continue;
+        ProviderEntry item;
+        copy(item.idpId,id);
+        const char* rawCode=str(entry,"loginProviderCode");
+        if(!*rawCode)rawCode=str(entry,"loginProvider");
+        sanitizeProviderText(item.code,sizeof(item.code),rawCode);
+        const char* rawName=str(entry,"loginProviderDisplayName");
+        if(!*rawName)rawName=str(entry,"loginProvider");
+        if(!*rawName)rawName=rawCode;
+        sanitizeProviderText(item.name,sizeof(item.name),rawName);
+        if(!*item.name)copy(item.name,isDefaultProvider(id)?defaultProviderName:"Alliance partner");
+        int priority=0;
+        if(integer(obj(entry,"loginProviderPriority"),priority))item.priority=priority;
+        parsed.items[parsed.count++]=item;
+    }
+    if(!parsed.count)return false;
+    bool hasDefault=false;
+    for(unsigned i=0;i<parsed.count;++i)if(isDefaultProvider(parsed.items[i].idpId)){hasDefault=true;break;}
+    if(!hasDefault&&parsed.count<maxProviders) {
+        ProviderEntry def;
+        copy(def.idpId,defaultProviderId);
+        copy(def.code,defaultProviderCode);
+        copy(def.name,defaultProviderName);
+        def.priority=1;
+        parsed.items[parsed.count++]=def;
+    }
+    std::sort(parsed.items,parsed.items+parsed.count,[](const ProviderEntry& a,const ProviderEntry& b){
+        const bool aDef=isDefaultProvider(a.idpId),bDef=isDefaultProvider(b.idpId);
+        if(aDef!=bDef)return aDef;
+        if(a.priority!=b.priority)return a.priority<b.priority;
+        return std::strcmp(a.name,b.name)<0;
+    });
+    parsed.selected=0;
+    parsed.loaded=true;
+    out=parsed;
+    return true;
+}
+bool Cloud::fetchProviders(ProviderView& out) noexcept {
+    char previousId[providerIdSize]{};
+    if(out.count>0&&out.selected<out.count&&validProviderId(out.items[out.selected].idpId))
+        copy(previousId,out.items[out.selected].idpId);
+    auto r=request_(context_,"GET","https://pcs.geforcenow.com/v1/serviceUrls",nullptr,nullptr,nullptr);
+    ProviderView parsed;
+    if(r.error||!parseProviders(r,parsed)) {
+        if(!out.count)out=defaultProviderView();
+        out.loading=false;
+        copy(out.error,r.error&&*r.error?r.error:"Unable to load alliance partners");
+        return false;
+    }
+    if(*previousId) {
+        for(unsigned i=0;i<parsed.count;++i)
+            if(!std::strcmp(parsed.items[i].idpId,previousId)){parsed.selected=i;break;}
+    }
+    out=parsed;
+    out.loading=false;
+    out.error[0]=0;
+    return true;
+}
 bool Cloud::selectRegion(const char* name) noexcept {
     if(!validRegionName(name)||*session_.id||view_.state==CloudState::starting||view_.state==CloudState::queued||view_.state==CloudState::ready)return false;
     if(std::strcmp(name,network_.preferred)) {
@@ -538,13 +618,13 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
     {
         Json j(r);
         const cJSON* entry;cJSON_ArrayForEach(entry,obj(obj(j.p,"gfnServiceInfo"),"gfnServiceEndpoints")) {
-            if(!std::strcmp(str(entry,"idpId"),"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg")) {
+            if(!std::strcmp(str(entry,"idpId"),providerId())) {
                 if(trustedCloudUrl(str(entry,"streamingServiceUrl")))copy(discoveredBase,str(entry,"streamingServiceUrl"));
                 break;
             }
         }
     }
-    if(!*discoveredBase)return failTarget("NVIDIA streaming endpoint unavailable");
+    if(!*discoveredBase)return failTarget(isDefaultProvider(providerId())?"NVIDIA streaming endpoint unavailable":"Partner streaming endpoint unavailable");
     auto n=std::strlen(discoveredBase);if(discoveredBase[n-1]!='/'&&n+1<sizeof(discoveredBase)){discoveredBase[n]='/';discoveredBase[n+1]=0;}
     char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",discoveredBase);
     r=request_(context_,"GET",url,nullptr,jwt,device);

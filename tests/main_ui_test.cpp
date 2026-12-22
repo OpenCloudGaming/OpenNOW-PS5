@@ -1148,6 +1148,30 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
+    // Sign-in provider selector: default NVIDIA, cycle Left/Right, submit partner metadata, reload when alone.
+    publishedProviders=opennow::defaultProviderView();
+    publishedProviders.loaded=true;publishedProviders.count=2;
+    std::snprintf(publishedProviders.items[1].idpId,opennow::providerIdSize,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs");
+    std::snprintf(publishedProviders.items[1].code,opennow::providerCodeSize,"GCS");
+    std::snprintf(publishedProviders.items[1].name,opennow::providerNameSize,"GFN.AM");
+    selectedProviderIndex=0;
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==1&&command.load()==0);
+    Request signInReq;
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take(signInReq)==1&&!std::strcmp(signInReq.providerId,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs")&&!std::strcmp(signInReq.providerName,"GFN.AM"));
+    press(PS5_PAD_BUTTON_LEFT);assert(selectedProviderIndex==0&&command.load()==0);
+    published.state=State::waiting;
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==0&&command.load()==0);
+    published.state=State::idle;
+    publishedProviders=opennow::defaultProviderView();selectedProviderIndex=0;
+    std::snprintf(publishedProviders.error,sizeof(publishedProviders.error),"offline");
+    press(PS5_PAD_BUTTON_SQUARE);assert(take()==22);
+    publishedProviders=opennow::defaultProviderView();
+    // Render Account pane with an Alliance Partner badge.
+    published.state=State::authenticated;std::snprintf(published.providerName,sizeof(published.providerName),"GFN.AM");
+    section=Section::settings;settingsPane=SettingsPane::account;settingsContent=true;testButtons=0;draw(canvas);
+    published.providerName[0]=0;section=Section::library;settingsContent=false;
+    published.state=State::failed;
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==1);
     published.state=State::waiting;

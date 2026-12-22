@@ -710,7 +710,54 @@ static void subscriptionTests() {
  mesUrl.clear();
  assert(!cloud.fetchSubscription("jwt","device","a&b=c",s)&&!cloud.fetchSubscription("jwt","device","",s)&&!cloud.fetchSubscription("","device","id",s)&&mesUrl.empty());
 }
+static void providerTests() {
+ struct ProviderMock {
+  std::string serverInfoUrl;
+  bool failServiceUrls=false;
+  static Response req(void* ctx,const char*,const char* url,const char*,const char*,const char*) {
+   auto& self=*static_cast<ProviderMock*>(ctx);
+   if(std::strstr(url,"serviceUrls")) {
+    if(self.failServiceUrls)return {0,nullptr,0,"offline"};
+    return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[
+     {"idpId":"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs","loginProvider":"GCS","loginProviderCode":"GCS","loginProviderDisplayName":"GFN.AM","loginProviderPriority":16,"streamingServiceUrl":"https://am-west.gcs.geforcenow.nvidiagrid.net/"},
+     {"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","loginProvider":"NVIDIA","loginProviderCode":"NVIDIA","loginProviderDisplayName":"NVIDIA","loginProviderPriority":1,"streamingServiceUrl":"https://prod.cloudmatchbeta.nvidiagrid.net/"},
+     {"idpId":"QwbAt7Fqmb5vmdOCuXtIlAF3YOACR4rot7xirVFlnkE","loginProvider":"StarHub","loginProviderCode":"STR","loginProviderDisplayName":"StarHub","loginProviderPriority":9,"streamingServiceUrl":"https://prod.str.geforcenow.nvidiagrid.net/"},
+     {"idpId":"bad id","loginProviderDisplayName":"BadId","loginProviderPriority":2,"streamingServiceUrl":"https://prod.bad.geforcenow.nvidiagrid.net/"},
+     {"idpId":"untrusted_1","loginProviderDisplayName":"Untrusted","loginProviderPriority":3,"streamingServiceUrl":"https://evil.example/"}
+    ]}})");
+   }
+   if(std::strstr(url,"serverInfo")) {
+    self.serverInfoUrl=url;
+    return response(R"({"requestStatus":{"statusCode":1,"serverId":"NPA-GCS-EVN-01"},"metaData":[{"key":"gfn-regions","value":"Caucasus South"},{"key":"Caucasus South","value":"https://am-west.gcs.geforcenow.nvidiagrid.net"}]})");
+   }
+   if(std::strstr(url,"graphql"))return response(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})");
+   auto r=response("{}");r.status=404;return r;
+  }
+ };
+ ProviderMock mock;
+ Cloud cloud(ProviderMock::req,&mock,trust);
+ ProviderView providers=defaultProviderView();
+ assert(cloud.fetchProviders(providers)&&providers.loaded&&!providers.loading&&!*providers.error);
+ // NVIDIA Global is always index 0, invalid/untrusted entries dropped, remaining sorted by priority.
+ assert(providers.count==3&&providers.selected==0);
+ assert(isDefaultProvider(providers.items[0].idpId)&&!std::strcmp(providers.items[0].name,"NVIDIA"));
+ assert(!std::strcmp(providers.items[1].name,"StarHub")&&providers.items[1].priority==9);
+ assert(!std::strcmp(providers.items[2].name,"GFN.AM")&&providers.items[2].priority==16);
+ // Re-fetching preserves selection when the partner is still listed, and keeps previous list on failure.
+ providers.selected=2;
+ assert(cloud.fetchProviders(providers)&&providers.selected==2&&!std::strcmp(providers.items[2].name,"GFN.AM"));
+ mock.failServiceUrls=true;
+ assert(!cloud.fetchProviders(providers)&&providers.count==3&&providers.selected==2&&*providers.error);
+ mock.failServiceUrls=false;
+ // Switching provider routes discovery to that partner's streamingServiceUrl and clears stale region preference.
+ assert(cloud.selectRegion("Old Region"));
+ cloud.setProvider("z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs");
+ assert(!*cloud.network().preferred&&cloud.network().count==0);
+ cloud.load("jwt","device","");
+ assert(mock.serverInfoUrl=="https://am-west.gcs.geforcenow.nvidiagrid.net/v2/serverInfo");
+}
 int main(){
+ providerTests();
  subscriptionTests();
  regionTests();
  requestParityTests();conflictTests();retainedProfileTests();acceptedProfileTests();recoveryTests();classicRecoveryTests();progressAndCleanupTests();queueAdTests();

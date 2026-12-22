@@ -221,6 +221,52 @@ int main() {
         assert(login.restore(device,0)); assert(login.view().state == opennow::State::failed);
         assert(access(path.c_str(),F_OK) != 0);
     }
+    {
+        // Default NVIDIA Global saves as legacy 66,605-byte ONAUTH1 and restores default provider metadata.
+        signIn(path.c_str());
+        const auto legacy = contents(path.c_str());
+        assert(legacy.size() == 66605 && std::memcmp(legacy.data(),"ONAUTH1",8) == 0);
+        Fake fake{{{"/token",200,R"({"access_token":"access-legacy","expires_in":180})"},
+            {"/userinfo",200,R"({"sub":"synthetic-user"})",nullptr,"access-legacy"},
+            {"/client_token",404,"{}"}}};
+        opennow::Login login(Fake::request,&fake,path.c_str()); char device[37]{};
+        assert(login.restore(device,0));
+        assert(!std::strcmp(login.providerId(),opennow::defaultProviderId));
+        assert(!std::strcmp(login.providerName(),opennow::defaultProviderName));
+        assert(!std::strcmp(login.view().providerName,opennow::defaultProviderName));
+        assert(contents(path.c_str()).size() == 66605);
+        login.cancel();
+    }
+    {
+        // Alliance Partner saves as ONAUTH2 (66,765 bytes), survives restart and token refresh, and wipes on sign-out.
+        auto fake = fresh();
+        opennow::Login login(Fake::request,&fake,path.c_str());
+        login.begin(identity,0,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs","GFN.AM");
+        login.tick(5);
+        assert(login.view().state == opennow::State::authenticated && login.view().sessionSaved);
+        const auto savedV2 = contents(path.c_str());
+        assert(savedV2.size() == 66765 && std::memcmp(savedV2.data(),"ONAUTH2",8) == 0);
+        Fake refreshFake{{{"/token",200,R"({"access_token":"access-partner","expires_in":180})"},
+            {"/userinfo",200,R"({"sub":"synthetic-user"})",nullptr,"access-partner"},
+            {"/client_token",404,"{}"}}};
+        opennow::Login restored(Fake::request,&refreshFake,path.c_str()); char device[37]{};
+        assert(restored.restore(device,0));
+        assert(restored.view().state == opennow::State::authenticated);
+        assert(!std::strcmp(restored.providerId(),"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs"));
+        assert(!std::strcmp(restored.providerName(),"GFN.AM"));
+        assert(!std::strcmp(restored.view().providerName,"GFN.AM"));
+        // Corrupt ONAUTH2 (invalid providerId, truncated, extra byte) is rejected cleanly.
+        auto badId = savedV2;
+        std::memcpy(badId.data() + 66605, "bad id!", 8);
+        for (const auto& bad : {badId, savedV2.substr(0,savedV2.size()-1), savedV2 + "x"}) {
+            FILE* file = std::fopen(path.c_str(),"wb"); assert(file);
+            assert(std::fwrite(bad.data(),1,bad.size(),file) == bad.size()); std::fclose(file);
+            Fake none; opennow::Login check(Fake::request,&none,path.c_str()); char dev[37]{};
+            assert(!check.restore(dev,0) && none.calls == 0);
+        }
+        restored.cancel();
+        assert(access(path.c_str(),F_OK) != 0);
+    }
     assert(rmdir(directory) == 0);
     std::puts("GFN persistence, restart, renewal, outage and sign-out regressions passed");
 }

@@ -106,5 +106,43 @@ int main() {
         opennow::Login login(Fake::request,&f); login.begin("id",0); login.tick(5);
         assert(login.view().state == State::authenticated && !std::strcmp(login.cloudToken(),id.c_str()));
     }
+    {
+        // Alliance partner provider ID is forwarded in /device/authorize and exposed on Login & View.
+        std::string lastBody;
+        struct PartnerFake {
+            std::string* body;
+            unsigned calls=0;
+            static opennow::Response request(void* p,const char*,const char* url,const char* body,const char*,const char*) {
+                auto& self=*static_cast<PartnerFake*>(p);
+                if (std::strstr(url,"/client_token")) return {404,nullptr,0,nullptr};
+                if (self.calls==0) *self.body=body?body:"";
+                ++self.calls;
+                static std::string c=challenge,tok=R"({"access_token":"test-token"})",usr=R"({"sub":"partner-user"})";
+                if (self.calls==1) return {200,c.data(),c.size(),nullptr};
+                if (self.calls==2) return {200,tok.data(),tok.size(),nullptr};
+                return {200,usr.data(),usr.size(),nullptr};
+            }
+        } pf{&lastBody};
+        opennow::Login login(PartnerFake::request,&pf);
+        login.begin("test-device",100,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs","GFN.AM");
+        assert(lastBody.find("idp_id=z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs")!=std::string::npos);
+        assert(!std::strcmp(login.providerId(),"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs"));
+        assert(!std::strcmp(login.providerName(),"GFN.AM"));
+        assert(!std::strcmp(login.view().providerName,"GFN.AM"));
+        login.tick(105);
+        assert(login.view().state==State::authenticated && !std::strcmp(login.view().providerName,"GFN.AM"));
+        // Default call uses NVIDIA Global idp_id.
+        PartnerFake df{&lastBody};
+        opennow::Login def(PartnerFake::request,&df);
+        def.begin("test-device",100);
+        assert(lastBody.find(std::string("idp_id=")+opennow::defaultProviderId)!=std::string::npos);
+        assert(!std::strcmp(def.providerId(),opennow::defaultProviderId));
+        assert(!std::strcmp(def.providerName(),opennow::defaultProviderName));
+        // Invalid provider IDs are rejected before any HTTP call.
+        PartnerFake bad{&lastBody};
+        opennow::Login invalid(PartnerFake::request,&bad);
+        invalid.begin("test-device",100,"bad id&x","Bad");
+        assert(invalid.view().state==State::failed && bad.calls==0);
+    }
     std::puts("GFN authorization regression tests passed");
 }

@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdio>
 #include "gfn.hpp"
+#include "provider.hpp"
 #include "region.hpp"
 #include "subscription.hpp"
 #include "stream/stream_settings.hpp"
@@ -100,6 +101,9 @@ public:
     bool allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept;
     const char* allocationError() const noexcept {return allocationError_;}
     void reset() noexcept;
+    void setProvider(const char* idpId) noexcept;
+    const char* providerId() const noexcept {return *providerId_?providerId_:defaultProviderId;}
+    bool fetchProviders(ProviderView& out) noexcept;
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;
     // Times one HTTPS request to each discovered region (bounded to about 12 s in total). Returns the number measured.
@@ -140,6 +144,7 @@ private:
     NetworkView network_{};
     StreamSettings allocationSettings_{};
     char base_[512]{},vpc_[128]{},search_[128]{};
+    char providerId_[providerIdSize]{};
     char allocationBase_[512]{},regionOrigins_[maxRegions][272]{};
     char controlBase_[512]{};
     char allocationError_[192]{};
@@ -154,6 +159,7 @@ private:
     std::uint64_t nextPoll_=0;
 };
 bool trustedCloudUrl(const char*) noexcept;
+bool parseProviders(const Response&,ProviderView&) noexcept;
 bool parseCatalog(const Response&,CloudView&,char*,std::size_t,bool ownedOnly=false) noexcept;
 bool ownedLibraryStatus(const char* status) noexcept;
 bool artworkUrl(const char* url) noexcept;
