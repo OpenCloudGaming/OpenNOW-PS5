@@ -58,8 +58,8 @@ The unmodified template inputs have these SHA-256 pins:
 
 The application build uses LLVM/Clang/lld, zlib 1.3.2, and the public
 [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk). The bootstrapper
-downloads SDK v0.42 after verifying SHA-256
-`8cfbc7cd5811e719eb4f0c47eea668d3dc7b40bc8ab11c4a5031d40c23ec02da`.
+downloads SDK v0.50 after verifying SHA-256
+`2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2`.
 It downloads zlib 1.3.2 from the upstream source archive after verifying
 SHA-256 `bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16`
 and compiles its static archive locally. Both dependencies remain under ignored
@@ -72,7 +72,7 @@ upstream. The 0.2 application statically links libc++, libc++abi and libunwind f
 
 The independent `opennow-tile-installer.elf` also statically links the public
 SDK's ordinary payload CRT and libc, plus its C++ runtime. Corresponding SDK
-source is revision `4eb701204fc3f8d31e84cf8ca272974e2be9c867` at
+source is revision `4122b714c7e7a9449d403812b9d640bf7a55af3f` at
 `https://github.com/ps5-payload-dev/sdk`. The SDK is GPL-3.0-or-later except
 where individual files state other terms, including retained FreeBSD notices;
 LLVM runtime notices remain applicable. No Sony runtime is included.
