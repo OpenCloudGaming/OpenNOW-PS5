@@ -9,6 +9,8 @@
 struct cJSON;
 namespace opennow {
 using TrustEndpoint=bool(*)(void*,const char*);
+// True when the host name has an address. Null assumes it does.
+using ResolveHost=bool(*)(void*,const char*);
 struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{}; bool owned=false,supportsPersistence=false;
     // Catalog variant features (diagnostics, classic HDR log): how many, and the first key naming
     // HDR with its value (1 on, 0 off, -1 no such key). Not part of the forwarder entry.
@@ -78,7 +80,7 @@ bool parseSubscription(const Response&,Subscription&) noexcept;
 enum class AdAction { start=1, pause=2, resume=3, finish=4, cancel=5 };
 class Cloud {
 public:
-    Cloud(Request r,void* c,TrustEndpoint trust=nullptr):request_(r),context_(c),trust_(trust){}
+    Cloud(Request r,void* c,TrustEndpoint trust=nullptr,ResolveHost resolve=nullptr):request_(r),context_(c),trust_(trust),resolve_(resolve){}
     void load(const char* jwt,const char* device,const char* search="",bool next=false) noexcept;
     void loadPage(CatalogSource source,unsigned page,const char* jwt,const char* device,int direction=1) noexcept;
     void select(int delta) noexcept;
@@ -140,6 +142,7 @@ private:
     Request request_;void* context_;
     QueueAd ad_{};
     TrustEndpoint trust_;
+    ResolveHost resolve_;
     CloudView view_{},library_{};Session session_{};
     NetworkView network_{};
     StreamSettings allocationSettings_{};

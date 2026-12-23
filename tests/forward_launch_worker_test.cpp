@@ -139,6 +139,7 @@ StreamSettings bestSettings() noexcept {return settingsFor(StreamProfile::compat
 namespace opennow {
 Http::Http() noexcept {buffer_=reinterpret_cast<char*>(this);}
 Http::~Http()=default;
+bool Http::resolves(void*,const char*) noexcept {return true;}
 bool Http::allowCloudEndpoint(void*,const char* url) noexcept {
     assert(!std::strcmp(url,"https://test.geforcenow.com/")||!std::strcmp(url,"https://west.geforcenow.com/")||!std::strcmp(url,"https://east.geforcenow.com/"));
     return true;

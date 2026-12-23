@@ -767,8 +767,92 @@ static void providerTests() {
  cloud.load("jwt","device","");
  assert(mock.serverInfoUrl=="https://am-west.gcs.geforcenow.nvidiagrid.net/v2/serverInfo");
 }
+// One partner endpoint; hosts in unreachable fail at the transport level, those in unresolved have no address.
+struct PartnerMock {
+ std::string id,serviceUrl,serverInfo=R"({"requestStatus":{"statusCode":1,"serverId":"NP-PARTNER-01"},"metaData":[]})";
+ std::string unreachable,unresolved,catalogBody,mes;
+ long infoStatus=200;
+ std::vector<std::string> infos,resolved;
+ static Response req(void* ctx,const char*,const char* url,const char* body,const char*,const char*) {
+  auto& self=*static_cast<PartnerMock*>(ctx);
+  static std::string services;
+  if(std::strstr(url,"serviceUrls")) {
+   services=R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":")"+self.id+R"(","loginProviderDisplayName":"Partner","streamingServiceUrl":")"+self.serviceUrl+"\"}]}}";
+   return response(services.c_str());
+  }
+  if(std::strstr(url,"serverInfo")) {
+   self.infos.emplace_back(url);
+   if(!self.unreachable.empty()&&std::strstr(url,self.unreachable.c_str()))return {0,nullptr,0,"Connection timed out"};
+   auto r=response(self.serverInfo.c_str());r.status=self.infoStatus;return r;
+  }
+  if(std::strstr(url,"mes.geforcenow.com")){self.mes=url;return response(R"({"membershipTier":"ULTIMATE"})");}
+  if(std::strstr(url,"graphql")){self.catalogBody=body;return response(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})");}
+  auto r=response("{}");r.status=404;return r;
+ }
+ static bool resolve(void* ctx,const char* host) {
+  auto& self=*static_cast<PartnerMock*>(ctx);self.resolved.emplace_back(host);return self.unresolved!=host;
+ }
+};
+static void digevoFallbackTests() {
+ const std::string idp="IsvVBA3Aj8KZ7gwwuRUhB6-tOF2o2F1wncD-XjYv100",host="prod.dig.geforcenow.nvidiagrid.net";
+ const std::string native="https://"+host+"/v2/serverInfo",fallback="https://latam-west.dig.geforcenow.nvidiagrid.net/v2/serverInfo";
+ const auto connect=[&](PartnerMock& mock,ResolveHost resolve=PartnerMock::resolve) {
+  if(mock.id.empty())mock.id=idp;
+  if(mock.serviceUrl.empty())mock.serviceUrl="https://"+host+"/";
+  Cloud cloud(PartnerMock::req,&mock,nullptr,resolve);cloud.setProvider(mock.id.c_str());cloud.load("jwt","device","");
+  return std::pair{cloud.view().state,std::string(cloud.network().endpoint)};
+ };
+ using Urls=std::vector<std::string>;
+ { // Resolvable: the advertised host stays, whether or not a resolver is wired.
+  PartnerMock mock;const auto [state,endpoint]=connect(mock);
+  assert(state==CloudState::catalog&&endpoint=="https://"+host+"/"&&mock.infos==Urls{native}&&mock.resolved==Urls{host});
+  PartnerMock bare;assert(connect(bare,nullptr).first==CloudState::catalog&&bare.infos==Urls{native});
+ }
+ { // No address: the dead host is never requested.
+  for(const char* slash:{"","/"}) {
+   PartnerMock mock;mock.serviceUrl="https://"+host+slash;mock.unresolved=host;const auto [state,endpoint]=connect(mock);
+   assert(state==CloudState::catalog&&endpoint=="https://latam-west.dig.geforcenow.nvidiagrid.net/"&&mock.infos==Urls{fallback});
+  }
+ }
+ { // An address that does not answer falls back too; an HTTP error is an answer and does not.
+  PartnerMock mock;mock.unreachable=host;assert(connect(mock).first==CloudState::catalog&&mock.infos==(Urls{native,fallback}));
+  PartnerMock refused;refused.infoStatus=503;assert(connect(refused).first==CloudState::failed&&refused.infos==Urls{native});
+  PartnerMock dead;dead.unreachable=".dig.geforcenow";assert(connect(dead).first==CloudState::failed&&dead.infos==(Urls{native,fallback}));
+ }
+ { // Once Digevo advertises another host, or for any other partner, nothing is resolved or replaced.
+  PartnerMock moved;moved.serviceUrl="https://new.dig.geforcenow.nvidiagrid.net/";moved.unreachable="new.dig";
+  assert(connect(moved).first==CloudState::failed&&moved.resolved.empty()&&moved.infos.size()==1);
+  PartnerMock other;other.id="partner_A";other.unresolved=other.unreachable=host;
+  assert(connect(other).first==CloudState::failed&&other.resolved.empty()&&other.infos==Urls{native});
+ }
+}
+static void partnerVpcTests() {
+ const auto vpc=[](const PartnerMock& mock) {
+  auto* root=cJSON_Parse(mock.catalogBody.c_str());
+  const std::string value=cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root,"variables"),"vpcId")->valuestring;
+  cJSON_Delete(root);return value;
+ };
+ // The service URL has no trailing slash here: the provider is listed and reached all the same.
+ PartnerMock mock;mock.id="partner_A";mock.serviceUrl="https://prod.str.geforcenow.nvidiagrid.net";
+ Cloud cloud(PartnerMock::req,&mock);cloud.setProvider("partner_A");
+ ProviderView providers=defaultProviderView();
+ assert(cloud.fetchProviders(providers)&&providers.count==2&&!std::strcmp(providers.items[1].idpId,"partner_A"));
+ Subscription plan;
+ cloud.load("jwt","device","");
+ assert(mock.infos.back()=="https://prod.str.geforcenow.nvidiagrid.net/v2/serverInfo"&&vpc(mock)=="NP-PARTNER-01");
+ assert(cloud.fetchSubscription("jwt","device","user",plan)&&mock.mes.ends_with("&vpcId=NP-PARTNER-01&userId=user"));
+ // Without a serverId only NVIDIA Global falls back to GFN-PC.
+ for(const char* info:{R"({"requestStatus":{"statusCode":1},"metaData":[]})",R"({"requestStatus":{"statusCode":1,"serverId":""},"metaData":[]})"})
+  for(const char* id:{"partner_A",defaultProviderId}) {
+   mock.id=id;mock.serverInfo=info;mock.catalogBody.clear();
+   Cloud fresh(PartnerMock::req,&mock);fresh.setProvider(id);fresh.load("jwt","device","");
+   const bool global=isDefaultProvider(id);
+   assert(fresh.view().state==CloudState::catalog&&vpc(mock)==(global?"GFN-PC":""));
+   assert(fresh.fetchSubscription("jwt","device","user",plan)&&mock.mes.ends_with(global?"en_US&vpcId=GFN-PC&userId=user":"en_US&userId=user"));
+  }
+}
 int main(){
- providerTests();
+ providerTests();digevoFallbackTests();partnerVpcTests();
  subscriptionTests();
  regionTests();
  requestParityTests();conflictTests();retainedProfileTests();acceptedProfileTests();recoveryTests();classicRecoveryTests();progressAndCleanupTests();queueAdTests();
@@ -822,8 +906,8 @@ int main(){
   const auto posts=audioMock.posts;
   for(unsigned bad:{0u,3u,8u}){client.launch("fixture-jwt","fixture-device",10,StreamSettings{},bad);assert(client.view().launchError&&audioMock.posts==posts);client.dismissLaunchError();}
  }
- assert(trustedCloudUrl("https://games.geforce.com/graphql"));
- for(const char* bad:{"http://games.geforce.com/graphql","https://games.geforce.com.evil.test/graphql","https://evil.test/@games.geforce.com/","https://geforce.com@evil.test/","https://games.geforce.com:443/"})assert(!trustedCloudUrl(bad));
+ assert(trustedCloudUrl("https://games.geforce.com/graphql")&&trustedCloudUrl("https://prod.str.geforcenow.nvidiagrid.net"));
+ for(const char* bad:{"https://evil.test","https://geforce.com.evil.test","https://evil.test?.geforce.com/","https://evil.test#.geforce.com","https://games.geforce.com?x=1","http://games.geforce.com/graphql","https://games.geforce.com.evil.test/graphql","https://evil.test/@games.geforce.com/","https://geforce.com@evil.test/","https://games.geforce.com:443/"})assert(!trustedCloudUrl(bad));
  CloudView view;char cursor[128]{};
  assert(!parseCatalog(response(R"({"data":{"apps":{"items":[]}}})"),view,cursor,sizeof(cursor)));
  assert(!parseCatalog(response(R"({"data":{"apps":{"pageInfo":{"hasNextPage":true,"endCursor":""},"items":[]}}})"),view,cursor,sizeof(cursor)));

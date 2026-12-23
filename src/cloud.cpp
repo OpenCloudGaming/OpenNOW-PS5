@@ -240,6 +240,12 @@ bool put(char* out,std::size_t cap,const char* in) {if(!in||std::strlen(in)>=cap
 template<std::size_t N> bool copy(char (&out)[N],const char* in){return put(out,N,in);}
 void wipeJson(cJSON* v) {for(;v;v=v->next){if(v->valuestring)secureErase(v->valuestring,std::strlen(v->valuestring));wipeJson(v->child);}}
 struct Json {cJSON* p;explicit Json(const Response& r):p(r.body?cJSON_ParseWithLengthOpts(r.body,r.length+1,nullptr,true):nullptr){}~Json(){wipeJson(p);cJSON_Delete(p);}};
+// Digevo advertises a host that does not resolve outside its network (OpenNOW#990). The fallback is
+// used only when that host is unreachable, so everyone else keeps its geo-steering.
+constexpr const char* digevoIdpId="IsvVBA3Aj8KZ7gwwuRUhB6-tOF2o2F1wncD-XjYv100";
+constexpr const char* digevoStaleHost="prod.dig.geforcenow.nvidiagrid.net";
+constexpr const char* digevoStaleOrigin="https://prod.dig.geforcenow.nvidiagrid.net/";
+constexpr const char* digevoFallbackUrl="https://latam-west.dig.geforcenow.nvidiagrid.net/";
 struct RegionList {
     char names[maxRegions][regionNameSize]{},origins[maxRegions][272]{};
     unsigned count=0;
@@ -356,7 +362,7 @@ bool signalingAddress(char* out,std::size_t capacity,const cJSON* connection,con
 }
 bool trustedCloudUrl(const char* url) noexcept {
     if(std::strncmp(url,"https://",8))return false;
-    auto* start=url+8;auto* end=std::strchr(start,'/');if(!end)return false;
+    auto* start=url+8;auto* end=start+std::strcspn(start,"/?#");if(*end&&*end!='/')return false;
     for(auto* p=url;*p;++p)if(static_cast<unsigned char>(*p)<=32||*p=='\\'||*p=='@')return false;
     const auto n=static_cast<std::size_t>(end-start);
     for(auto* suffix:{".geforcenow.com",".nvidiagrid.net",".geforce.com"}) {
@@ -448,9 +454,10 @@ bool parseSubscription(const Response& r,Subscription& out) noexcept {
 }
 bool Cloud::fetchSubscription(const char* jwt,const char* device,const char* userId,Subscription& out) noexcept {
     if(!jwt||!*jwt||!queryToken(userId,256))return false;
-    const char* vpc=queryToken(vpc_,sizeof(vpc_))?vpc_:"GFN-PC";
+    // GFN-PC is an NVIDIA Global VPC: a partner's unknown VPC is left out instead.
+    const char* vpc=queryToken(vpc_,sizeof(vpc_))?vpc_:isDefaultProvider(providerId())?"GFN-PC":"";
     char url[512];
-    std::snprintf(url,sizeof(url),"https://mes.geforcenow.com/v4/subscriptions?serviceName=gfn_pc&languageCode=en_US&vpcId=%s&userId=%s",vpc,userId);
+    std::snprintf(url,sizeof(url),"https://mes.geforcenow.com/v4/subscriptions?serviceName=gfn_pc&languageCode=en_US%s%s&userId=%s",*vpc?"&vpcId=":"",vpc,userId);
     return parseSubscription(request_(context_,"GET",url,nullptr,jwt,device),out);
 }
 bool parseCatalog(const Response& r,CloudView& out,char* cursor,std::size_t capacity,bool ownedOnly) noexcept {
@@ -618,14 +625,21 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
     }
     if(!*discoveredBase)return failTarget(isDefaultProvider(providerId())?"NVIDIA streaming endpoint unavailable":"Partner streaming endpoint unavailable");
     auto n=std::strlen(discoveredBase);if(discoveredBase[n-1]!='/'&&n+1<sizeof(discoveredBase)){discoveredBase[n]='/';discoveredBase[n+1]=0;}
-    char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",discoveredBase);
-    r=request_(context_,"GET",url,nullptr,jwt,device);
+    const auto serverInfo=[&]{
+        char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",discoveredBase);
+        return request_(context_,"GET",url,nullptr,jwt,device);
+    };
+    const bool digevo=!std::strcmp(providerId(),digevoIdpId)&&sameCloudControlOrigin(discoveredBase,digevoStaleOrigin);
+    const bool resolved=!digevo||!resolve_||resolve_(context_,digevoStaleHost);
+    if(resolved)r=serverInfo();
+    if(digevo&&(!resolved||r.error)){copy(discoveredBase,digevoFallbackUrl);r=serverInfo();}
     if(r.error)return failTarget(r.error);
     if(r.status!=200)return failTarget("Unable to read NVIDIA server information");
     {
         Json info(r);
         if(!cJSON_IsObject(info.p)||(obj(info.p,"requestStatus")&&number(obj(info.p,"requestStatus"),"statusCode")!=1))return failTarget("Invalid NVIDIA server information");
-        if(!copy(discoveredVpc,str(obj(info.p,"requestStatus"),"serverId"))||!*discoveredVpc)copy(discoveredVpc,"GFN-PC");
+        copy(discoveredVpc,str(obj(info.p,"requestStatus"),"serverId"));
+        if(!*discoveredVpc&&isDefaultProvider(providerId()))copy(discoveredVpc,"GFN-PC");
         parseRegions(info.p,regions);
     }
     copy(base_,discoveredBase);copy(vpc_,discoveredVpc);

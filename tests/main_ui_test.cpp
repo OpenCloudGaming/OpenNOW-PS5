@@ -26,6 +26,7 @@ unsigned long long sceKernelGetProcessTime() {testNow+=16000;return testNow;}
 }
 opennow::Http::Http() noexcept=default;
 opennow::Http::~Http()=default;
+bool opennow::Http::resolves(void*,const char*) noexcept {return true;}
 namespace { bool testHardware=false; }
 namespace opennow::gpu {
 bool settingsAvailable(const StreamSettings& settings) noexcept {

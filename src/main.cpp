@@ -940,7 +940,7 @@ void* worker(void*) {
     }
     random[6]=(random[6]&15)|64; random[8]=(random[8]&63)|128;
     std::snprintf(id,sizeof(id),"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",random[0],random[1],random[2],random[3],random[4],random[5],random[6],random[7],random[8],random[9],random[10],random[11],random[12],random[13],random[14],random[15]);
-    static opennow::Cloud cloud(opennow::Http::request,&http,opennow::Http::allowCloudEndpoint);
+    static opennow::Cloud cloud(opennow::Http::request,&http,opennow::Http::allowCloudEndpoint,opennow::Http::resolves);
     cloud.setKeyboardLayout(keyboardLayout);
 #ifndef OPENNOW_HOST_PREVIEW
     static opennow::Stream stream(media);

@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <netdb.h>
 #include <string>
 
 namespace {
@@ -13,6 +14,7 @@ curl_slist* requestHeaders=nullptr;
 std::map<std::string,std::string> headers;
 unsigned performed=0;
 long bodyLength=-1,timeout=0;
+bool hostKnown=true;
 void reset(){strings.clear();headers.clear();requestHeaders=nullptr;bodyLength=-1;}
 }
 namespace opennow {
@@ -56,6 +58,12 @@ extern "C" CURLcode curl_easy_getinfo(CURL*,CURLINFO info,...) {
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
+extern "C" int getaddrinfo(const char*,const char*,const addrinfo*,addrinfo** out) {
+    static addrinfo found{};
+    if(!hostKnown)return EAI_NONAME;
+    *out=&found;return 0;
+}
+extern "C" void freeaddrinfo(addrinfo*) noexcept {}
 int main() {
     opennow::Http http;assert(http.ready());
     const char* ua="GFN-PC/30.0 (Windows NT 10.0) BifrostClientSDK/4.9 (38495286)";
@@ -97,6 +105,8 @@ int main() {
     assert(!result.error&&timeout==5);
     result=opennow::Http::request(&http,"POST","https://games.geforce.com/graphql","{}","synthetic-token","synthetic-device");
     assert(!result.error&&timeout==20);
+    assert(opennow::Http::resolves(&http,"known.example"));
+    hostKnown=false;assert(!opennow::Http::resolves(&http,"unknown.example"));
     const auto before=performed;
     for(const char* token:{"bad\r\nInjected: value","bad\x7f", "bad\tvalue"}) {
         result=opennow::Http::request(&http,"GET","https://test.geforcenow.com/v2/session",nullptr,token,"synthetic-device");
