@@ -18,9 +18,9 @@ struct NativeMode {
  bool hdr;
  bool full_range=false;
 };
-// GFN's four-reference streams (both HEVC and Classic H.264) signal a five-picture DPB
-// in their SPS. Reserve six including reorder/current-picture headroom, not four references;
-// this avoids 0x811d0302 (SCE_VIDEODEC2_ERROR_OVERSIZE_DECODE) and fits within HardwareDecoder::slots.
+// Reserve six DPB pictures, including reorder/current-picture headroom.
+// A five-picture SPS was observed with GFN HEVC; apply the same headroom to H.264
+// for Classic oversize-decode errors (on-console validation pending).
 inline unsigned nativeDpbFrames(const NativeMode&) {
  return 6u;
 }
