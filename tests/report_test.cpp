@@ -31,11 +31,54 @@ void scrubbing() {
     assert(contains(out,"why? ok"));
     assert(contains(out,"[uuid]")&&contains(out,"[hex]")&&contains(out,"[jwt]")&&contains(out,"?[query]"));
     assert(contains(out,"bearer=[redacted] tail"));
-    // Diagnostic lines stay whole.
-    assert(contains(out,"CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60 frames=12 server=203.0.113.9:49005"));
+    // Diagnostic lines stay whole, but for the address.
+    assert(contains(out,"CLASSIC-PROBE stream decoder started codec=HEVC 3840x2160@60 frames=12 server=[ip]:49005"));
     assert(scrub("")=="");
     assert(scrub("token")=="token");
     assert(scrub("tokens=5")=="tokens=5");
+}
+
+void addresses() {
+    struct Case {const char* in;const char* out;};
+    // server/reports/test_app.py checks the same table.
+    static constexpr Case cases[]={
+        // IPv4: the player's network and the servers.
+        {"local=192.168.1.20 lan 10.0.0.5, cgnat 100.64.3.2; nat 172.16.0.1.","local=[ip] lan [ip], cgnat [ip]; nat [ip]."},
+        {"server=203.0.113.9:49005 wss://198.51.100.7:443/nvst (255.255.255.255)","server=[ip]:49005 wss://[ip]:443/nvst ([ip])"},
+        {"c=IN IP4 203.0.113.9\\r\\n203.0.113.10","c=IN IP4 [ip]\\r\\n[ip]"},
+        {"1.2.3.4-1.2.3.5 203.000.113.009 1.2.3.4_80 1.2.3.4.nip.io","[ip]-[ip] [ip] [ip]_80 [ip].nip.io"},
+        // IPv6: full, compressed, bracketed, mapped, with a port, a label or a zone.
+        {"2001:0db8:85a3:0000:0000:8a2e:0370:7334 2001:DB8::1, fe80::1%en0 ::1","[ip] [ip], [ip]%en0 [ip]"},
+        {"wss://[2001:db8::1]:443/x [::1] [fe80::1%en0]:9","wss://[ip]:443/x [ip] [[ip]%en0]:9"},
+        {"::ffff:192.0.2.1 [::ffff:192.0.2.1]:80 2001:db8::.","[ip] [ip]:80 [ip]."},
+        {"addr:2001:db8::1 ip=2001:db8:1:2:3:4:5:6:49005 host:2001:db8::1: refused","addr:[ip] ip=[ip]:49005 host:[ip]: refused"},
+        // IPv4 written with hyphens in a host name.
+        {"1-2-3-4.something 80-84-170-155.cloudmatchbeta.nvidiagrid.net:443","[ip].something [ip].cloudmatchbeta.nvidiagrid.net:443"},
+        {"ip-10-0-12-7.eu-west-1.compute.internal ip-10-0-12-7 IP-1-2-3-4.x","ip-[ip].eu-west-1.compute.internal ip-[ip] IP-[ip].x"},
+        {"ec2-3-4-5-6.compute-1.amazonaws.com a23-45-67-89.deploy.net 203-000-113-009-static.isp.net","ec2-[ip].compute-1.amazonaws.com a[ip].deploy.net [ip]-static.isp.net"},
+        // Cut once: the server filters again what the console sent.
+        {"[ip]:443 ip-[ip].x","[ip]:443 ip-[ip].x"},
+    };
+    for(const auto& c:cases) {
+        const auto out=scrub(c.in);
+        if(out!=c.out){std::fprintf(stderr,"in   %s\nout  %s\nwant %s\n",c.in,out.c_str(),c.out);assert(false);}
+    }
+    // Not addresses.
+    for(const char* same:{
+        "OpenNOW 0.4.8 v0.4.9 app 00.004.006 firmware 13.60 h264 5.1 1.2.3 00.04.09.00",
+        "256.1.1.1 1.2.3.999 1.2.3.4.5 1.3.6.1.4.1 1.2.3. .1.2.3",
+        "2026-12-24 2026-12-24T10:11:12.345Z 2026-12-24-10-30-05.log 10:11:12 23:59:59.999",
+        "mac aa:bb:cc:dd:ee:ff sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        "std::string a :: b x::y 1:2 3:4:5 a=rtpmap:96 H264/90000 0x80030023",
+        "3840x2160@60 5-1-1 np-ams-01.example eu-west-1 1-2-3 256-1-1-1.x 1-2-3-4-5",
+        "WEBRTC state=closed t=93000ms signalingLost=none lastControl=0x0104 lastRtp=12ms"})
+        if(scrub(same)!=same){std::fprintf(stderr,"changed %s\nto      %s\n",same,scrub(same).c_str());assert(false);}
+    assert(scrub("id 8f2c1d3e-1111-2222-3333-444455556666")=="id [uuid]");
+    // The message and every log go through it.
+    Details d;d.message="connect to 203.0.113.9 failed";
+    Logs logs;logs.media="peer 2001:db8::1\n";logs.classic="ip=192.168.1.20\n";logs.network="ip-10-0-0-5.x\n";
+    const auto json=body(d,logs,secret);
+    for(const char* leak:{"203.0.113.9","2001:db8","192.168.1.20","10-0-0-5"})assert(!contains(json,leak));
 }
 
 void tails() {
@@ -115,6 +158,6 @@ void books() {
 }
 
 int main() {
-    scrubbing();tails();bodies();replies();books();
+    scrubbing();addresses();tails();bodies();replies();books();
     std::puts("report tests passed");
 }
