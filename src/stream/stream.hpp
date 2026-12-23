@@ -37,7 +37,8 @@ public:
  const ServerTermination& serverTermination() const {return serverTermination_;}
  bool takeRumble(Rumble&);
 private:
- void fail(const char*);void release();void noteIce(const char* event);
+ void fail(const char*);void release();void noteIce(const char* event);void noteClosed(const char* state);void trackRtp(const PeerVideoRtpStats&);
+ bool connectSignaling(bool reconnect);void recoverSignaling(std::uint64_t now);
  bool sendInput(const wire::Bytes&,bool partial=false,bool meaningful=true);bool releaseKey(std::uint64_t now);
  std::uint64_t inputTime(std::uint64_t now) const {return now>=handshakeAt_?now-handshakeAt_:0;}
  void openChannels();void updateInputReady();
@@ -56,6 +57,9 @@ private:
  std::string candidateMid_;int candidateMLine_=0;unsigned localCandidates_=0,remoteCandidateCount_=0;
  std::uint64_t nextHeartbeat_=0,started_=0,lastInput_=0,nextChannelAttempt_=0;
  unsigned channelRequests_=0;
+ bool peerRemoved_=false;unsigned signalingRetries_=0;
+ std::uint64_t signalingRetryAt_=0,signalingLostAt_=0,nextInputHeartbeat_=0,inputBlockedAt_=0,lastRtpAt_=0;
+ std::uint32_t rtpPackets_=0;std::uint16_t lastControl_=0;
  bool handshakeReceived_=false;
  std::uint64_t handshakeAt_=0;
  std::uint32_t decodedFrames_=0,presentedFrames_=0;
