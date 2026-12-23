@@ -719,6 +719,7 @@ static void providerTests() {
    if(std::strstr(url,"serviceUrls")) {
     if(self.failServiceUrls)return {0,nullptr,0,"offline"};
     return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[
+     {"idpId":"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs","loginProviderDisplayName":"Invalid duplicate","streamingServiceUrl":"https://evil.example/"},
      {"idpId":"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs","loginProvider":"GCS","loginProviderCode":"GCS","loginProviderDisplayName":"GFN.AM","loginProviderPriority":16,"streamingServiceUrl":"https://am-west.gcs.geforcenow.nvidiagrid.net/"},
      {"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","loginProvider":"NVIDIA","loginProviderCode":"NVIDIA","loginProviderDisplayName":"NVIDIA","loginProviderPriority":1,"streamingServiceUrl":"https://prod.cloudmatchbeta.nvidiagrid.net/"},
      {"idpId":"QwbAt7Fqmb5vmdOCuXtIlAF3YOACR4rot7xirVFlnkE","loginProvider":"StarHub","loginProviderCode":"STR","loginProviderDisplayName":"StarHub","loginProviderPriority":9,"streamingServiceUrl":"https://prod.str.geforcenow.nvidiagrid.net/"},
@@ -734,6 +735,16 @@ static void providerTests() {
    auto r=response("{}");r.status=404;return r;
   }
  };
+ // Filling the provider list with partners must not displace NVIDIA Global.
+ std::string full="{\"gfnServiceInfo\":{\"gfnServiceEndpoints\":[";
+ for(unsigned i=0;i<maxProviders;++i) {
+  if(i)full+=",";
+  full+="{\"idpId\":\"partner_"+std::to_string(i)+"\",\"streamingServiceUrl\":\"https://prod.cloudmatchbeta.nvidiagrid.net/\"}";
+ }
+ full+="]}}";
+ ProviderView fullProviders;
+ assert(parseProviders(response(full.c_str()),fullProviders)&&fullProviders.count==maxProviders);
+ assert(isDefaultProvider(fullProviders.items[0].idpId));
  ProviderMock mock;
  Cloud cloud(ProviderMock::req,&mock,trust);
  ProviderView providers=defaultProviderView();
