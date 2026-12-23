@@ -7,6 +7,7 @@ namespace opennow {
 constexpr const char* defaultProviderId = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg";
 constexpr const char* defaultProviderName = "NVIDIA";
 constexpr const char* defaultProviderCode = "NVIDIA";
+constexpr const char* providerDiscoveryUrl = "https://pcs.geforcenow.com/v1/serviceUrls";
 constexpr unsigned maxProviders = 32;
 constexpr std::size_t providerIdSize = 96;
 constexpr std::size_t providerNameSize = 64;

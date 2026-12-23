@@ -1160,6 +1160,11 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);
     assert(take(signInReq)==1&&!std::strcmp(signInReq.providerId,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs")&&!std::strcmp(signInReq.providerName,"GFN.AM"));
     press(PS5_PAD_BUTTON_LEFT);assert(selectedProviderIndex==0&&command.load()==0);
+    // Sign in never waits for partner discovery: it cancels a running one, and nothing else.
+    assert(!http.cancelled);
+    publishedProviders.loading=true;
+    press(PS5_PAD_BUTTON_CROSS);assert(take()==1&&http.cancelled);
+    publishedProviders.loading=false;http.cancelled=false;
     published.state=State::waiting;
     press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==0&&command.load()==0);
     published.state=State::idle;

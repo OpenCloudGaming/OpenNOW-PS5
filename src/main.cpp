@@ -1109,14 +1109,6 @@ void* worker(void*) {
                 cloud.setProvider(login.providerId());
             }
         }
-        const auto loginState=login.view().state;
-        const bool onSignInIdle=loginState!=State::authenticated&&loginState!=State::waiting&&loginState!=State::requesting;
-        if((action==22||(!providersAttempted&&!forwardLaunchMode.load()))&&onSignInIdle) {
-            providers.loading=true;publishProviders();
-            cloud.fetchProviders(providers);
-            providersAttempted=true;
-            publishProviders();
-        }
         if(action==16&&request.hasSettings)store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);
         if(action==17)store.reset(OPENNOW_SETTINGS_PATH);
         {
@@ -1512,6 +1504,19 @@ void* worker(void*) {
             } else if(view.state==State::idle)std::snprintf(view.message,sizeof(view.message),"Sign in to launch this game. CIRCLE for the normal launcher");
         }
         publish(view);
+        const auto loginState=login.view().state;
+        const bool onSignInIdle=loginState!=State::authenticated&&loginState!=State::waiting&&loginState!=State::requesting;
+        if((action==22||(!providersAttempted&&!forwardLaunchMode.load()))&&onSignInIdle) {
+            // Blocks this thread, so the sign-in screen is published first and Sign in cancels it.
+            // A cancelled discovery runs again the next time the sign-in screen is idle.
+            providers.loading=true;publishProviders();
+            if(!command.load()) {
+                cloud.fetchProviders(providers);
+                providersAttempted=!http.cancelled.load();
+                if(!providersAttempted)providers.error[0]=0;
+            }
+            providers.loading=false;publishProviders();
+        }
         sceKernelUsleep(publishedStream?2000:100000);
     }
 }
@@ -1954,6 +1959,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         const auto& chosen=opennow::selectedProvider(providers);
         std::snprintf(req.providerId,sizeof(req.providerId),"%s",chosen.idpId);
         std::snprintf(req.providerName,sizeof(req.providerName),"%s",chosen.name);
+        if(providers.loading&&activeHttp)activeHttp->cancelled.store(true);
         submit(1,req);
     }
     if(v.state==State::authenticated&&!streaming&&!sessionOwned&&pressed) {

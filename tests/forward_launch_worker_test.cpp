@@ -16,7 +16,7 @@ std::string testRoot;
 unsigned scenario=0,lookups=0,catalogs=0,launches=0,networkTests=0,sessionLists=0,deletes=0,subscriptions=0;
 unsigned removalAttempts=0,signOutStage=0,recoveryInfos=0;
 unsigned regionStage=0;
-unsigned launchStage=0;
+unsigned launchStage=0,discoveries=0;
 bool manualRegionChecked=false;
 bool launchRecoveryScenario() {return scenario==11||scenario==12;}
 std::atomic_uint refreshes{0};
@@ -154,6 +154,13 @@ Response Http::request(void*,const char* method,const char* url,const char* body
     }
     if(std::strstr(url,"/userinfo")){if(!seed)verified=true;return reply(R"({"sub":"fixture-user"})");}
     if(std::strstr(url,"/client_token"))return reply(R"({"client_token":"fixture-client"})");
+    if(scenario==13&&!startedSignIn) {
+        // Partner discovery runs behind a sign-in screen that is already usable; Sign in cancels it.
+        assert(!std::strcmp(url,providerDiscoveryUrl)&&published.state==State::idle&&publishedProviders.loading);
+        ++discoveries;startedSignIn=escaped=true;
+        activeHttp->cancelled.store(true);submit(1,{});
+        return {0,nullptr,0,"Request cancelled"};
+    }
     assert(verified);
     if(std::strstr(url,"serviceUrls")) {
         assert(!std::strcmp(method,"GET")&&!body&&!bearer&&!device);
@@ -225,7 +232,7 @@ static void runScenario(unsigned value) {
     if(scenario==0)std::snprintf(saved.region,sizeof(saved.region),"east");
     assert(!opennow::settingsFile::save(OPENNOW_SETTINGS_PATH,saved));
     opennow::Http http;activeHttp=&http;
-    if(scenario!=2) {
+    if(scenario!=2&&scenario!=13) {
         opennow::Login login(opennow::Http::request,&http,OPENNOW_ACCOUNT_PATH);
         login.begin("00000000-0000-4000-8000-000000000000",0);login.tick(5);
         assert(login.view().sessionSaved);
@@ -234,7 +241,7 @@ static void runScenario(unsigned value) {
     deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     const char* args[]={"--gfn-app-id","42","--store","XBOX"};
     launchArgs=opennow::forwarder::parseLaunchArgs(4,args);forwardLaunchMode.store(true);
-    if(scenario==6||scenario==10||launchRecoveryScenario()){launchArgs={};forwardLaunchMode.store(false);}
+    if(scenario==6||scenario==10||scenario==13||launchRecoveryScenario()){launchArgs={};forwardLaunchMode.store(false);}
     worker(nullptr);assert(stopped);
     if(scenario<=2)assert(launches==1&&lookups==1&&networkTests==1&&!catalogs&&!sessionLists&&deletes==1&&publishedLaunch==settings);
     if(scenario==1)assert(refreshes==3);
@@ -251,12 +258,13 @@ static void runScenario(unsigned value) {
     if(scenario==10)assert(regionStage==2&&manualRegionChecked&&catalogs==2&&!lookups&&!launches&&!networkTests&&!sessionLists&&!deletes);
     if(scenario==11)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!deletes&&!publishedSession);
     if(scenario==12)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!sessionLists&&!deletes&&!publishedSession);
+    if(scenario==13)assert(discoveries==1&&catalogs==2&&!publishedProviders.loading&&!*publishedProviders.error&&!activeHttp->cancelled);
     assert(std::filesystem::exists(testRoot+"/account.bin")== (scenario!=7&&scenario!=8));
     assert(!std::filesystem::exists(testRoot+"/session.bin"));
     std::filesystem::remove_all(testRoot);
 }
 int main() {
-    for(unsigned scenario=0;scenario<13;++scenario) {
+    for(unsigned scenario=0;scenario<14;++scenario) {
         const pid_t child=fork();assert(child>=0);
         if(!child){runScenario(scenario);std::exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

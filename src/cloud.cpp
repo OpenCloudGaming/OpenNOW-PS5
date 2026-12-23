@@ -549,7 +549,7 @@ bool Cloud::fetchProviders(ProviderView& out) noexcept {
     char previousId[providerIdSize]{};
     if(out.count>0&&out.selected<out.count&&validProviderId(out.items[out.selected].idpId))
         copy(previousId,out.items[out.selected].idpId);
-    auto r=request_(context_,"GET","https://pcs.geforcenow.com/v1/serviceUrls",nullptr,nullptr,nullptr);
+    auto r=request_(context_,"GET",providerDiscoveryUrl,nullptr,nullptr,nullptr);
     ProviderView parsed;
     if(r.error||!parseProviders(r,parsed)) {
         if(!out.count)out=defaultProviderView();
@@ -605,7 +605,7 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
     // discard the last usable catalog route or its VPC and region metadata.
     char discoveredBase[sizeof(base_)]{},discoveredVpc[sizeof(vpc_)]{};
     RegionList regions;
-    auto r=request_(context_,"GET","https://pcs.geforcenow.com/v1/serviceUrls",nullptr,nullptr,nullptr);
+    auto r=request_(context_,"GET",providerDiscoveryUrl,nullptr,nullptr,nullptr);
     if(r.error)return failTarget(r.error);
     {
         Json j(r);
