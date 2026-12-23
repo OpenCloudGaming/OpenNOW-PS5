@@ -114,7 +114,7 @@ int main() {
     assert(has(built,"a=x-nv-video[0].clientViewportWd:3840\r\n")&&has(built,"a=x-nv-video[0].maxFPS:120\r\n")&&has(built,"a=x-nv-vqos[0].bitStreamFormat:1\r\n"));
     assert(has(built,"a=x-nv-video[0].maxNumReferenceFrames:0\r\n"));
     {
-        // Classic H.264 caps reference frames at 4 so the SPS DPB stays within the 6-frame allocation.
+        // Classic H.264 requests at most four reference frames in ANNOUNCE.
         auto avc=params;avc.bitStreamFormat=0;avc.bitDepth=8;const auto text=buildAnnounce(avc);
         assert(has(text,"a=x-nv-vqos[0].bitStreamFormat:0\r\n")&&has(text,"a=x-nv-video[0].maxNumReferenceFrames:4\r\n"));
     }
