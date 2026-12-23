@@ -1206,7 +1206,7 @@ void* worker(void*) {
                 classicDebug=classicProbeRequested(probeTarget);
 #endif
                 const char* skip=nullptr;
-                classicLaunch=classicDebug||opennow::classic::targetFor(*chosen,probeTarget,skip);
+                classicLaunch=classicDebug||opennow::classic::targetFor(*chosen,probeTarget,skip,!opennow::isDefaultProvider(cloud.providerId()));
                 if(classicLaunch&&!classicDebug&&probeTarget.hdr&&!acceptSettings(*chosen)) {
                     // The HDR decode/output path was not qualified on this console: ask for SDR 10-bit.
                     probeTarget.hdr=false;opennow_classic_note("CLASSIC-HDR not requested: HEVC Main10 HDR output is not qualified on this PS5 (SDR 10-bit)");

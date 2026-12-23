@@ -12,7 +12,8 @@ enum class VideoMode { h264Software, h264Hardware, hevcMain10SdrHardware, hevcMa
 enum class QualityMode { original, adaptive, clarity };
 enum class NetworkPolicy { adaptive, fixed };
 // Transport. automatic: the classic NVST streamer first (native identity, HEVC Main10 up to
-// 4K120), WebRTC when it fails before the first frame. classic / webrtc: that one only.
+// 4K120), WebRTC when it fails before the first frame; WebRTC only for Alliance partners.
+// classic / webrtc: that one only.
 enum class StreamEngine { automatic, classic, webrtc };
 struct StreamSettings {
  int width=1920,height=1080,fps=30,bitrate_kbps=25000;

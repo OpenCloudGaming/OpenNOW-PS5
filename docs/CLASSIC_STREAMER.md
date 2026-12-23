@@ -569,7 +569,8 @@ at offset 200; older records load as Auto):
   video within 20 s), the seat is released (RTSP `TEARDOWN`, CloudMatch `DELETE`) and the same
   game starts on WebRTC; the launch card reads `WebRTC fallback (classic: <reason>) | ...` until
   WebRTC streams. Software decoding goes straight to WebRTC (log:
-  `CLASSIC-STREAM not used: classic streaming needs hardware decoding (WebRTC)`). An account that is not
+  `CLASSIC-STREAM not used: classic streaming needs hardware decoding (WebRTC)`), and so does an account signed in through an Alliance partner,
+  whose seats would lose their queue position on a failed classic attempt. An account that is not
   Ultimate is refused by CloudMatch for the native identity and falls back the same way (there
   is no tier check in the client).
 * **Classic**: classic only. Software decoding is refused with `Classic engine: classic streaming
