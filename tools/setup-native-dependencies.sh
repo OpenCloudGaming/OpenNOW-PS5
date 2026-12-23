@@ -46,7 +46,7 @@ ranlib=$(command -v llvm-ranlib-18 || command -v llvm-ranlib || command -v ranli
 
 mkdir -p "$cache"
 # An SDK without the stamp of the pinned archive is from an older pin: replace it.
-if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" ||
+if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" || ! -d "$sdk/target/include" ||
     ! -f $sdk_stamp || $(<"$sdk_stamp") != "$sdk_hash" ]]; then
     echo "==> [deps] Installing the pinned PS5 payload SDK" >&2
     archive="$cache/ps5-payload-sdk.zip"
@@ -54,9 +54,19 @@ if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" ||
     wget -q "$sdk_url" -O "$temporary"
     printf '%s  %s\n' "$sdk_hash" "$temporary" | sha256sum --check --strict
     mv "$temporary" "$archive"
+    staging=$(mktemp -d "$cache/.sdk-stage.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    unzip -q -o "$archive" -d "$staging"
+    staged_sdk="$staging/ps5-payload-sdk"
+    if [[ ! -x "$staged_sdk/bin/prospero-lld" || ! -d "$staged_sdk/target/include" ]]; then
+        echo "the pinned PS5 payload SDK is incomplete" >&2
+        exit 2
+    fi
+    printf '%s\n' "$sdk_hash" >"$staged_sdk/.source-sha256"
     rm -rf -- "$sdk"
-    unzip -q -o "$archive" -d "$cache"
-    printf '%s\n' "$sdk_hash" >"$sdk_stamp"
+    mv "$staged_sdk" "$sdk"
+    rm -rf -- "$staging"
+    trap - EXIT
 fi
 if ! $skip_sdk && [[ ! -x "$sdk/bin/prospero-lld" || ! -d "$sdk/target/include" ]]; then
     echo "the pinned PS5 payload SDK is incomplete" >&2
