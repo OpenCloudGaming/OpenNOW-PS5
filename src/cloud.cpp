@@ -508,12 +508,14 @@ bool parseProviders(const Response& r,ProviderView& out) noexcept {
     Json j(r);
     const cJSON* endpoints=obj(obj(j.p,"gfnServiceInfo"),"gfnServiceEndpoints");
     if(!cJSON_IsArray(endpoints))return false;
-    ProviderView parsed;
+    ProviderView parsed=defaultProviderView();
+    bool sawTrusted=false;
     const cJSON* entry;
     cJSON_ArrayForEach(entry,endpoints) {
         const char* id=str(entry,"idpId");
         const char* url=str(entry,"streamingServiceUrl");
         if(!validProviderId(id)||!trustedCloudUrl(url))continue;
+        sawTrusted=true;
         bool duplicate=false;
         for(unsigned i=0;i<parsed.count;++i)if(!std::strcmp(parsed.items[i].idpId,id)){duplicate=true;break;}
         if(duplicate||parsed.count>=maxProviders)continue;
@@ -531,17 +533,7 @@ bool parseProviders(const Response& r,ProviderView& out) noexcept {
         if(integer(obj(entry,"loginProviderPriority"),priority))item.priority=priority;
         parsed.items[parsed.count++]=item;
     }
-    if(!parsed.count)return false;
-    bool hasDefault=false;
-    for(unsigned i=0;i<parsed.count;++i)if(isDefaultProvider(parsed.items[i].idpId)){hasDefault=true;break;}
-    if(!hasDefault&&parsed.count<maxProviders) {
-        ProviderEntry def;
-        copy(def.idpId,defaultProviderId);
-        copy(def.code,defaultProviderCode);
-        copy(def.name,defaultProviderName);
-        def.priority=1;
-        parsed.items[parsed.count++]=def;
-    }
+    if(!sawTrusted)return false;
     std::sort(parsed.items,parsed.items+parsed.count,[](const ProviderEntry& a,const ProviderEntry& b){
         const bool aDef=isDefaultProvider(a.idpId),bDef=isDefaultProvider(b.idpId);
         if(aDef!=bDef)return aDef;
@@ -619,8 +611,8 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
         Json j(r);
         const cJSON* entry;cJSON_ArrayForEach(entry,obj(obj(j.p,"gfnServiceInfo"),"gfnServiceEndpoints")) {
             if(!std::strcmp(str(entry,"idpId"),providerId())) {
-                if(trustedCloudUrl(str(entry,"streamingServiceUrl")))copy(discoveredBase,str(entry,"streamingServiceUrl"));
-                break;
+                const char* url=str(entry,"streamingServiceUrl");
+                if(trustedCloudUrl(url)&&copy(discoveredBase,url))break;
             }
         }
     }
