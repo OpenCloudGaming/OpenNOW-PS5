@@ -744,6 +744,7 @@ struct ReportJob {
     char message[256]{};
     char firmware[16]{};
     char plan[24]{};
+    char provider[opennow::providerNameSize]{};
     opennow::StreamSettings settings{};
 };
 ReportJob reportJob;                    // written only while no report thread runs
@@ -806,7 +807,7 @@ void sendReport(const ReportJob& job) {
     char secret[65];
     for(unsigned i=0;i<sizeof(raw);++i)std::snprintf(secret+i*2,3,"%02x",raw[i]);
     opennow::report::Details details;
-    details.kind=job.kind;details.app=OPENNOW_VERSION;details.firmware=job.firmware;details.plan=job.plan;
+    details.kind=job.kind;details.app=OPENNOW_VERSION;details.firmware=job.firmware;details.plan=job.plan;details.provider=job.provider;
     details.message=job.message;details.settings=job.settings;details.settingsKnown=true;
     opennow::report::Logs logs;
     logs.media=readTail("media.log",opennow::report::mediaTail);
@@ -898,6 +899,7 @@ bool startReport(const ReportJob& job) noexcept {
 #else
 const char* previewReportCode="OPN-7K2Q9M";
 bool startReport(const ReportJob& job) noexcept {
+    reportJob=job;
     if(job.task==ReportTask::send)publishReport(ReportStage::sent,previewReportCode,nullptr,job.failure);
     return true;
 }
@@ -1848,6 +1850,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         job.kind=screen==Screen::streamEnded?opennow::report::Kind::streamEnded:screen==Screen::cleanupFailed?opennow::report::Kind::cleanupFailed:opennow::report::Kind::launchFailed;
         std::snprintf(job.message,sizeof(job.message),"%s",cv.message);
         std::snprintf(job.plan,sizeof(job.plan),"%s",opennow::ui::plan.tier);
+        std::snprintf(job.provider,sizeof(job.provider),"%s",v.providerName);
         job.settings=launch;job.failure=failureGeneration;
         if(startReport(job)){pthread_mutex_lock(&viewMutex);report=publishedReport;pthread_mutex_unlock(&viewMutex);report.busy=true;}
         pressed&=~PS5_PAD_BUTTON_TRIANGLE;

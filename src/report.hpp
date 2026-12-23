@@ -19,6 +19,7 @@ struct Details {
     const char* app="";       // OPENNOW_VERSION
     const char* firmware="";  // "6.50", empty when unknown
     const char* plan="";      // FREE, PERFORMANCE, ULTIMATE, empty when unknown
+    const char* provider="";  // sign-in provider's display name (NVIDIA or an Alliance partner)
     const char* message="";   // the failure screen's detail line
     StreamSettings settings{};
     bool settingsKnown=false;

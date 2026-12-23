@@ -452,6 +452,11 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(current()==Screen::launchFailed&&publishedCloud.launchError&&publishedCloud.state==CloudState::catalog);
         assert(!std::strcmp(publishedCloud.current.title,publishedLibrary.games[7].title)&&std::strstr(publishedCloud.message,"Not qualified"));
         testButtons=0;draw(canvas);
+        // The report names the provider the player is signed in with.
+        std::snprintf(published.providerName,sizeof(published.providerName),"GFN.AM");
+        press(PS5_PAD_BUTTON_TRIANGLE);
+        assert(reportJob.task==ReportTask::send&&!std::strcmp(reportJob.provider,"GFN.AM"));
+        published.providerName[0]=0;
         press(PS5_PAD_BUTTON_CIRCLE);assert(take()==19);
         publishedCloud=before;
     }

@@ -45,7 +45,7 @@ CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O, 1/I/L
 CODE_RE = re.compile(r"^OPN-[%s]{6}$" % CODE_ALPHABET)
 SECRET_RE = re.compile(r"^[0-9a-f]{64}$")
 SHORT_FIELDS = {"app": 32, "firmware": 32, "loader": 48, "kind": 32, "engine": 16, "message": 600,
-                "note": 600, "plan": 32}
+                "note": 600, "plan": 32, "provider": 64}
 # NVIDIA's entitlement refusal (CloudMatch requestStatus 18): the account does not own that store
 # version. Not an OpenNOW bug; 0.4.9+ no longer offers a report for it, older consoles still send one.
 NOT_A_BUG_RE = re.compile(r"ENTITLEMENT_FAILURE|\bcode 18\b|refused this store version", re.IGNORECASE)
@@ -127,6 +127,8 @@ def db() -> sqlite3.Connection:
         columns = {row[1] for row in _db.execute("PRAGMA table_info(reports)")}
         if "revision" not in columns:
             _db.execute("ALTER TABLE reports ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+        if "provider" not in columns:
+            _db.execute("ALTER TABLE reports ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
     return _db
 
 
@@ -197,10 +199,10 @@ def store(report: dict, now: int | None = None) -> str:
             code = new_code()
             try:
                 c.execute("""INSERT INTO reports (code, secret_hash, created, updated, app, firmware, loader, kind,
-                    engine, plan, message, note, settings, logs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    engine, plan, provider, message, note, settings, logs) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                           (code, report["secret_hash"], now, now, report["app"], report["firmware"], report["loader"],
-                           report["kind"], report["engine"], report["plan"], report["message"], report["note"],
-                           report["settings"], report["logs"]))
+                           report["kind"], report["engine"], report["plan"], report["provider"], report["message"],
+                           report["note"], report["settings"], report["logs"]))
                 return code
             except sqlite3.IntegrityError:
                 continue
@@ -359,15 +361,15 @@ class AdminHandler(Handler):
     def detail(self, code: str) -> None:
         with _db_lock:
             row = db().execute("""SELECT code, created, updated, status, fixed_in, reply, app, firmware, loader, kind,
-                engine, plan, message, note, settings, logs FROM reports WHERE code=?""", (code,)).fetchone()
+                engine, plan, provider, message, note, settings, logs FROM reports WHERE code=?""", (code,)).fetchone()
         if not row:
             return self.send(HTTPStatus.NOT_FOUND, page("Not found", "<p>Unknown or expired report.</p>"),
                              "text/html; charset=utf-8")
-        (code, created, updated, status, fixed_in, reply, app, firmware, loader, kind, engine, plan, message, note,
-         settings, logs) = row
+        (code, created, updated, status, fixed_in, reply, app, firmware, loader, kind, engine, plan, provider, message,
+         note, settings, logs) = row
         meta = [("Received", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(created))), ("App", app),
-                ("Firmware", firmware), ("Loader", loader), ("Plan", plan), ("Kind", kind), ("Engine", engine),
-                ("Settings", settings), ("Message", message), ("Player note", note)]
+                ("Firmware", firmware), ("Loader", loader), ("Plan", plan), ("Provider", provider), ("Kind", kind),
+                ("Engine", engine), ("Settings", settings), ("Message", message), ("Player note", note)]
         options = "".join(f"<option{' selected' if s == status else ''}>{s}</option>" for s in STATUSES)
         form = (f"<form method=post action='/r/{esc(code)}'><input type=hidden name=csrf value='{CSRF}'>"
                 f"<p>Status <select name=status>{options}</select> Fixed in <input name=fixed_in size=10 "

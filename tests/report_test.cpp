@@ -47,7 +47,7 @@ void tails() {
 }
 
 void bodies() {
-    Details d;d.kind=Kind::launchFailed;d.app="00.004.006";d.firmware="6.50";d.plan="ULTIMATE";
+    Details d;d.kind=Kind::launchFailed;d.app="00.004.006";d.firmware="6.50";d.plan="ULTIMATE";d.provider="GFN.AM";
     d.message="Classic stream: no picture within 20 s of PLAY";d.settingsKnown=true;
     d.settings.width=3840;d.settings.height=2160;d.settings.fps=60;d.settings.mode=VideoMode::hevcMain10HdrHardware;
     Logs logs;logs.classic="CLASSIC-PROBE stream decoder started\nAuthorization: x\n";
@@ -57,6 +57,7 @@ void bodies() {
     assert(!std::strcmp(cJSON_GetObjectItem(root,"kind")->valuestring,"launch_failed"));
     assert(!std::strcmp(cJSON_GetObjectItem(root,"secret")->valuestring,secret));
     assert(!std::strcmp(cJSON_GetObjectItem(root,"engine")->valuestring,"Auto"));
+    assert(!std::strcmp(cJSON_GetObjectItem(root,"provider")->valuestring,"GFN.AM"));
     const cJSON* s=cJSON_GetObjectItem(root,"settings");
     assert(cJSON_GetObjectItem(s,"width")->valueint==3840&&cJSON_IsTrue(cJSON_GetObjectItem(s,"hdr")));
     assert(!std::strcmp(cJSON_GetObjectItem(s,"codec")->valuestring,"hevc"));
@@ -64,6 +65,9 @@ void bodies() {
     assert(contains(cJSON_GetObjectItem(l,"classic")->valuestring,"Authorization: [redacted]"));
     assert(!cJSON_GetObjectItem(l,"media"));
     cJSON_Delete(root);
+    // The provider goes through the same filter as every other text.
+    d.provider="Partner token=abc123";
+    assert(!contains(body(d,{},secret),"abc123"));
     Details bare;bare.app="x";
     root=cJSON_Parse(body(bare,{},secret).c_str());
     assert(root&&!cJSON_GetObjectItem(root,"settings")&&!cJSON_GetObjectItem(root,"engine"));

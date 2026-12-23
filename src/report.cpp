@@ -113,6 +113,7 @@ std::string body(const Details& d,const Logs& logs,const char* secret) {
     cJSON_AddStringToObject(root,"app",d.app);
     cJSON_AddStringToObject(root,"firmware",d.firmware);
     cJSON_AddStringToObject(root,"plan",d.plan);
+    cJSON_AddStringToObject(root,"provider",scrub(d.provider).c_str());
     cJSON_AddStringToObject(root,"kind",kindName(d.kind));
     cJSON_AddStringToObject(root,"message",scrub(d.message).c_str());
     if(d.settingsKnown) {
