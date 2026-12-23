@@ -77,8 +77,11 @@ struct StreamStore {
     int region(const char* path,const char* name,const char* provider=defaultProviderId) noexcept {
         if(!validRegionName(name)||!validProviderId(provider))return EINVAL;
         auto next=saved;
-        std::snprintf(next.region,sizeof(next.region),"%s",name);
-        std::snprintf(next.regionProvider,sizeof(next.regionProvider),"%s",*name&&!isDefaultProvider(provider)?provider:"");
+        if(isDefaultProvider(provider))std::snprintf(next.region,sizeof(next.region),"%s",name);
+        else {
+            std::snprintf(next.partnerRegion,sizeof(next.partnerRegion),"%s",name);
+            std::snprintf(next.regionProvider,sizeof(next.regionProvider),"%s",*name?provider:"");
+        }
         const int error=settingsFile::save(path,next);
         if(!error)saved=next;
         return error;

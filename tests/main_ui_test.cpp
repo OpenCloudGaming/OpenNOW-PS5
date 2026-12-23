@@ -172,6 +172,16 @@ void storeChecks() {
     assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&!file.hasSettings&&!file.artworkCache);
     assert(!std::strcmp(file.region,"EU-WEST"));
     assert(store.region(broken,"EU-CENTRAL")!=0&&!std::strcmp(store.saved.region,"EU-WEST"));
+    {   // A partner's region never replaces the NVIDIA Global one, in either direction.
+        const auto region=[&](const char* id){return std::string(opennow::settingsFile::regionForProvider(file,id));};
+        const auto saved=[&]{return opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded;};
+        assert(store.region(path,"Caucasus South","partner_A")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-WEST"&&region("partner_A")=="Caucasus South"&&region("partner_B").empty());
+        assert(store.region(path,"EU-CENTRAL")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-CENTRAL"&&region("partner_A")=="Caucasus South");
+        assert(store.region(path,"","partner_A")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-CENTRAL"&&region("partner_A").empty());
+    }
     writeV1(path,StreamProfile::smooth);
     store.load(path,quality,true,available);
     assert(store.info.saved&&!store.info.savedUnavailable&&store.defaults==smooth&&store.artworkSaved);
