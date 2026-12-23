@@ -1385,6 +1385,11 @@ void* worker(void*) {
                 if(cloud.recoveryRequired())recoverSession(now/1000000);
                 else cloud.dismissLaunchError();
             }
+            if(action==23&&!idle&&*streamFailure) {
+                // The stream ended but the cloud session is still held: reconnect to it as after a restart.
+                streamFailure[0]=0;streamAttempted=false;
+                recoverSession(now/1000000);
+            }
             if(action==19&&idle) {
                 streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                 cloud.dismissLaunchError();
@@ -1480,7 +1485,7 @@ void* worker(void*) {
         publishedSessionProvider=publishedSession?sessionProvider:opennow::ProviderEntry{};
         publishedStreamFailure=*streamFailure!=0;
         if(*streamFailure) {
-            if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.125s | Session retained. Stop or relaunch to resume",streamFailure);}
+            if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.150s | Session retained",streamFailure);}
             else std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",streamFailure);
         }
 #ifndef OPENNOW_HOST_PREVIEW
@@ -1944,7 +1949,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         detailOpen=false;pressed&=~PS5_PAD_BUTTON_CIRCLE;
     } else if(screen==Screen::settings&&settingsContent&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         settingsContent=false;pressed&=~PS5_PAD_BUTTON_CIRCLE;
-    } else if(screen==Screen::launchFailed&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
+    } else if(screen==Screen::launchFailed&&!sessionOwned&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         submit(19,{});pressed&=~PS5_PAD_BUTTON_CIRCLE;
     } else if(screen==Screen::signIn&&v.canSignOut&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         if(activeHttp)activeHttp->cancelled.store(true);
@@ -1975,6 +1980,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         std::snprintf(req.providerName,sizeof(req.providerName),"%s",chosen.name);
         submit(1,req);
     }
+    if(screen==Screen::streamEnded&&sessionOwned&&(pressed&PS5_PAD_BUTTON_CROSS))submit(23,{});
     if(v.state==State::authenticated&&!streaming&&!sessionOwned&&pressed) {
         if(screen==Screen::streamEnded) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
@@ -2243,7 +2249,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #else
         "",false,
 #endif
-        reportText,reportReady,reportNotice,hasLastLaunch,&providers});
+        reportText,reportReady,reportNotice,hasLastLaunch,&providers,sessionOwned});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -2442,8 +2448,11 @@ int main(int argc,char** argv) {
         launcher.active=name!="overlay-keyboard-only";
         if(name=="overlay-keyboard"||name=="overlay-keyboard-only"||name=="overlay-waiting"){keyboard.show();keyboard.selected=33;keyboard.shift=name=="overlay-keyboard";}
     } else if(name=="cleanup-failed") {
-        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;
+        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;publishedCloud.stopFailed=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"WebRTC: failed | Cleanup: Unable to stop cloud session");
+    } else if(name=="stream-ended-resumable") {
+        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;
+        std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"WebRTC: closed | Session retained");
     } else if(name=="stream-ended") {
         publishedStreamFailure=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Signaling disconnected; cloud session stopped");

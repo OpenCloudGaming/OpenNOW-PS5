@@ -1975,18 +1975,21 @@ void failure(Canvas& c, const Model& m) {
     stageBackground(c,m,game);
     pageLayer(c,m);
     if(game)gameHeader(c,*game);
-    statusPill(c,1800,93,s==Screen::streamEnded?"STREAM ENDED":s==Screen::cleanupFailed?"SESSION RUNNING":"NOT STARTED",coral);
-    eyebrow(c,120,223,s==Screen::streamEnded?"Stream ended":s==Screen::cleanupFailed?"Session still running":"Couldn\xE2\x80\x99t start",coral,16);
     // A retained session that cannot continue was never asked to end: only claim a failed cleanup when one happened.
-    const bool stuck=s==Screen::cleanupFailed&&!cv.stopFailed;
+    const bool stuck=s==Screen::launchFailed&&m.sessionOwned;
+    const bool endOnly=stuck||s==Screen::cleanupFailed;
+    const bool resumable=s==Screen::streamEnded&&m.sessionOwned;
+    statusPill(c,1800,93,s==Screen::streamEnded?"STREAM ENDED":endOnly?"SESSION RUNNING":"NOT STARTED",coral);
+    eyebrow(c,120,223,s==Screen::streamEnded?"Stream ended":endOnly?"Session still running":"Couldn\xE2\x80\x99t start",coral,16);
     const char* head=s==Screen::streamEnded?"The connection to your game dropped":stuck?"This cloud session can\xE2\x80\x99t continue":s==Screen::cleanupFailed?"We couldn\xE2\x80\x99t end the cloud session":"The game didn\xE2\x80\x99t start";
-    const char* text=s==Screen::streamEnded?"OpenNOW stopped the cloud session, so nothing keeps running on your account. You can try again right away.":
+    const char* text=resumable?"Your cloud session is still running. Resume it to keep playing, or end it.":
+        s==Screen::streamEnded?"OpenNOW stopped the cloud session, so nothing keeps running on your account. You can try again right away.":
         stuck?"It is still running on your account. End it, then start your game again.":
         s==Screen::cleanupFailed?"It may still be running on your account. End it before starting another game.":
         "The cloud session could not be started or confirmed. You can try again or go back.";
     // NVIDIA's entitlement check failed: retrying cannot help, so say what to change instead.
     char entitlement[256]{};
-    if(s==Screen::launchFailed&&cv.notEntitled) {
+    if(s==Screen::launchFailed&&!stuck&&cv.notEntitled) {
         head="This store version isn\xE2\x80\x99t on your account";
         const auto info=storeInfo(cv.current.store);
         if(info.key==marks::Store::xbox)std::snprintf(entitlement,sizeof(entitlement),"NVIDIA couldn\xE2\x80\x99t confirm you own it on %s. Link your Xbox account in GeForce NOW, or pick the store where you bought the game.",info.name);
@@ -2008,12 +2011,16 @@ void failure(Canvas& c, const Model& m) {
     fitted(c,Face::mono,17,148,y+36,*cv.message?cv.message:"No details reported",930,face);
     if(*second)fitted(c,Face::semibold,16,148,y+70,second,930,muted);
     y+=ch+40;
-    if(s==Screen::cleanupFailed) {
+    if(endOnly) {
         const Hint end{Glyph::options,"End session",Glyph::touchpad,"Hold",faceText}; // dark label: the button is white
         const float w=hintWidth(end)+48;
         c.roundRect(120,y,w,72,26,face);
         focusRing(c,m,0,120,y,w,72,26);
         drawHint(c,end,144,y+36,hintSize,hintLabel);
+    } else if(resumable) {
+        const float pw=buttonWidth({Glyph::cross,"Resume",true});
+        actionButton(c,{Glyph::cross,"Resume",true},120,y);
+        focusRing(c,m,0,120,y,pw,72,26);
     } else if(s==Screen::launchFailed&&cv.notEntitled) {
         // Retrying the same store version fails the same way: Back is the default, Try again moves to Square.
         const float pw=buttonWidth({Glyph::cross,"Back",true});
@@ -2033,9 +2040,9 @@ void failure(Canvas& c, const Model& m) {
         if(m.reportReady)rx+=drawHint(c,{Glyph::triangle,"Send a report"},rx,ry)+22;
         fitted(c,Face::semibold,17,rx,ry,m.report,1800-rx,m.reportReady?muted:face);
     }
-    const Hint left[]={s==Screen::launchFailed?Hint{Glyph::circle,"Back"}:closeAppHint};
+    const Hint left[]={s==Screen::launchFailed&&!stuck?Hint{Glyph::circle,"Back"}:closeAppHint};
     hintRow(c,left,1,120);
-    if(s==Screen::cleanupFailed) {
+    if(endOnly||resumable) {
         const Hint end{Glyph::options,"End session",Glyph::touchpad,"Hold"};
         hintRow(c,&end,1,1800-hintRowWidth(&end,1));
     } else if(s==Screen::launchFailed&&cv.notEntitled) {
@@ -2176,7 +2183,7 @@ Screen screenFor(const Inputs& in) noexcept {
     if(in.login.state!=State::authenticated)return Screen::signIn;
     const auto state=in.session.state;
     if(in.sessionOwned||state==CloudState::starting||state==CloudState::queued||state==CloudState::ready) {
-        if(in.sessionOwned&&state==CloudState::failed)return Screen::cleanupFailed;
+        if(in.sessionOwned&&state==CloudState::failed)return in.session.stopFailed?Screen::cleanupFailed:in.streamFailed?Screen::streamEnded:Screen::launchFailed;
         return state==CloudState::ready?Screen::connecting:Screen::launching;
     }
     if(in.streamFailed)return Screen::streamEnded;
