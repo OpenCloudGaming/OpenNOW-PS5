@@ -991,7 +991,7 @@ void* worker(void*) {
     opennow::ui::StreamStore store;
     pthread_mutex_lock(&viewMutex);const bool artworkStart=artworkWanted;pthread_mutex_unlock(&viewMutex);
     store.load(OPENNOW_SETTINGS_PATH,opennow::gpu::bestSettings(),artworkStart,opennow::gpu::settingsAvailable);
-    cloud.selectRegion(store.saved.region);
+    bool regionApplied=false;
     int regionSaveError=0;
     unsigned regionAcknowledged=0;
     auto launchSettings=store.defaults;
@@ -1075,7 +1075,7 @@ void* worker(void*) {
             }
             if(stopped||action==11) {
                 if(action==11&&hadSession&&!stopped)signOutCleanupFailed=true;
-                if(action!=18){login.cancel();if(!providers.loaded)providersAttempted=false;}
+                if(action!=18){login.cancel();regionApplied=false;if(!providers.loaded)providersAttempted=false;}
                 cloud.reset();catalogLoaded=false;streamFailure[0]=0;
             }
             refreshHttp.cancelled.store(false);
@@ -1091,6 +1091,7 @@ void* worker(void*) {
             if(cloud.stop(login.cloudToken(),id)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}
         }
         if (action==1) {
+            regionApplied=false;
             signOutCleanupFailed=false;
             http.cancelled.store(false);
             refreshHttp.cancelled.store(true);login.stopAsync();refreshHttp.cancelled.store(false);
@@ -1127,6 +1128,11 @@ void* worker(void*) {
         login.tickAsync(now/1000000,opennow::Http::request,&refreshHttp);
         if(command.load()==18)continue;
         if(login.view().state==State::authenticated) {
+            if(!regionApplied&&!*cloud.session().id) {
+                cloud.setProvider(login.providerId());
+                cloud.selectRegion(opennow::settingsFile::regionForProvider(store.saved,login.providerId()));
+                regionApplied=true;
+            }
             if(forwardPending) {
                 forwardPending=false;
                 launchSettings=store.defaults;
@@ -1184,8 +1190,8 @@ void* worker(void*) {
             if(action==20) {
                 regionAcknowledged=request.regionRequest;
                 if(idle&&cloud.selectRegion(request.region)) {
-                    regionSaveError=store.region(OPENNOW_SETTINGS_PATH,request.region);
-                    if(regionSaveError)cloud.selectRegion(store.saved.region);
+                    regionSaveError=store.region(OPENNOW_SETTINGS_PATH,request.region,login.providerId());
+                    if(regionSaveError)cloud.selectRegion(opennow::settingsFile::regionForProvider(store.saved,login.providerId()));
                     else cloud.refreshRegions(login.cloudToken(),id);
                 } else regionSaveError=EBUSY;
             }
