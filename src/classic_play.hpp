@@ -7,6 +7,7 @@
 // 32 ms release, held physical keys and mouse buttons released on cancel or quit), but packets
 // are collected instead of written to a peer connection: the SCTP layer queues them.
 #pragma once
+#include "classic_sony_hid.hpp"
 #include "input/gamepad.hpp"
 #include "input/input_queue.hpp"
 #include "stream/input_wire.hpp"
@@ -17,9 +18,48 @@
 namespace opennow::classic::play {
 using Packets=std::vector<wire::Bytes>;
 struct InputSettings {int leftDeadzone=5,rightDeadzone=5,mouseSensitivity=100;bool swapCrossCircle=false;};
+inline sony::Snapshot sonySnapshotFromPad(const PS5_PadData& pad,const InputSettings& s,std::uint64_t observedAtUs) noexcept {
+    sony::Snapshot snap;
+    snap.observedAtUs=observedAtUs;
+    if(!pad.connected)return snap;
+    snap.connected=true;
+    constexpr unsigned ps[]={PS5_PAD_BUTTON_UP,PS5_PAD_BUTTON_DOWN,PS5_PAD_BUTTON_LEFT,PS5_PAD_BUTTON_RIGHT,
+                             PS5_PAD_BUTTON_OPTIONS,PS5_PAD_BUTTON_L3,PS5_PAD_BUTTON_R3,
+                             PS5_PAD_BUTTON_L1,PS5_PAD_BUTTON_R1,PS5_PAD_BUTTON_CROSS,PS5_PAD_BUTTON_CIRCLE,
+                             PS5_PAD_BUTTON_SQUARE,PS5_PAD_BUTTON_TRIANGLE};
+    constexpr std::uint16_t ds4[]={sony::btnUp,sony::btnDown,sony::btnLeft,sony::btnRight,
+                                   sony::btnOptions,sony::btnL3,sony::btnR3,
+                                   sony::btnL1,sony::btnR1,sony::btnCross,sony::btnCircle,
+                                   sony::btnSquare,sony::btnTriangle};
+    for(unsigned i=0;i<13;++i)if(pad.buttons&ps[i])snap.buttons|=ds4[i];
+    if(s.swapCrossCircle&&((snap.buttons&sony::btnCross)!=0)!=((snap.buttons&sony::btnCircle)!=0))
+        snap.buttons^=sony::btnCross|sony::btnCircle;
+    snap.touchpadClick=(pad.buttons&PS5_PAD_BUTTON_TOUCH_PAD)!=0;
+    snap.leftTrigger=pad.analogButtons.l2;
+    snap.rightTrigger=pad.analogButtons.r2;
+    const auto stick=[](std::uint8_t x,std::uint8_t y,int percent) {
+        using Stick=std::pair<std::int16_t,std::int16_t>;
+        const auto normalize=[](std::uint8_t value){return (static_cast<int>(value)-128)/(value<128?128.0:127.0);};
+        const double nx=normalize(x),ny=normalize(y),magnitude=std::hypot(nx,ny),deadzone=percent/100.0;
+        if(magnitude<=deadzone)return Stick{};
+        const double factor=(magnitude-deadzone)/((1.0-deadzone)*magnitude);
+        // DS4 HID uses non-inverted Y (-32768 = up, +32767 = down).
+        return Stick{static_cast<std::int16_t>(std::round(std::clamp(nx*factor,-1.0,1.0)*32767.0)),
+                     static_cast<std::int16_t>(std::round(std::clamp(ny*factor,-1.0,1.0)*32767.0))};
+    };
+    const auto left=stick(pad.leftStick.x,pad.leftStick.y,s.leftDeadzone);
+    const auto right=stick(pad.rightStick.x,pad.rightStick.y,s.rightDeadzone);
+    snap.leftStickX=left.first;snap.leftStickY=left.second;snap.rightStickX=right.first;snap.rightStickY=right.second;
+    return snap;
+}
 class InputSource {
 public:
     static constexpr int protocol=3;
+    void setSonyHid(bool active) noexcept {
+        if(sonyHidActive_==active)return;
+        sonyHidActive_=active;
+        if(!active){previous_={};inputSeen_=false;}
+    }
     // nowUs paces the gamepad and key releases; stamp is the transport timestamp the packets carry.
     void collect(const PS5_PadData& pad,InputQueue& queue,const InputSettings& s,std::uint64_t nowUs,std::uint64_t stamp,Packets& out) {
         gamepad(pad,s,nowUs,stamp,out);
@@ -31,7 +71,7 @@ public:
         while(physicalHeld_){const auto& k=physicalKeys_[--physicalHeld_];out.push_back(wire::key(false,k.vk,k.scan,0,protocol,stamp));}
         for(std::uint8_t b=1;b<=5;++b)if(mouseHeld_&(1U<<b))out.push_back(wire::mouseButton(false,b,protocol,stamp));
         mouseHeld_=0;
-        if(inputSeen_)out.push_back(wire::gamepad({},protocol,stamp));
+        if(inputSeen_&&!sonyHidActive_)out.push_back(wire::gamepad({},protocol,stamp));
         inputSeen_=false;previous_={};
     }
     unsigned long long gamepadPackets=0,keyPackets=0,mousePackets=0;
@@ -39,6 +79,7 @@ private:
     struct ModifierKey{std::uint8_t bit;std::uint16_t vk,scan;};
     static constexpr ModifierKey modifierKeys[]={{modifierShift,0xa0,0x2a},{modifierCtrl,0x11,0x1d},{modifierAlt,0x12,0x38}};
     void gamepad(const PS5_PadData& pad,const InputSettings& s,std::uint64_t now,std::uint64_t stamp,Packets& out) {
+        if(sonyHidActive_)return;
         const auto state=gamepadState(pad,s.leftDeadzone,s.rightDeadzone,s.swapCrossCircle);
         const auto neutral=state.neutral();
         const bool immediate=!inputSeen_||state.buttons!=previous_.buttons||state.triggers!=previous_.triggers||
@@ -111,7 +152,7 @@ private:
             }
         }
     }
-    GamepadState previous_{};bool inputSeen_=false;std::uint64_t lastGamepad_=0;
+    GamepadState previous_{};bool inputSeen_=false;bool sonyHidActive_=false;std::uint64_t lastGamepad_=0;
     KeyStroke heldKey_{};bool keyHeld_=false;std::uint8_t heldModifiers_=0;std::uint64_t keyUpAt_=0,nextKeyAt_=0;
     KeyStroke physicalKeys_[4*16+8]{};unsigned physicalHeld_=0;std::uint8_t mouseHeld_=0;
 };

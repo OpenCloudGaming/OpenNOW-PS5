@@ -550,9 +550,23 @@ void classicCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std:
     PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
     play.source.collect(pad,inputQueue,play.settings,sceKernelGetProcessTime(),stamp,packets);
 }
+void classicSonyMode(void* p,bool active) {
+    static_cast<ClassicPlay*>(p)->source.setSonyHid(active);
+}
+bool classicCollectSony(void* p,std::uint64_t stamp,bool final,opennow::classic::sony::Snapshot& out) {
+    if(final)return false;
+    auto& play=*static_cast<ClassicPlay*>(p);
+    PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
+    out=opennow::classic::play::sonySnapshotFromPad(pad,play.settings,stamp);
+    return true;
+}
 std::atomic<unsigned> classicRumbleLogs{0};
 void classicControl(void*,const std::uint8_t* data,std::size_t size) {
-    const auto rumble=opennow::wire::decodeRumble(data,size);
+    auto rumble=opennow::wire::decodeRumble(data,size);
+    bool sonyAny=false;
+    opennow::classic::sony::forEachSonyRumble(data,size,[&](std::uint8_t slot,std::uint16_t lowFreq,std::uint16_t highFreq) {
+        if(slot<rumble.size()){rumble[slot]=opennow::Rumble{slot,lowFreq,highFreq,1000};sonyAny=true;}
+    });
     bool any=false;for(const auto& r:rumble)any=any||r.has_value();
     if(any&&classicRumbleLogs.fetch_add(1)<8) {
         char line[200];int n=std::snprintf(line,sizeof(line),"CLASSIC-STREAM rumble decoded");
@@ -566,6 +580,11 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     pthread_mutex_lock(&viewMutex);
     // Every command counts, even one a later command for the same pad overrides below.
     opennow::wire::forEachRumble(data,size,[](const opennow::Rumble& r,bool first){rumbleStats.command(r,first);});
+    if(sonyAny) {
+        opennow::classic::sony::forEachSonyRumble(data,size,[](std::uint8_t slot,std::uint16_t lowFreq,std::uint16_t highFreq) {
+            rumbleStats.command(opennow::Rumble{slot,lowFreq,highFreq,1000},true);
+        });
+    }
     if(rumble[0])publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
     pthread_mutex_unlock(&viewMutex);
 }
@@ -1304,7 +1323,7 @@ void* worker(void*) {
                             env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
                             classicPlay.settings={classicSettings->controller_left_deadzone,classicSettings->controller_right_deadzone,classicSettings->mouse_sensitivity,store.defaults.swap_cross_circle};
-                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
+                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats,classicSonyMode,classicCollectSony};
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
                             env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
