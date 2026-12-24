@@ -709,6 +709,50 @@ static void subscriptionTests() {
  assert(mesUrl=="https://mes.geforcenow.com/v4/subscriptions?serviceName=gfn_pc&languageCode=en_US&vpcId=NP-AMS-08&userId=1234-abcd");
  mesUrl.clear();
  assert(!cloud.fetchSubscription("jwt","device","a&b=c",s)&&!cloud.fetchSubscription("jwt","device","",s)&&!cloud.fetchSubscription("","device","id",s)&&mesUrl.empty());
+ {
+  // Ascending lists longer than the old 24-entry cap must still keep 3840x2160 after 3840x1600@240.
+  std::string body=R"({"membershipTier":"ULTIMATE","features":{"resolutions":[)";
+  for(int i=0;i<28;++i){
+   if(i)body+=',';
+   body+=R"({"widthInPixels":)"+std::to_string(1024+i*32)+R"(,"heightInPixels":)"+std::to_string(600+i*16)+R"(,"framesPerSecond":60,"isEntitled":true})";
+  }
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":1600,"framesPerSecond":240,"isEntitled":true})";
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"isEntitled":true}]}})";
+  assert(parseSubscription(response(body.c_str()),s));
+  assert(s.profileCount==30&&s.profiles[0].width==3840&&s.profiles[0].height==2160&&s.profiles[0].fps==120);
+  assert(subscriptionAllows(s,3840,2160,120)&&subscriptionAllows(s,3840,1600,240));
+  const auto capped=subscriptionMaximum(s);assert(capped.width==3840&&capped.height==2160&&capped.fps==240);
+ }
+ {
+  // Lists exceeding maxProfiles (with duplicates) must still retain undominated maxima and drop dominated entries.
+  std::string body=R"({"membershipTier":"ULTIMATE","features":{"resolutions":[)";
+  bool first=true;
+  for(int i=0;i<80;++i){
+   if(!first)body+=',';first=false;
+   const int w=640+i*16,h=360+i*10;
+   body+=R"({"widthInPixels":)"+std::to_string(w)+R"(,"heightInPixels":)"+std::to_string(h)+R"(,"framesPerSecond":30,"isEntitled":true})";
+  }
+  body+=R"(,{"widthInPixels":640,"heightInPixels":360,"framesPerSecond":30,"isEntitled":true})";
+  body+=R"(,{"widthInPixels":2560,"heightInPixels":1440,"framesPerSecond":240,"isEntitled":true})";
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"isEntitled":true})";
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":120,"isEntitled":true}]}})";
+  assert(parseSubscription(response(body.c_str()),s));
+  assert(s.profileCount==Subscription::maxProfiles);
+  assert(s.profiles[0].width==3840&&s.profiles[0].height==2160&&s.profiles[0].fps==120);
+  assert(subscriptionAllows(s,3840,2160,120)&&subscriptionAllows(s,2560,1440,240)&&!subscriptionAllows(s,3840,2160,240));
+  const auto full=subscriptionMaximum(s);assert(full.width==3840&&full.height==2160&&full.fps==240);
+ }
+ {
+  // A dominated incoming profile must not evict an undominated entry from a full table.
+  std::string body=R"({"membershipTier":"ULTIMATE","features":{"resolutions":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":120,"isEntitled":true},{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":60,"isEntitled":true})";
+  for(int i=0;i<62;++i){
+   body+=R"(,{"widthInPixels":)"+std::to_string(2000+i*16)+R"(,"heightInPixels":)"+std::to_string(1060-i*2)+R"(,"framesPerSecond":120,"isEntitled":true})";
+  }
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":1600,"framesPerSecond":60,"isEntitled":true}]}})";
+  assert(parseSubscription(response(body.c_str()),s));
+  assert(s.profileCount==Subscription::maxProfiles);
+  assert(subscriptionAllows(s,1920,1080,120)&&subscriptionAllows(s,3840,2160,60));
+ }
 }
 int main(){
  subscriptionTests();

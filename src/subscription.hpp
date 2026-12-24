@@ -9,7 +9,7 @@ namespace opennow {
 // keep their "unknown" value (-1, empty, no profiles) when NVIDIA leaves them out.
 struct Subscription {
     struct Profile { int width=0,height=0,fps=0; bool operator==(const Profile&) const=default; };
-    static constexpr unsigned maxProfiles=24;
+    static constexpr unsigned maxProfiles=64;
     bool loaded=false;
     char tier[24]{};             // FREE, PERFORMANCE, ULTIMATE or what NVIDIA adds later
     bool unlimited=false;        // subType UNLIMITED: no monthly play-time allowance

@@ -431,19 +431,52 @@ bool parseSubscription(const Response& r,Subscription& out) noexcept {
         }
         break;
     }
+    auto higherProfile=[](const Subscription::Profile& a,const Subscription::Profile& b){
+        const long areaA=long(a.width)*a.height,areaB=long(b.width)*b.height;
+        if(areaA!=areaB)return areaA>areaB;
+        if(a.fps!=b.fps)return a.fps>b.fps;
+        if(a.width!=b.width)return a.width>b.width;
+        return a.height>b.height;
+    };
+    auto dominates=[](const Subscription::Profile& a,const Subscription::Profile& b){
+        return a.width>=b.width&&a.height>=b.height&&a.fps>=b.fps&&
+               (a.width>b.width||a.height>b.height||a.fps>b.fps);
+    };
     const cJSON* entry;cJSON_ArrayForEach(entry,obj(obj(j.p,"features"),"resolutions")) {
         bool entitled=false;
         if(!flag(obj(entry,"isEntitled"),entitled)||!entitled)continue;
         Subscription::Profile p;
         if(!integer(obj(entry,"widthInPixels"),p.width)||!integer(obj(entry,"heightInPixels"),p.height)||!integer(obj(entry,"framesPerSecond"),p.fps))continue;
         if(p.width<=0||p.height<=0||p.fps<=0||p.width>16384||p.height>16384||p.fps>1000)continue;
-        if(parsed.profileCount==Subscription::maxProfiles)break;
-        parsed.profiles[parsed.profileCount++]=p;
+        bool duplicate=false;
+        for(unsigned i=0;i<parsed.profileCount;++i)
+            if(parsed.profiles[i]==p){duplicate=true;break;}
+        if(duplicate)continue;
+        if(parsed.profileCount<Subscription::maxProfiles) {
+            parsed.profiles[parsed.profileCount++]=p;
+            continue;
+        }
+        bool pDominated=false;
+        for(unsigned i=0;i<parsed.profileCount;++i)
+            if(dominates(parsed.profiles[i],p)){pDominated=true;break;}
+        unsigned victim=Subscription::maxProfiles;
+        for(unsigned i=0;i<parsed.profileCount;++i) {
+            bool dominated=dominates(p,parsed.profiles[i]);
+            for(unsigned k=0;!dominated&&k<parsed.profileCount;++k)
+                if(k!=i&&dominates(parsed.profiles[k],parsed.profiles[i]))dominated=true;
+            if(!dominated)continue;
+            if(victim==Subscription::maxProfiles||higherProfile(parsed.profiles[victim],parsed.profiles[i]))victim=i;
+        }
+        if(victim!=Subscription::maxProfiles) {
+            if(!pDominated||higherProfile(p,parsed.profiles[victim]))parsed.profiles[victim]=p;
+        } else if(!pDominated) {
+            unsigned worst=0;
+            for(unsigned i=1;i<parsed.profileCount;++i)
+                if(higherProfile(parsed.profiles[worst],parsed.profiles[i]))worst=i;
+            if(higherProfile(p,parsed.profiles[worst]))parsed.profiles[worst]=p;
+        }
     }
-    std::sort(parsed.profiles,parsed.profiles+parsed.profileCount,[](const Subscription::Profile& a,const Subscription::Profile& b){
-        const long areaA=long(a.width)*a.height,areaB=long(b.width)*b.height;
-        return areaA!=areaB?areaA>areaB:a.fps>b.fps;
-    });
+    std::sort(parsed.profiles,parsed.profiles+parsed.profileCount,higherProfile);
     out=parsed;return true;
 }
 bool Cloud::fetchSubscription(const char* jwt,const char* device,const char* userId,Subscription& out) noexcept {
