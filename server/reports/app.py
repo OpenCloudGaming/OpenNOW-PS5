@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
@@ -63,6 +64,15 @@ TOKEN = re.compile(r"[A-Za-z0-9_.\-]+")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 BASE64URL = re.compile(r"[A-Za-z0-9_\-]+")
 HEX = re.compile(r"[0-9a-fA-F]+")
+# IP addresses are cut too, public or private: IPv6 (bracketed or not), dotted IPv4, and IPv4 written
+# with hyphens in a host name. src/report.cpp applies the same rules on the console.
+# No IPv6 address starts with a dot or holds two in a row: "peer...2001:db8::1".
+IPV6_RUN = re.compile(r"(\[?)(?!\.)((?:[0-9A-Fa-f:]|\.(?!\.))+)(\]?)")
+LABEL_END = re.compile(r"(?<!\\)[A-Za-z0-9_\-]\.?\Z")
+DOTTED_RUN = re.compile(r"[A-Za-z0-9.]+")
+HYPHENATED_RUN = re.compile(r"[A-Za-z0-9\-]+")
+# 0 to 255, plain or padded to three digits ("009").
+OCTET = re.compile(r"[0-9]|[1-9][0-9]|[01][0-9][0-9]|2[0-4][0-9]|25[0-5]")
 
 
 def _jwt(parts: list[str]) -> list[str]:
@@ -96,16 +106,81 @@ def _token(match: re.Match) -> str:
     return ".".join(parts)
 
 
+def _is_ipv6(text: str) -> bool:
+    if len(text) > 45 or not text.strip(":"):  # a bare "::" names nobody
+        return False
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _ipv6(match: re.Match) -> str:
+    """Cuts the IPv6 address in a run of hex digits, colons and dots; a time, a MAC or a fingerprint
+    is not one. The run can also hold the end of a label ("addr:2001:...") and a port after the address."""
+    opening, run, closing = match.groups()
+    address = run.rstrip(".")
+    if address.endswith(":") and not address.endswith("::"):  # punctuation: "2001:db8::1:49005: refused"
+        address = address[:-1]
+    first, last = address.find(":"), address.rfind(":")
+    after = "" if closing else match.string[match.end():match.end() + 1]
+    if first == last or (after.isascii() and after.isalnum()):
+        return match.group(0)
+    # With nine groups either end could go: the first when it ends a label (the run starts inside a word, but
+    # not after an escaped "\\n"), else the last (a port). After "-", "_" or "." only a short group ends a
+    # label: "peer_2:", but not "ip-2001:".
+    before = match.string[max(0, match.start(2) - 2):match.start(2)]
+    unlabelled, portless = (first + 1, len(address)), (0, last)
+    label = LABEL_END.search(before) and (first < 4 or before[-1] not in "-_.")
+    ends = (unlabelled, portless) if label else (portless, unlabelled)
+    for start, end in ((0, len(address)), *ends, (first + 1, last)):
+        if _is_ipv6(address[start:end]):
+            if opening and closing and end - start == len(run):
+                return "[ip]"
+            return f"{opening}{run[:start]}[ip]{run[end:]}{closing}"
+    return match.group(0)
+
+
+def _ipv4(run: str, separator: str) -> str:
+    """Cuts four numbers in a row (never three or five: versions, dates and timestamps stay). The first
+    one may end a word: "a1-2-3-4.host", or an escaped "\\\\n1.2.3.4"."""
+    parts = run.split(separator)
+
+    def numbers(k: int) -> int:
+        first = k
+        while k < len(parts) and parts[k].isdigit():
+            k += 1
+        return k - first
+
+    out, k = [], 0
+    while k < len(parts):
+        count = numbers(k)
+        word = parts[k].rstrip("0123456789")
+        if ((count or 1 + numbers(k + 1)) == 4 and OCTET.fullmatch(parts[k][len(word):])
+                and all(OCTET.fullmatch(part) for part in parts[k + 1:k + 4])):
+            out.append(word + "[ip]")
+            k += 4
+            continue
+        out.extend(parts[k:k + max(count, 1)])
+        k += max(count, 1)
+    return separator.join(out)
+
+
 def scrub(text: str) -> str:
     text = HEADER.sub(lambda m: f"{m.group(1)}{m.group(2)}: [redacted]", text)
     text = VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
     text = QUERY.sub("?[query]", text)
-    return TOKEN.sub(_token, text)
+    text = TOKEN.sub(_token, text)
+    text = IPV6_RUN.sub(_ipv6, text)
+    text = DOTTED_RUN.sub(lambda m: _ipv4(m.group(0), "."), text)
+    return HYPHENATED_RUN.sub(lambda m: _ipv4(m.group(0), "-"), text)
 
 
 def clean(text: str, limit: int) -> str:
     text = "".join(ch for ch in text if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127))
-    return scrub(text[-limit:] if limit >= MAX_LOG else text[:limit])
+    text = scrub(text)  # before the cut, which could leave part of a value no pattern knows
+    return text[-limit:] if limit >= MAX_LOG else text[:limit]
 
 
 _db_lock = threading.Lock()

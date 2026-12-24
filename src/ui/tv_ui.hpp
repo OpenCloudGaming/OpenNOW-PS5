@@ -39,6 +39,7 @@ struct Inputs {
     const CloudView& library;
     Section section;
     bool streaming, sessionOwned, streamFailed, searchOpen, detailOpen;
+    bool startFailed=false; // with streamFailed: the stream never started, so there is nothing to resume
 };
 Screen screenFor(const Inputs&) noexcept;
 // Launch screen copy: the lit step (0 requested, 1 waiting for a rig, 2 setting up, 3 connecting) and its text.
@@ -140,6 +141,8 @@ struct Model {
     bool canRetry=true;
     // Available sign-in providers (NVIDIA Global first, followed by Alliance Partners).
     const ProviderView* providers=nullptr;
+    // Failure screens: the cloud session is still held, so it can be ended (and resumed after a stream failure).
+    bool sessionOwned=false;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

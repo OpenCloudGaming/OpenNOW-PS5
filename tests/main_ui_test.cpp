@@ -45,7 +45,7 @@ void game(opennow::CloudView& view,unsigned i,const char* title,const char* stor
     g.owned=owned;
 }
 Screen current() {
-    return opennow::ui::screenFor({published,publishedCloud,publishedLibrary,section,publishedStream,publishedSession,publishedStreamFailure,searchInput.open,detailOpen});
+    return opennow::ui::screenFor({published,publishedCloud,publishedLibrary,section,publishedStream,publishedSession,publishedStreamFailure,searchInput.open,detailOpen,publishedStartFailure});
 }
 int take(Request& request) {return takeCommand(request);}
 bool noFetch(void*,const char*,unsigned char*,std::size_t,std::size_t& size,const std::atomic_bool&) noexcept {size=0;return false;}
@@ -800,7 +800,44 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(launchCopy(v,true).active==3&&!std::strcmp(launchCopy(v,true).head,"Connecting stream"));
     }
     publishedCloud.state=CloudState::failed;
+    // The stream dropped and the session is still held: Cross resumes it, Options + touchpad ends it.
+    publishedStreamFailure=true;
+    assert(current()==Screen::streamEnded);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take()==23&&!http.cancelled);
+    press(PS5_PAD_BUTTON_SQUARE);
+    assert(command.load()==0);
+    press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
+    assert(take()==2&&http.cancelled);
+    http.cancelled=false;
+    press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD|PS5_PAD_BUTTON_CROSS);
+    assert(take()==2&&http.cancelled);
+    http.cancelled=false;
+    // A stream that never started has nothing to resume: a failed launch, with End session only.
+    publishedStartFailure=true;
+    assert(current()==Screen::launchFailed);
+    press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_SQUARE);
+    assert(command.load()==0);
+    press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
+    assert(take()==2&&http.cancelled);
+    http.cancelled=false;
+    publishedCloud.stopFailed=true;
     assert(current()==Screen::cleanupFailed);
+    publishedCloud.stopFailed=false;publishedStartFailure=false;
+    assert(current()==Screen::streamEnded);
+    // The resume then runs behind the launch screen, even before the failure is cleared.
+    publishedCloud.state=CloudState::starting;
+    assert(current()==Screen::launching);
+    // Only a stop that failed is a failed cleanup, whatever ended the stream; Resume is not offered there.
+    publishedCloud.state=CloudState::failed;publishedCloud.stopFailed=true;
+    assert(current()==Screen::cleanupFailed);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(command.load()==0);
+    publishedStreamFailure=false;
+    assert(current()==Screen::cleanupFailed);
+    // A held session that could not start or resume was never asked to end.
+    publishedCloud.stopFailed=false;
+    assert(current()==Screen::launchFailed);
     press(PS5_PAD_BUTTON_CROSS);press(PS5_PAD_BUTTON_TRIANGLE);
     assert(command.load()==0&&!searchInput.open);
     press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
@@ -822,7 +859,9 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(take()==19&&!http.cancelled);
     }
     publishedCloud.launchError=false;publishedCloud.state=CloudState::catalog;
-    publishedStreamFailure=true;
+    publishedStreamFailure=true;publishedStartFailure=true;
+    assert(current()==Screen::launchFailed); // its session ended: Try again or Back
+    publishedStartFailure=false;
     assert(current()==Screen::streamEnded);
     {
         Request request;

@@ -16,9 +16,13 @@ Players need no account, GitHub or other.
 - the newest part of `media.log` (48 KiB), `classic-stream.log` (160 KiB) and `network.log` (16 KiB)
 
 The console cuts anything that looks like a credential before sending: JWTs, bearer, token and
-session values, query strings, long hex or base64 runs, UUIDs. The server applies the same kind
-of filter again. It never stores an IP address, and nginx keeps no access log for these hosts.
-Reports are deleted after 30 days.
+session values, query strings, long hex or base64 runs, UUIDs. It also replaces every IP address with
+`[ip]`, the player's network and NVIDIA's servers alike: IPv4, IPv6, and IPv4 written with hyphens in
+a host name (`1-2-3-4.example.net`, `ip-1-2-3-4.region.compute.internal`); ports stay. A four-part
+version such as `131.0.0.0` looks the same as an IPv4 address and is replaced too; three-part versions,
+dates and times are not. The server applies the same kind of filter again before it stores a report, so
+reports from older consoles are covered. It does not store the sender's address, and nginx keeps no access
+log for these hosts. Reports are deleted after 30 days.
 
 Only the console that sent a report can read its status back: it keeps a random 256-bit secret
 in `reports.bin`, and the server stores only that secret's SHA-256.

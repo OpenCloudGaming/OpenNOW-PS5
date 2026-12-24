@@ -10,7 +10,7 @@
 
 namespace {
 int peers = 0, sockets = 0, runtimes = 0;
-bool inPoll = false, inLoop = false, dropSocket = false;
+bool inPoll = false, inLoop = false, dropSocket = false, dropAssociation = false;
 bool mediaStarts = true, peerStarts = true, socketStarts = true, entropyWorks = true;
 bool assemblerReady = true, nullAnswer = false;
 bool mediaRunning = false;
@@ -177,6 +177,12 @@ const char* peer_connection_state_to_string(PeerConnectionState state) { return 
 PeerConnectionState peer_connection_get_state(PeerConnection* pc) { return pc->state; }
 int peer_connection_loop(PeerConnection* pc) {
     inLoop = true;
+    if (dropAssociation) {  // As libpeer: the data channels close, then the connection fails.
+        dropAssociation = false;
+        dataClosed(pc->config.user_data);
+        pc->state = PEER_CONNECTION_FAILED;
+        pc->onState(pc->state, pc->config.user_data);
+    }
     if (nextState != PEER_CONNECTION_NEW) {
         pc->state = nextState;
         nextState = PEER_CONNECTION_NEW;
@@ -200,6 +206,170 @@ int peer_connection_datachannel_send_binary_sid(PeerConnection*, char* data, siz
         controlSent.emplace_back(data,data+size);
     }
     return 0;
+}
+}
+
+namespace {
+constexpr const char* peerRemoved = R"({"error":"peerRemoved"})";
+bool noted(const std::string& line) { return std::find(diagnostics.begin(), diagnostics.end(), line) != diagnostics.end(); }
+
+void peerRemovedRecovery() {
+    opennow::Media media;
+    opennow::Stream stream(media);
+    const std::string url = "wss://signaling.example/nvst/sign_in?peer_id=opennow-test&version=3.0&peer_role=1&pairing_id=session-test";
+    for (bool resumed : {false, true}) {
+        // Removed while waiting for the offer: the socket is replaced after a second, and the stream negotiates on the new one.
+        auto launch = session();
+        launch.signalingReconnect = resumed;
+        assert(stream.start(launch, "test"));
+        assert(connectedUrl == url + (resumed ? "&reconnect=1" : ""));
+        connectedUrl.clear();
+        diagnostics.clear();
+        incoming = peerRemoved;
+        stream.tick(1000000);
+        assert(!stream.failed() && stream.active() && sockets == 0 && peers == 1);
+        assert(noted("SIGNALING peerRemoved: retry 1/2"));
+        stream.tick(1999999);
+        assert(sockets == 0 && connectedUrl.empty());
+        outbound.clear();
+        stream.tick(2000000);
+        assert(!stream.failed() && sockets == 1 && connectedUrl == url + "&reconnect=1");
+        assert(!outbound.empty() && outbound.front().find("\"peer_info\"") != std::string::npos);
+        outbound.clear();
+        queuePayload("sdp", answer);
+        stream.tick(2100000);
+        assert(!stream.failed() && std::any_of(outbound.begin(), outbound.end(), [](const auto& text) { return text.find("nvstSdp") != std::string::npos; }));
+        // After the answer the media does not need signaling: no retry, the stream goes on.
+        incoming = peerRemoved;
+        connectedUrl.clear();
+        stream.tick(2200000);
+        stream.tick(9000000);
+        assert(!stream.failed() && stream.active() && sockets == 0 && connectedUrl.empty());
+        assert(noted("SIGNALING lost after answer: peerRemoved"));
+        stream.stop();
+        clean();
+    }
+    // Two retries, then the removal is final. A retry that cannot connect counts as one.
+    for (bool connects : {true, false}) {
+        assert(stream.start(session(), "test"));
+        socketStarts = connects;
+        unsigned attempts = 0;
+        incoming = peerRemoved;
+        for (std::uint64_t now = 1000000; !stream.failed(); now += 500000) {
+            assert(now < 10000000);
+            connectedUrl.clear();
+            stream.tick(now);
+            if (connectedUrl.empty()) continue;
+            ++attempts;
+            if (connects) incoming = peerRemoved;
+        }
+        assert(attempts == 2 && !stream.active() && !stream.answered() && !std::strcmp(stream.status(), "Signaling: peerRemoved"));
+        clean();
+        socketStarts = true;
+        incoming.clear();
+    }
+    // The next stream has its retries back.
+    assert(stream.start(session(), "test"));
+    incoming = peerRemoved;
+    stream.tick(1000000);
+    assert(!stream.failed());
+    stream.stop();
+    clean();
+}
+
+void inputHeartbeatBackpressure() {
+    opennow::Media media;
+    opennow::Stream stream(media);
+    const opennow::wire::Bytes beat{2, 0, 0, 0};
+    const auto beats = [&] { return std::count(sent.begin(), sent.end(), beat); };
+    char handshake[] = {0x0e, 0x02, 0x03, 0x00};
+    assert(stream.start(session(), "test"));
+    dataCallback(handshake, sizeof(handshake), dataContext, 0);
+    sent.clear();
+    stream.tick(1000000);
+    assert(beats() == 1);
+    stream.tick(2999999);
+    assert(beats() == 1);
+    // A full send buffer: retried on every tick, sent as soon as there is room.
+    inputSendBudget = 0;
+    stream.tick(3000000);
+    stream.tick(12999999);
+    assert(!stream.failed() && stream.inputReady() && beats() == 1);
+    inputSendBudget = -1;
+    stream.tick(12999999);
+    assert(!stream.failed() && beats() == 2);
+    // That success starts the window again; ten seconds without one end the stream.
+    inputSendBudget = 0;
+    stream.tick(15000000);
+    stream.tick(24999999);
+    assert(!stream.failed() && beats() == 2);
+    stream.tick(25000000);
+    assert(stream.failed() && !stream.active() && !std::strcmp(stream.status(), "Input heartbeat is backpressured"));
+    clean();
+    // A new stream does not inherit the blocked time.
+    assert(stream.start(session(), "test"));
+    dataCallback(handshake, sizeof(handshake), dataContext, 0);
+    stream.tick(26000000);
+    assert(!stream.failed());
+    inputSendBudget = -1;
+    stream.stop();
+    clean();
+}
+
+void closeDiagnostics() {
+    opennow::Media media;
+    opennow::Stream stream(media);
+    auto launch = session();
+    std::strcpy(launch.mediaIp, "198.51.100.55");
+    launch.mediaPort = 443;
+    // Nothing happened yet: no signaling loss, control command or RTP to date.
+    assert(stream.start(launch, "test"));
+    diagnostics.clear();
+    processTime = 1000000;
+    nextState = PEER_CONNECTION_FAILED;
+    stream.tick(1000000);
+    assert(stream.failed() && noted("WEBRTC state=failed t=0ms signalingLost=none lastControl=none lastRtp=none"));
+    clean();
+    // A running stream loses signaling, then closes.
+    assert(stream.start(launch, "test"));
+    diagnostics.clear();
+    queuePayload("sdp", (std::string(answer) + "a=candidate:1 1 udp 2122260223 203.0.113.10 47998 typ host\r\n").c_str());
+    stream.tick(1000000);
+    rtpStats.transport_rtp = 7;
+    processTime = 2000000;
+    stream.tick(2000000);
+    receive(command(0x105, {0, 0, 0, 0}));
+    receive(command(0x104, {60, 0, 0, 0}));
+    dropSocket = true;
+    processTime = 3000000;
+    stream.tick(3000000);
+    processTime = 4500000;
+    nextState = PEER_CONNECTION_CLOSED;
+    stream.tick(4500000);
+    // The answer outlives the failure, so the worker can tell a drop from a stream that never started.
+    assert(stream.failed() && !stream.active() && stream.answered() && !std::strcmp(stream.status(), "WebRTC: closed"));
+    assert(noted("WEBRTC state=closed t=3500ms signalingLost=1500ms lastControl=0x0104 lastRtp=2500ms"));
+    for (const auto& note : diagnostics)
+        for (const char* secret : {"203.0.113.10", "198.51.100.55", "192.168.1.2", "session-test", "signaling.example", "test-password", "AA:BB:CC"})
+            assert(note.find(secret) == std::string::npos);
+    clean();
+    auto invalid = launch;
+    invalid.settings.fps = 240;
+    assert(!stream.start(invalid, "test") && stream.failed() && !stream.answered());
+    // The data channels close first: that stays the reason, and the summary is still written, once per stream.
+    for (int run = 0; run < 2; ++run) {
+        assert(stream.start(launch, "test"));
+        diagnostics.clear();
+        dropAssociation = true;
+        nextState = PEER_CONNECTION_CLOSED;
+        stream.tick(4500000);
+        assert(stream.failed() && !std::strcmp(stream.status(), "Input data channel closed"));
+        assert(std::count_if(diagnostics.begin(), diagnostics.end(), [](const auto& note) { return note.rfind("WEBRTC state=", 0) == 0; }) == 1);
+        assert(std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& note) { return note.rfind("WEBRTC state=failed t=0ms ", 0) == 0; }));
+        clean();
+    }
+    rtpStats = {};
+    processTime = 0;
 }
 }
 
@@ -309,7 +479,7 @@ int main() {
     assert(!stream.active());
     assert(stream.failed());
     clean();
-    assert(std::strstr(stream.status(), "mock socket loss"));
+    assert(!stream.answered() && std::strstr(stream.status(), "mock socket loss"));
     stream.tick(2000000);
     assert(stream.failed());
 
@@ -352,7 +522,7 @@ int main() {
     assert(stream.start(launch, "test"));
     stream.tick(1000000);
     stream.tick(46000001);
-    assert(std::strstr(stream.status(), "Video timeout"));
+    assert(!stream.answered() && std::strstr(stream.status(), "Video timeout"));
     assert(stream.failed());
     clean();
 
@@ -393,13 +563,14 @@ int main() {
     clean();
     entropyWorks = true;
 
-    for (const char* message : {"{\"error\":\"peerRemoved\"}", "{\"peer_msg\":{\"from\":1,\"msg\":\"BYE\"}}"}) {
-        assert(stream.start(launch, "test"));
-        incoming = message;
-        stream.tick(1000000);
-        assert(stream.failed());
-        clean();
-    }
+    assert(stream.start(launch, "test"));
+    incoming = R"({"peer_msg":{"from":1,"msg":"BYE"}})";
+    stream.tick(1000000);
+    assert(stream.failed());
+    clean();
+    peerRemovedRecovery();
+    inputHeartbeatBackpressure();
+    closeDiagnostics();
 
     assert(stream.start(launch, "test"));
     nullAnswer = true;

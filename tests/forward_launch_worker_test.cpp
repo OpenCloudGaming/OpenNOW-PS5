@@ -45,7 +45,9 @@ const char* existingSeat=R"({"sessionId":"fixture-existing","status":2,"sessionR
 std::int64_t native(std::int64_t value) {return value<0?static_cast<std::int32_t>(0x80020000U|errno):value;}
 }
 extern "C" {
-int sceKernelOpen(const char* path,int flags,unsigned mode) {std::string mapped;return static_cast<int>(native(::open(mapPath(path,mapped),flags,mode)));}
+int sceKernelOpen(const char* path,int flags,unsigned mode) {
+    if(scenario==16&&(flags&O_CREAT)&&!std::strncmp(path,OPENNOW_SESSION_PATH,std::strlen(OPENNOW_SESSION_PATH))){errno=ENOSPC;return static_cast<int>(native(-1));}
+    std::string mapped;return static_cast<int>(native(::open(mapPath(path,mapped),flags,mode)));}
 std::int64_t sceKernelRead(int fd,void* data,std::size_t size) {return native(::read(fd,data,size));}
 std::int64_t sceKernelWrite(int fd,const void* data,std::size_t size) {return native(::write(fd,data,size));}
 int sceKernelClose(int fd) {return static_cast<int>(native(::close(fd)));}
@@ -83,6 +85,11 @@ int sceKernelUsleep(unsigned) {
         opennow::sessionFile::Saved saved;
         assert(!publishedStreamFailure&&opennow::sessionFile::load(OPENNOW_SESSION_PATH,"fixture-user",saved)==opennow::sessionFile::Status::loaded);
         assert(saved.settings==publishedLaunch&&!std::strcmp(saved.sessionId,"fixture-new"));
+        command.store(10);
+    }
+    if(scenario==16&&publishedStreamFailure) {
+        // The resume profile could not be saved: the stream never starts, and the held session is a failed launch.
+        assert(publishedStartFailure&&publishedSession&&std::strstr(publishedCloud.message,"Could not save the session resume profile"));
         command.store(10);
     }
     if(scenario==7&&launches&&!escaped){assert(publishedSession);escaped=true;command.store(11);}
@@ -286,6 +293,7 @@ static void runScenario(unsigned value) {
     if(scenario==6)assert(subscriptions==1&&publishedSubscription.loaded&&!std::strcmp(publishedSubscription.tier,"ULTIMATE"));
     if(scenario==7)assert(launches==1&&lookups==1&&networkTests==1&&deletes==1&&!publishedSession);
     if(scenario==8)assert(signOutStage==6&&deletes==1&&removalAttempts==4);
+    if(scenario==16)assert(launches==1&&deletes==1&&!catalogs);
     if(scenario==9)assert(launches==1&&lookups==1&&networkTests==1&&sessionLists==3&&recoveryInfos==1&&!deletes);
     if(scenario==10)assert(regionStage==2&&manualRegionChecked&&catalogs==2&&!lookups&&!launches&&!networkTests&&!sessionLists&&!deletes);
     if(scenario==11)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!deletes&&!publishedSession);
@@ -299,7 +307,7 @@ static void runScenario(unsigned value) {
     std::filesystem::remove_all(testRoot);
 }
 int main() {
-    for(unsigned scenario=0;scenario<16;++scenario) {
+    for(unsigned scenario=0;scenario<17;++scenario) {
         const pid_t child=fork();assert(child>=0);
         if(!child){runScenario(scenario);std::exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

@@ -2,10 +2,15 @@
 #include "report.hpp"
 #include "app_storage.h"
 #include "vendor/cJSON.h"
+#include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <curl/curl.h>
+#include <string_view>
+#include <sys/socket.h>
+#include <vector>
 #ifdef OPENNOW_PS5
 #include "platform/console_curl.h"
 #endif
@@ -13,6 +18,8 @@
 namespace opennow::report {
 namespace {
 bool word(char c) noexcept {return std::isalnum(static_cast<unsigned char>(c))||c=='_'||c=='-';}
+bool alnum(char c) noexcept {return std::isalnum(static_cast<unsigned char>(c))!=0;}
+constexpr std::string_view decimal="0123456789";
 bool hex(char c) noexcept {return std::isxdigit(static_cast<unsigned char>(c))!=0;}
 bool lowerEquals(const std::string& text,std::size_t at,const char* key) noexcept {
     for(std::size_t i=0;key[i];++i)
@@ -26,6 +33,83 @@ bool uuidAt(const std::string& t,std::size_t i) noexcept {
         if(g<4){if(i>=t.size()||t[i]!='-')return false;++i;}
     }
     return i>=t.size()||!word(t[i]);
+}
+// An IPv4 byte as logs and host names write it: 0 to 255, plain or padded to three digits ("009").
+bool octet(std::string_view t) noexcept {
+    if(t.empty()||t.size()>3||(t.size()==2&&t[0]=='0'))return false;
+    unsigned value=0;
+    for(const char c:t){if(c<'0'||c>'9')return false;value=value*10+static_cast<unsigned>(c-'0');}
+    return value<=255;
+}
+// Cuts IPv4 addresses, dotted or hyphenated as host names carry them ("1-2-3-4.isp.net", "ip-1-2-3-4").
+// Only exactly four numbers in a row count, so three-part versions, dates and timestamps stay. The first
+// one may end a word: "a1-2-3-4.host", or an escaped "\\n1.2.3.4".
+std::string cutIpv4(const std::string& t,char separator) {
+    std::string out;out.reserve(t.size());
+    for(std::size_t i=0;i<t.size();) {
+        if(!alnum(t[i])&&t[i]!=separator){out+=t[i++];continue;}
+        std::vector<std::string_view> parts;
+        for(std::size_t start=i;;++i)if(i==t.size()||!alnum(t[i])) {
+            parts.emplace_back(t.data()+start,i-start);
+            if(i==t.size()||t[i]!=separator)break;
+            start=i+1;
+        }
+        const auto numbers=[&](std::size_t k) {
+            const auto first=k;
+            while(k<parts.size()&&!parts[k].empty()&&parts[k].find_first_not_of(decimal)==std::string_view::npos)++k;
+            return k-first;
+        };
+        for(std::size_t k=0;k<parts.size();) {
+            if(k)out+=separator;
+            const auto count=numbers(k);
+            const auto word=parts[k].find_last_not_of(decimal)+1;
+            if((count?count:1+numbers(k+1))==4&&octet(parts[k].substr(word))&&std::all_of(parts.begin()+k+1,parts.begin()+k+4,octet)) {
+                out+=parts[k].substr(0,word);out+="[ip]";k+=4;continue;
+            }
+            out+=parts[k++];
+            for(std::size_t n=1;n<count;++n){out+=separator;out+=parts[k++];}
+        }
+    }
+    return out;
+}
+bool ipv6(std::string_view t) noexcept {
+    char address[INET6_ADDRSTRLEN]{};unsigned char bytes[16];
+    if(t.size()>=sizeof(address)||t.find_first_not_of(':')==t.npos)return false; // a bare "::" names nobody
+    t.copy(address,t.size());
+    return inet_pton(AF_INET6,address,bytes)==1;
+}
+// The IPv6 address in a run of hex digits, colons and dots, or nothing (a time, a MAC, a fingerprint).
+// The run can also hold the end of a label ("addr:2001:...") and a port after the address. label: it starts inside a word.
+std::string_view ipv6In(std::string_view run,bool label) noexcept {
+    while(!run.empty()&&run.back()=='.')run.remove_suffix(1);
+    if(run.ends_with(':')&&!run.ends_with("::"))run.remove_suffix(1); // punctuation: "2001:db8::1:49005: refused"
+    const auto first=run.find(':'),last=run.rfind(':');
+    if(first==last)return {};
+    // With nine groups either end could go: the first when it ends a label, else the last (a port).
+    const auto unlabelled=run.substr(first+1),portless=run.substr(0,last);
+    for(const auto t:{run,label?unlabelled:portless,label?portless:unlabelled,run.substr(first+1,last-first-1)})if(ipv6(t))return t;
+    return {};
+}
+std::string cutIpv6(const std::string& t) {
+    std::string out;out.reserve(t.size());
+    for(std::size_t i=0;i<t.size();) {
+        std::size_t end=i;
+        // No address starts with a dot or holds two in a row: "peer...2001:db8::1".
+        while(end<t.size()&&(hex(t[end])||t[end]==':'||(t[end]=='.'&&end>i&&!(end+1<t.size()&&t[end+1]=='.'))))++end;
+        if(end==i){out+=t[i++];continue;}
+        const std::string_view run(t.data()+i,end-i);
+        // Not after an escaped "\\n". After "-", "_" or "." only a short group ends a label: "peer_2:", but not "ip-2001:".
+        const bool label=i&&(word(t[i-1])||(i>1&&t[i-1]=='.'&&word(t[i-2])))&&!(i>1&&t[i-2]=='\\')&&(alnum(t[i-1])||run.find(':')<4);
+        const auto address=end<t.size()&&alnum(t[end])?std::string_view{}:ipv6In(run,label);
+        if(address.empty())out+=run;
+        else if(address==run&&!out.empty()&&out.back()=='['&&end<t.size()&&t[end]==']'){out.pop_back();out+="[ip]";++end;}
+        else {
+            const auto at=static_cast<std::size_t>(address.data()-run.data());
+            out+=run.substr(0,at);out+="[ip]";out+=run.substr(at+address.size());
+        }
+        i=end;
+    }
+    return out;
 }
 void copyField(char* out,std::size_t size,const cJSON* value) noexcept {
     if(!size)return;
@@ -103,7 +187,7 @@ std::string scrub(const std::string& t) {
         }
         out+=t[i++];
     }
-    return out;
+    return cutIpv4(cutIpv4(cutIpv6(out),'.'),'-');
 }
 
 std::string body(const Details& d,const Logs& logs,const char* secret) {

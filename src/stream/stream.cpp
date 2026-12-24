@@ -42,6 +42,8 @@ const char* candidateKind(const std::string& line){
 }
 // Candidate lines per side and stream in media.log: the file's general budget is shared by the whole run.
 constexpr unsigned candidateNotes=8;
+constexpr unsigned maxSignalingRetries=2;
+constexpr std::uint64_t signalingRetryDelay=1000000,inputHeartbeatInterval=2000000,inputHeartbeatTimeout=10000000;
 const cJSON* get(const cJSON* j,const char* k){return cJSON_GetObjectItemCaseSensitive(j,k);}
 const char* text(const cJSON* j,const char* k){auto* p=get(j,k);return cJSON_IsString(p)?p->valuestring:"";}
 bool integer(const cJSON* value){return cJSON_IsNumber(value)&&value->valueint>=0&&value->valuedouble==value->valueint;}
@@ -62,6 +64,7 @@ bool Stream::start(const Session& s,const char* device) {
  if(validateSettings(s.settings)!=SettingsError::none){stop();fail("Invalid stream settings");return false;}
  if((s.audioChannels!=2&&s.audioChannels!=6&&s.audioChannels!=8)||audio::requestedChannels(s.settings.audio_mode,s.audioChannels)!=s.audioChannels){stop();fail("Invalid audio channel request");return false;}
  stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;physicalHeld_=0;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;localCandidates_=remoteCandidateCount_=0;
+ peerRemoved_=false;signalingRetries_=0;signalingRetryAt_=signalingLostAt_=nextInputHeartbeat_=inputBlockedAt_=lastRtpAt_=0;rtpPackets_=0;lastControl_=0;closeNoted_=false;
  qos_={};nextQos_=0;protocol_=2;channelRequests_=0;nextChannelAttempt_=0;handshakeReceived_=false;handshakeAt_=0;
  decodedFrames_=presentedFrames_=0;lastDecodedAt_=recoveryRequestedAt_=0;videoSeen_=false;sessionTimer_={};serverTermination_={};rumble_.reset();
  capture_.arm(OPENNOW_STORAGE_ROOT,settings_.codec()==VideoCodec::hevc,sceKernelGetProcessTime());
@@ -78,11 +81,6 @@ bool Stream::start(const Session& s,const char* device) {
  PeerVideoRtpStats initial{};peer_connection_get_video_rtp_stats(pc_,&initial);
  if(!initial.assembler_ready){fail("Video assembler initialization failed");release();return false;}
  peer_connection_onicecandidate(pc_,ice);peer_connection_oniceconnectionstatechange(pc_,state);peer_connection_ondatachannel(pc_,dataMessage,dataOpen,dataClose);
- auto q=url.find('?');if(q!=std::string::npos)url.resize(q);while(url.size()&&url.back()=='/')url.pop_back();if(url.size()<8||url.substr(url.size()-8)!="/sign_in")url+="/sign_in";
- // Signaling 3.0, as the OpenNOW desktop client and the web client register.
- url+="?peer_id="+queryComponent(name_)+"&version=3.0&peer_role=1&pairing_id="+queryComponent(s.id);
- if(s.signalingReconnect)url+="&reconnect=1";
- ws_=new WebSocketClient(url);ws_->set_custom_headers({"Origin: https://play.geforcenow.com",std::string("Sec-WebSocket-Protocol: x-nv-sessionid.")+s.id,"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"});ws_->set_on_message([this](const std::string& m){message(m);});
  const char* route="none";
  switch(s.signalingSource){
  case SignalingSource::none:break;
@@ -92,11 +90,38 @@ bool Stream::start(const Session& s,const char* device) {
  case SignalingSource::sessionControl:route="control";break;
  }
  char diagnostic[192];std::snprintf(diagnostic,sizeof(diagnostic),"SIGNALING route=%s%s",route,s.signalingReconnect?" reconnect=1":"");opennow_media_note(diagnostic);
- if(!ws_->connect()){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
+ if(!connectSignaling(s.signalingReconnect)){std::snprintf(diagnostic,sizeof(diagnostic),"Signaling: %s [route=%s]",ws_->get_last_error().c_str(),route);opennow_media_note(diagnostic);fail(diagnostic);release();return false;}
  peerInfo();std::snprintf(status_,sizeof(status_),"Waiting for NVIDIA stream offer");return true;
 }
+bool Stream::connectSignaling(bool reconnect){
+ std::string url=session_.signaling;
+ auto q=url.find('?');if(q!=std::string::npos)url.resize(q);while(url.size()&&url.back()=='/')url.pop_back();if(url.size()<8||url.substr(url.size()-8)!="/sign_in")url+="/sign_in";
+ // Signaling 3.0, as the OpenNOW desktop client and the web client register.
+ url+="?peer_id="+queryComponent(name_)+"&version=3.0&peer_role=1&pairing_id="+queryComponent(session_.id);
+ if(reconnect)url+="&reconnect=1";
+ ws_=new WebSocketClient(url);ws_->set_custom_headers({"Origin: https://play.geforcenow.com",std::string("Sec-WebSocket-Protocol: x-nv-sessionid.")+session_.id,"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36"});ws_->set_on_message([this](const std::string& m){message(m);});
+ return ws_->connect();
+}
+// The server dropped this peer from signaling. After the answer the media goes on without it, as for a
+// lost socket; before it, register again as a reconnect a bounded number of times.
+void Stream::recoverSignaling(std::uint64_t now){
+ bool removed=peerRemoved_;peerRemoved_=false;
+ if(signalingRetryAt_&&now>=signalingRetryAt_){
+  signalingRetryAt_=0;peerId_=ack_=0;remoteId_=1;remoteCandidates_.clear();
+  if(connectSignaling(true)){signalingLostAt_=0;peerInfo();}
+  else{removed=true;opennow_media_note(("SIGNALING retry failed: "+ws_->get_last_error()).c_str());}
+ }
+ if(!removed)return;
+ delete ws_;ws_=nullptr;if(!signalingLostAt_)signalingLostAt_=now;
+ if(answerSent_)opennow_media_note("SIGNALING lost after answer: peerRemoved");
+ else if(signalingRetries_==maxSignalingRetries)fail("Signaling: peerRemoved");
+ else{
+  signalingRetryAt_=now+signalingRetryDelay;
+  char note[64];std::snprintf(note,sizeof(note),"SIGNALING peerRemoved: retry %u/%u",++signalingRetries_,maxSignalingRetries);opennow_media_note(note);
+ }
+}
 void Stream::fail(const char* reason){if(!failed_){if(pc_&&answerSent_){const auto ice=peer_connection_get_state(pc_);if(ice==PEER_CONNECTION_NEW||ice==PEER_CONNECTION_CHECKING||ice==PEER_CONNECTION_CONNECTED)noteIce("at failure");}failed_=true;inputReady_=false;rumble_.reset();sessionTimer_.active=false;std::snprintf(status_,sizeof(status_),"%s",reason);}}
-void Stream::stop(){release();failed_=false;}
+void Stream::stop(){release();failed_=answerSent_=false;}
 void Stream::release() {
  capture_.close();
  if(pc_){
@@ -105,7 +130,7 @@ void Stream::release() {
   mouseHeld_=0;if(inputReady_)sendInput(wire::gamepad({},protocol_,inputTime(at)),false,false);peer_connection_close(pc_);peer_connection_destroy(pc_);pc_=nullptr;}
  if(ws_){ws_->disconnect();delete ws_;ws_=nullptr;}
  if(runtimeReady_){peer_deinit();runtimeReady_=false;}
- media_.stop();secureErase(&session_,sizeof(session_));session_={};inputReady_=false;answerSent_=false;candidates_.clear();remoteCandidates_.clear();candidateMid_.clear();candidateMLine_=0;previousInput_={};
+ media_.stop();secureErase(&session_,sizeof(session_));session_={};inputReady_=false;candidates_.clear();remoteCandidates_.clear();candidateMid_.clear();candidateMLine_=0;previousInput_={};
  handshakeReceived_=false;handshakeAt_=0;channelRequests_=0;rumble_.reset();sessionTimer_.active=false;inputSeen_=false;
  heldModifiers_=0;keyHeld_=false;physicalHeld_=0;pendingInputValid_=releasingInputs_=releasingKey_=cursorWanted_=false;pendingInput_={};nextCursorCapture_=0;
 }
@@ -130,7 +155,7 @@ void Stream::remoteCandidate(std::string candidate,bool replay){
 }
 void Stream::peerInfo(){auto* root=cJSON_CreateObject();cJSON_AddNumberToObject(root,"ackid",++ack_);auto* info=cJSON_AddObjectToObject(root,"peer_info");cJSON_AddStringToObject(info,"browser","Chrome");cJSON_AddStringToObject(info,"browserVersion","131.0.0.0");cJSON_AddBoolToObject(info,"connected",true);cJSON_AddNumberToObject(info,"id",peerId_);cJSON_AddStringToObject(info,"name",name_.c_str());cJSON_AddNumberToObject(info,"peer_role",1);const auto resolution=std::to_string(settings_.width)+"x"+std::to_string(settings_.height);cJSON_AddStringToObject(info,"resolution",resolution.c_str());cJSON_AddNumberToObject(info,"version",3);cJSON_AddStringToObject(info,"signalingVersion","3.0");send(root);cJSON_Delete(root);}
 void Stream::message(const std::string& message) {
- if(failed_||!pc_)return;
+ if(failed_||!pc_||peerRemoved_)return;
  if(message.size()>65536){fail("Signaling message exceeds size limit");return;}
  if(message.find('\0')!=std::string::npos){fail("Invalid signaling JSON");return;}
  auto* root=cJSON_ParseWithLengthOpts(message.c_str(),message.size()+1,nullptr,true);
@@ -142,7 +167,7 @@ void Stream::message(const std::string& message) {
  const auto* hb=get(root,"hb");
  if(integer(hb)&&hb->valueint){auto* a=cJSON_CreateObject();cJSON_AddNumberToObject(a,"hb",1);send(a);cJSON_Delete(a);cJSON_Delete(root);return;}
  const auto* error=get(root,"error");
- if(error&&!cJSON_IsNull(error)){fail(!std::strcmp(text(root,"error"),"peerRemoved")?"Signaling: peerRemoved":"Server rejected signaling request");cJSON_Delete(root);return;}
+ if(error&&!cJSON_IsNull(error)){if(!std::strcmp(text(root,"error"),"peerRemoved"))peerRemoved_=true;else fail("Server rejected signaling request");cJSON_Delete(root);return;}
  auto* msg=get(root,"peer_msg");if(cJSON_IsString(get(msg,"msg"))){auto* from=get(msg,"from");if(integer(from))remoteId_=from->valueint;
  const std::string nested=text(msg,"msg");const auto first=nested.find_first_not_of(" \t\r\n"),last=nested.find_last_not_of(" \t\r\n");
  if(first!=std::string::npos&&nested.substr(first,last-first+1)=="BYE"){fail("Signaling: server ended the stream");cJSON_Delete(root);return;}
@@ -192,10 +217,26 @@ void Stream::noteIce(const char* event){
   event,static_cast<unsigned long long>(started_&&now>started_?(now-started_)/1000:0),total,frozen,progress,succeeded,failed,localCandidates_,remoteCandidateCount_,answerSent_?1:0,ws_&&ws_->is_connected()?1:0,peer_connection_get_rtt_ms(pc_));
  opennow_media_note(note);
 }
-void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(self.failed_||!self.pc_)return;const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);
- self.noteIce((std::string("state=")+peer_connection_state_to_string(s)).c_str());if(s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED)self.fail(status.c_str());else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
+// Why a connection ended, without addresses or identifiers: how long ago signaling and RTP stopped.
+void Stream::noteClosed(const char* state){
+ PeerVideoRtpStats stats{};peer_connection_get_video_rtp_stats(pc_,&stats);trackRtp(stats);
+ const auto now=sceKernelGetProcessTime();
+ const auto since=[now](std::uint64_t at){return at&&now>=at?std::to_string((now-at)/1000)+"ms":std::string("none");};
+ char control[8]="none";if(lastControl_)std::snprintf(control,sizeof(control),"0x%04x",lastControl_);
+ char note[160];std::snprintf(note,sizeof(note),"WEBRTC state=%s t=%s signalingLost=%s lastControl=%s lastRtp=%s",
+  state,since(started_).c_str(),since(signalingLostAt_).c_str(),control,since(lastRtpAt_).c_str());
+ opennow_media_note(note);
+}
+void Stream::trackRtp(const PeerVideoRtpStats& stats){if(stats.transport_rtp!=rtpPackets_){rtpPackets_=stats.transport_rtp;lastRtpAt_=sceKernelGetProcessTime();}}
+void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_)return;
+ const bool closed=s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED;
+ // Before the failure check: libpeer closes the data channels first, which has already failed the stream.
+ if(closed&&!self.closeNoted_){self.closeNoted_=true;self.noteClosed(peer_connection_state_to_string(s));}
+ if(self.failed_)return;
+ const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);
+ self.noteIce((std::string("state=")+peer_connection_state_to_string(s)).c_str());if(closed)self.fail(status.c_str());else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
 void Stream::recoverVideoLoss(){
- PeerVideoRtpStats stats{};peer_connection_get_video_rtp_stats(pc_,&stats);
+ PeerVideoRtpStats stats{};peer_connection_get_video_rtp_stats(pc_,&stats);trackRtp(stats);
  if(stats.access_units_dropped!=lastVideoLoss_){lastVideoLoss_=stats.access_units_dropped;media_.requireKeyframe();}
 }
 void Stream::video(const PeerVideoPacket* p,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_||self.failed_)return;self.recoverVideoLoss();if(p){const auto now=sceKernelGetProcessTime();self.capture_.receive(p->data,p->size,now,self.capture_.wantsIdr(now)&&video::Recovery::hasIdr(p->data,p->size,self.settings_.codec()==VideoCodec::hevc));if(!self.media_.video(p->data,p->size)){if(now-self.keyframeRequested_>=250000){peer_connection_request_video_keyframe(self.pc_);self.keyframeRequested_=now;}}}}
@@ -225,6 +266,7 @@ void Stream::data(const char* data,std::size_t size,std::uint16_t sid){
  const auto* b=reinterpret_cast<const std::uint8_t*>(data);
  control::Reader commands(b,size);control::Command command;
  while(commands.next(command)){
+  lastControl_=command.code;
   if((command.code==0x104||command.code==0x105)&&command.size>=4){sessionTimer_={static_cast<std::uint8_t>(command.code==0x104?4:5),control::le32(command.payload),command.code==0x104,sceKernelGetProcessTime()};}
   else if(command.code==0x109&&command.size>=4){serverTermination_=control::termination(command.payload);char reason[96];std::snprintf(reason,sizeof(reason),"Server ended the stream (0x%08x)",serverTermination_.wireCode);fail(reason);return;}
   else if(command.code==0x10b&&inputReady_){const auto rumble=wire::decodeRumble(command.payload-4,command.size+4);if(rumble[0])rumble_=rumble[0];}
@@ -244,10 +286,11 @@ void Stream::checkVideoProgress(std::uint64_t now){
  else if(now-recoveryRequestedAt_>=4000000)fail("WebRTC video stopped decoding after a keyframe request");
 }
 void Stream::tick(std::uint64_t now){if(!active())return;if(entropyFailed)fail("Secure entropy failed");if(failed_){release();return;}if(!started_)started_=now;if(ws_)ws_->poll();
+ recoverSignaling(now);
  if(ws_&&!ws_->is_connected()){
   // After the answer, media no longer needs signaling: keep the stream and leave ending it to the media watchdogs.
   if(!answerSent_)fail(("Signaling: "+ws_->get_last_error()).c_str());
-  else{opennow_media_note(("SIGNALING lost after answer: "+ws_->get_last_error()).c_str());delete ws_;ws_=nullptr;}
+  else{opennow_media_note(("SIGNALING lost after answer: "+ws_->get_last_error()).c_str());delete ws_;ws_=nullptr;signalingLostAt_=now;}
  }
  if(failed_){release();return;}
  sendCandidates();
@@ -305,8 +348,14 @@ for(unsigned i=0;i<64;++i)if(!peer_connection_loop(pc_)||failed_)break;
    if(!media_.frames&&now-keyframeRequested_>=2000000){peer_connection_request_video_keyframe(pc_);keyframeRequested_=now;}
   }
   auto* hb=cJSON_CreateObject();cJSON_AddNumberToObject(hb,"hb",1);send(hb);cJSON_Delete(hb);nextHeartbeat_=now+2000000;
-  if(inputReady_){char beat[4]={2,0,0,0};if(peer_connection_datachannel_send_binary_sid(pc_,beat,sizeof(beat),inputSid)<0)fail("Input heartbeat is backpressured");}
 if(!answerSent_)peerInfo();
+ }
+ // A full SCTP send buffer clears by itself: retry each tick, and give up only when nothing goes out for a while.
+ if(inputReady_&&now>=nextInputHeartbeat_){
+  char beat[4]={2,0,0,0};
+  if(peer_connection_datachannel_send_binary_sid(pc_,beat,sizeof(beat),inputSid)>=0){nextInputHeartbeat_=now+inputHeartbeatInterval;inputBlockedAt_=0;}
+  else if(!inputBlockedAt_)inputBlockedAt_=now;
+  else if(now-inputBlockedAt_>=inputHeartbeatTimeout)fail("Input heartbeat is backpressured");
  }
  if(!media_.frames&&now-started_>45000000){const auto last=std::string("Video timeout: ")+status_;fail(last.c_str());}
  if(failed_)release();

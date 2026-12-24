@@ -108,7 +108,7 @@ bool publishedStream=false;
 bool publishedInputReady=false;
 bool publishedSession=false;
 opennow::ProviderEntry publishedSessionProvider; // viewMutex: the provider the retained session belongs to, empty without one
-bool publishedStreamFailure=false;
+bool publishedStreamFailure=false,publishedStartFailure=false; // start: the failure came before any stream ran
 opennow::RumbleNotice publishedRumble{};
 // Vibration mode set when the pad opens (render thread only), logged at each stream start.
 // Measured live on a DualSense: 2 and 3 vibrate, 1 silences the motors although it returns 0,
@@ -992,6 +992,7 @@ void* worker(void*) {
     };
     bool forwardPending=launchArgs.status==opennow::forwarder::LaunchArgsStatus::valid;
     char streamFailure[192]{};
+    bool startFailed=false; // streamFailure is a stream that never started, not one that dropped
     // Auto engine: why classic was left for WebRTC, shown on the launch screen until WebRTC streams.
     char classicNotice[96]{};
     bool signOutCleanupFailed=false;
@@ -1353,7 +1354,7 @@ void* worker(void*) {
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM fallback to WebRTC: %.160s",why);opennow_classic_note(line);
                     } else if(ran&&result.pictureShown()&&play) {
                         // The game was on screen: show it as an ended stream, not a failed launch.
-                        std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
+                        std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);startFailed=false;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
                     } else {
                         rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
@@ -1384,6 +1385,11 @@ void* worker(void*) {
                 streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
                 if(cloud.recoveryRequired())recoverSession(now/1000000);
                 else cloud.dismissLaunchError();
+            }
+            if(action==23&&!idle&&*streamFailure) {
+                // The stream ended but the cloud session is still held: reconnect to it as after a restart.
+                streamFailure[0]=0;streamAttempted=false;
+                recoverSession(now/1000000);
             }
             if(action==19&&idle) {
                 streamFailure[0]=0;rejected[0]=0;rejectedNotEntitled=false;
@@ -1417,7 +1423,7 @@ void* worker(void*) {
 #endif
             if(const int pending=command.load();pending==2||pending==10||pending==11||pending==18)continue;
             if(!profileSaveFailed&&!retainProfile()) {
-                profileSaveFailed=true;streamAttempted=true;
+                profileSaveFailed=true;streamAttempted=true;startFailed=true;
                 std::snprintf(streamFailure,sizeof(streamFailure),"Could not save the session resume profile");
             }
 #ifndef OPENNOW_HOST_PREVIEW
@@ -1434,7 +1440,7 @@ void* worker(void*) {
                 }
                 launchSettings=cloud.session().settings;
                 pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);
-                streamAttempted=true;
+                streamAttempted=true;startFailed=true;
                 if(!acceptSettings(launchSettings))std::snprintf(streamFailure,sizeof(streamFailure),"The accepted session profile is not qualified for this PS5");
                 else {++streamGeneration;inputQueue.clear();stream.start(cloud.session(),id);}
             }
@@ -1447,6 +1453,7 @@ void* worker(void*) {
         }
         if(stream.failed()) {
             std::snprintf(streamFailure,sizeof(streamFailure),"%s",stream.status());
+            startFailed=!stream.answered();
             const auto termination=stream.serverTermination();
             stream.stop();
             if(termination.present&&termination.resumable==false) {
@@ -1478,9 +1485,9 @@ void* worker(void*) {
         }
         publishedSession=*cloud.session().id!=0;
         publishedSessionProvider=publishedSession?sessionProvider:opennow::ProviderEntry{};
-        publishedStreamFailure=*streamFailure!=0;
+        publishedStreamFailure=*streamFailure!=0;publishedStartFailure=publishedStreamFailure&&startFailed;
         if(*streamFailure) {
-            if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.125s | Session retained. Stop or relaunch to resume",streamFailure);}
+            if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.150s | Session retained",streamFailure);}
             else std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",streamFailure);
         }
 #ifndef OPENNOW_HOST_PREVIEW
@@ -1641,7 +1648,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else {lastButtons=0;data=PS5_PadData{};}
     static opennow::View v;
     static opennow::CloudView cv,lv;
-    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,askBeforeClose=true;
+    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,startFailed=false,askBeforeClose=true;
     // Changes the shared preference and this frame's copy, so the frame drawn after the press shows it.
     const auto setAskBeforeClose=[&askBeforeClose](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);askBeforeClose=ask;};
     opennow::RumbleNotice rumbleNotice;
@@ -1659,7 +1666,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::snprintf(tileStep,sizeof(tileStep),"%s",tile.step);
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
-    streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
+    streamFailed=publishedStreamFailure;startFailed=publishedStartFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
     network=publishedNetwork;providers=publishedProviders;askBeforeClose=closeConfirmWanted;
     opennow::ui::plan=publishedSubscription;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0||std::memcmp(levels,publishedLevels,sizeof(levels))!=0;
@@ -1832,7 +1839,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #endif
     (void)sendButtons(physicalButtons.count?physicalButtons.pending[0]:physicalButtons.current);
     pthread_mutex_lock(&viewMutex);publishedPad=gamePad;pthread_mutex_unlock(&viewMutex);
-    const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen});};
+    const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen,startFailed});};
     Screen screen=screenNow();
     if(forwardLaunchMode.load()&&!streaming&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         if(activeHttp)activeHttp->cancelled.store(true);
@@ -1944,7 +1951,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         detailOpen=false;pressed&=~PS5_PAD_BUTTON_CIRCLE;
     } else if(screen==Screen::settings&&settingsContent&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         settingsContent=false;pressed&=~PS5_PAD_BUTTON_CIRCLE;
-    } else if(screen==Screen::launchFailed&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
+    } else if(screen==Screen::launchFailed&&!sessionOwned&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         submit(19,{});pressed&=~PS5_PAD_BUTTON_CIRCLE;
     } else if(screen==Screen::signIn&&v.canSignOut&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         if(activeHttp)activeHttp->cancelled.store(true);
@@ -1960,6 +1967,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
+        pressed=0; // a Cross in the same press must not replace End session with Resume
     } else if (!streaming && screen==Screen::signIn && v.state!=State::waiting && v.state!=State::requesting && providers.count>1 && (pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT))) {
         const int delta=(pressed&PS5_PAD_BUTTON_RIGHT)?1:-1;
         selectedProviderIndex=(selectedProviderIndex+providers.count+delta)%providers.count;
@@ -1975,6 +1983,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         std::snprintf(req.providerName,sizeof(req.providerName),"%s",chosen.name);
         submit(1,req);
     }
+    if(screen==Screen::streamEnded&&sessionOwned&&(pressed&PS5_PAD_BUTTON_CROSS))submit(23,{});
     if(v.state==State::authenticated&&!streaming&&!sessionOwned&&pressed) {
         if(screen==Screen::streamEnded) {
             if((pressed&PS5_PAD_BUTTON_CROSS)&&hasLastLaunch)submit(5,lastLaunch);
@@ -2243,7 +2252,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #else
         "",false,
 #endif
-        reportText,reportReady,reportNotice,hasLastLaunch,&providers});
+        reportText,reportReady,reportNotice,hasLastLaunch,&providers,sessionOwned});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW
@@ -2442,8 +2451,11 @@ int main(int argc,char** argv) {
         launcher.active=name!="overlay-keyboard-only";
         if(name=="overlay-keyboard"||name=="overlay-keyboard-only"||name=="overlay-waiting"){keyboard.show();keyboard.selected=33;keyboard.shift=name=="overlay-keyboard";}
     } else if(name=="cleanup-failed") {
-        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;
+        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;publishedCloud.stopFailed=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"WebRTC: failed | Cleanup: Unable to stop cloud session");
+    } else if(name=="stream-ended-resumable") {
+        publishedCloud.state=CloudState::failed;publishedSession=true;publishedStreamFailure=true;
+        std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"WebRTC: closed | Session retained");
     } else if(name=="stream-ended") {
         publishedStreamFailure=true;
         std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"Signaling disconnected; cloud session stopped");
