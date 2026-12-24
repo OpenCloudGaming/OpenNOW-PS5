@@ -469,7 +469,7 @@ bool parseSubscription(const Response& r,Subscription& out) noexcept {
         }
         if(victim!=Subscription::maxProfiles) {
             if(!pDominated||higherProfile(p,parsed.profiles[victim]))parsed.profiles[victim]=p;
-        } else {
+        } else if(!pDominated) {
             unsigned worst=0;
             for(unsigned i=1;i<parsed.profileCount;++i)
                 if(higherProfile(parsed.profiles[worst],parsed.profiles[i]))worst=i;

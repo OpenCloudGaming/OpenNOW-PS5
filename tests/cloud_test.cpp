@@ -742,6 +742,17 @@ static void subscriptionTests() {
   assert(subscriptionAllows(s,3840,2160,120)&&subscriptionAllows(s,2560,1440,240)&&!subscriptionAllows(s,3840,2160,240));
   const auto full=subscriptionMaximum(s);assert(full.width==3840&&full.height==2160&&full.fps==240);
  }
+ {
+  // A dominated incoming profile must not evict an undominated entry from a full table.
+  std::string body=R"({"membershipTier":"ULTIMATE","features":{"resolutions":[{"widthInPixels":1920,"heightInPixels":1080,"framesPerSecond":120,"isEntitled":true},{"widthInPixels":3840,"heightInPixels":2160,"framesPerSecond":60,"isEntitled":true})";
+  for(int i=0;i<62;++i){
+   body+=R"(,{"widthInPixels":)"+std::to_string(2000+i*16)+R"(,"heightInPixels":)"+std::to_string(1060-i*2)+R"(,"framesPerSecond":120,"isEntitled":true})";
+  }
+  body+=R"(,{"widthInPixels":3840,"heightInPixels":1600,"framesPerSecond":60,"isEntitled":true}]}})";
+  assert(parseSubscription(response(body.c_str()),s));
+  assert(s.profileCount==Subscription::maxProfiles);
+  assert(subscriptionAllows(s,1920,1080,120)&&subscriptionAllows(s,3840,2160,60));
+ }
 }
 int main(){
  subscriptionTests();
