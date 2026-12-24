@@ -112,6 +112,12 @@ int main() {
     const auto built=buildAnnounce(params);
     assert(built.rfind("v=0\r\no=unknown 0 14 IN IPv4 127.0.0.1\r\ns=NVIDIA Streaming Client\r\n",0)==0);
     assert(has(built,"a=x-nv-video[0].clientViewportWd:3840\r\n")&&has(built,"a=x-nv-video[0].maxFPS:120\r\n")&&has(built,"a=x-nv-vqos[0].bitStreamFormat:1\r\n"));
+    assert(has(built,"a=x-nv-video[0].maxNumReferenceFrames:4\r\n"));
+    {
+        // Classic H.264 and HEVC both request at most four reference frames in ANNOUNCE.
+        auto avc=params;avc.bitStreamFormat=0;avc.bitDepth=8;const auto text=buildAnnounce(avc);
+        assert(has(text,"a=x-nv-vqos[0].bitStreamFormat:0\r\n")&&has(text,"a=x-nv-video[0].maxNumReferenceFrames:4\r\n"));
+    }
     assert(has(built,"a=x-nv-video[0].framePacing.mode:2\r\n")&&has(built,"a=x-nv-packetPacing.maxDelayUs:4000\r\n")&&has(built,"a=x-nv-general.rtcpOnSctp:0\r\n"));
     assert(has(built,"a=x-nv-video[0].bitDepth:10\r\na=x-nv-video[0].chromaFormat:0\r\nt=0 0\r\nm=video 47998\r\nc=IN IP4 0.0.0.0\r\ni=DeviceString, DeviceName\r\n"));
     assert(has(built,"a=candidate:1 1 udp 2122260223 192.168.1.20 49006 typ host\r\n")&&!has(built,"dynamicRangeMode"));

@@ -306,7 +306,7 @@ std::string buildAnnounce(const AnnounceParams& p) {
         "a=x-nv-video[0].enableRtpNack:1","a=x-nv-video[0].rtpNackQueueLength:2048","a=x-nv-video[0].rtpNackQueueMaxPackets:1024",
         "a=x-nv-video[0].rtpNackMaxPacketCount:64",std::string("a=x-nv-video[0].framePacing.mode:")+(p.qosTimingsV5?"2":"1"),
         std::string("a=x-nv-video[0].framePacing.feedbackMode:")+(p.qosTimingsV5?"0":"1"),
-        "a=x-nv-video[0].maxNumReferenceFrames:0","a=x-nv-video[0].refPicInvalidation:1","a=x-nv-general.clientSupportsIntraRefresh:1",
+        "a=x-nv-video[0].maxNumReferenceFrames:4","a=x-nv-video[0].refPicInvalidation:1","a=x-nv-general.clientSupportsIntraRefresh:1",
         "a=x-nv-video[0].prefilterParams.prefilterMode:0","a=x-nv-video[0].prefilterParams.prefilterModel:4",
         "a=x-nv-video[0].prefilterParams.denoiseLevel:0","a=x-nv-video[0].prefilterParams.sharpnessLevel:0",
         "a=x-nv-video[0].encoderCscMode:2","a=x-nv-video[0].encoderHdrCscMode:4","a=x-nv-video[0].mapRtpTimestampsToFrames:0",

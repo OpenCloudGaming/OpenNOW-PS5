@@ -4,6 +4,7 @@
 int main(){
  using namespace opennow::video;
  auto mode=nativeMode(NativeCodec::hevc_main10,3840,2160,120);assert(mode);
+ assert(nativeDpbFrames(*mode)==6);
  assert(mode->profile==2&&mode->level==156&&mode->coded_height==2176);
  assert(mode->storage==SampleStorage::low_aligned_10bit);
  assert(!nativeMode(NativeCodec::hevc_main10,3840,2160,240));
@@ -40,6 +41,7 @@ int main(){
  qualified.gpu_surface_import=false;assert(!canNegotiateNativeMode(*sdr,qualified));
  // 1080p SDR has padded component pitch; a GPU importer must honor it.
  auto avc=nativeMode(NativeCodec::h264,1920,1080,60);assert(avc&&avc->pitch_components==2048);
+ assert(nativeDpbFrames(*avc)==6);
  assert(!avc->hdr&&avc->profile==100&&avc->codec_type==1);
  surface={&owned,2048u*1088u*3u/2,1920,1088,2048,2048,1,1};
  assert(validNativeSurface(*avc,surface,&owned,surface.buffer_bytes));
