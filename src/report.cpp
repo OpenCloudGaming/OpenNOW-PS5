@@ -97,7 +97,8 @@ std::string cutIpv6(const std::string& t) {
         while(end<t.size()&&(hex(t[end])||t[end]==':'||t[end]=='.'))++end;
         if(end==i){out+=t[i++];continue;}
         const std::string_view run(t.data()+i,end-i);
-        const bool label=i&&word(t[i-1])&&!(i>1&&t[i-2]=='\\'); // not after an escaped "\\n"
+        // Not after an escaped "\\n". After "-" or "_" only a short group ends a label: "peer_2:", but not "ip-2001:".
+        const bool label=i&&word(t[i-1])&&!(i>1&&t[i-2]=='\\')&&(alnum(t[i-1])||run.find(':')<4);
         const auto address=end<t.size()&&alnum(t[end])?std::string_view{}:ipv6In(run,label);
         if(address.empty())out+=run;
         else if(address==run&&!out.empty()&&out.back()=='['&&end<t.size()&&t[end]==']'){out.pop_back();out+="[ip]";++end;}

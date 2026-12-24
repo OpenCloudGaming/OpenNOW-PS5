@@ -57,6 +57,9 @@ void addresses() {
         {"candidate:2001:db8:1:2:3:4:5:6 candidate:2001:db8:1:2:3:4:5:6:443: x","candidate:[ip] candidate:[ip]:443: x"},
         {"addr2:2001:db8:1:2:3:4:5:6 addr2:2001:db8:1:2:3:4:5:6:443: x","addr2:[ip] addr2:[ip]:443: x"},
         {"fdab:cdef:1:2:3:4:5:6:443 a\\n2001:db8:1:2:3:4:5:6:443","[ip]:443 a\\n[ip]:443"},
+        {"ip-2001:db8:1:2:3:4:5:6:443 ip_2001:db8:1:2:3:4:5:6:443","ip-[ip]:443 ip_[ip]:443"},
+        {"peer_2:2001:db8:1:2:3:4:5:6 a-1:2001:db8:1:2:3:4:5:6","peer_2:[ip] a-1:[ip]"},
+        {"64:ff9b:1:2:3:4:5:6:443 1:2:3:4:5:6:7:8:443 x 12:3456:1:2:3:4:5:6:443","[ip]:443 [ip]:443 x [ip]:443"},
         {"2001:db8::1\xC3\xA9","[ip]\xC3\xA9"},
         {"route 2001:db8:: via fe80::: ok","route [ip] via [ip]: ok"},
         // IPv4 written with hyphens in a host name.

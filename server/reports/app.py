@@ -127,10 +127,12 @@ def _ipv6(match: re.Match) -> str:
     if first == last or (after.isascii() and after.isalnum()):
         return match.group(0)
     # With nine groups either end could go: the first when it ends a label (the run starts inside a word, but
-    # not after an escaped "\\n"), else the last (a port).
+    # not after an escaped "\\n"), else the last (a port). After "-" or "_" only a short group ends a label:
+    # "peer_2:", but not "ip-2001:".
     before = match.string[max(0, match.start(2) - 2):match.start(2)]
     unlabelled, portless = (first + 1, len(address)), (0, last)
-    ends = (unlabelled, portless) if LABEL_END.search(before) else (portless, unlabelled)
+    label = LABEL_END.search(before) and (first < 4 or before[-1] not in "-_")
+    ends = (unlabelled, portless) if label else (portless, unlabelled)
     for start, end in ((0, len(address)), *ends, (first + 1, last)):
         if _is_ipv6(address[start:end]):
             if opening and closing and end - start == len(run):
