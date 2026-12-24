@@ -1,0 +1,16 @@
+sce_sys/param.json
+  h_20ba7e744b2e01 13
+src/version.hpp
+  h_20ba7e744b2e01 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "410c27a251145bcfb252c0548d6ac46cc3d038e1",
+  "prompts": {},
+  "humans": {
+    "h_20ba7e744b2e01": {
+      "author": "Portablelle <jojo_92100@hotmail.com>"
+    }
+  }
+}
