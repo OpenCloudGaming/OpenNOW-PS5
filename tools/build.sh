@@ -189,7 +189,7 @@ for source in "${sources[@]}"; do
         args+=("-I$root/$include")
     done
     args+=("${pacbrew_cflags[@]}")
-    ninja_inputs=("$root/$source" "$root/tooling/prospero-clang18" "$target_compiler")
+    ninja_inputs=("$root/$source" "$root/tooling/prospero-clang18" "$target_compiler" "$sdk_root/.source-sha256")
     ninja_edge CC "$object" env PS5_PAYLOAD_SDK="$sdk_root" \
         PS5_CLANG="$target_compiler" USE_CCACHE="${USE_CCACHE:-1}" \
         sh "$root/tooling/prospero-clang18" "${args[@]}" \
@@ -199,7 +199,7 @@ done
 
 for name in app_crt app_cpp_runtime; do
     object="$build/obj/$name.o"
-    ninja_inputs=("$native/$name.cpp" "$root/tooling/prospero-clang18" "$target_compiler")
+    ninja_inputs=("$native/$name.cpp" "$root/tooling/prospero-clang18" "$target_compiler" "$sdk_root/.source-sha256")
     ninja_edge CXX "$object" env PS5_PAYLOAD_SDK="$sdk_root" \
         PS5_CLANG="$target_compiler" USE_CCACHE="${USE_CCACHE:-1}" \
         sh "$root/tooling/prospero-clang18" \
@@ -233,7 +233,7 @@ for stub in "${import_stubs[@]}"; do
     [[ $stub =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*\.so$ && -f $root/$stub ]] || { echo "invalid import stub: $stub" >&2; exit 2; }
     stub_args+=(--stub "$root/$stub")
 done
-ninja_inputs=("$native/ps5-pie.ld" "$native/app-symbols.map" "$sdk_root/bin/prospero-lld")
+ninja_inputs=("$native/ps5-pie.ld" "$native/app-symbols.map" "$sdk_root/bin/prospero-lld" "$sdk_root/.source-sha256")
 for input in "${link_inputs[@]}" "$mouse_stub" "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so; do
     [[ $input == -* ]] || ninja_inputs+=("$input")
 done
@@ -247,7 +247,7 @@ ninja_edge LINK "$build/llvm-pie.elf" "$sdk_root/bin/prospero-lld" -T "$native/p
     --version-script "$native/app-symbols.map" \
     -L "$build/obj" --error-limit=0 -e _start -o "$build/llvm-pie.elf" "${link_inputs[@]}" \
     --as-needed "$mouse_stub" "${import_stubs[@]/#/$root/}" "$sdk_root"/target/lib/*.so
-ninja_inputs=("$build/llvm-pie.elf" "$tool" "$sdk_root"/target/lib/*.so)
+ninja_inputs=("$build/llvm-pie.elf" "$tool" "$sdk_root"/target/lib/*.so "$sdk_root/.source-sha256")
 ninja_edge CONVERT "$build/eboot.elf" "$tool" link --in "$build/llvm-pie.elf" --out "$build/eboot.elf" \
     --stub-dir "$sdk_root/target/lib" "${stub_args[@]}" --module-sdk "$module_sdk" \
     --companion-sdk "$companion_sdk" --file-name eboot.elf
