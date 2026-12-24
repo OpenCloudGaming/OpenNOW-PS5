@@ -39,6 +39,7 @@ struct Inputs {
     const CloudView& library;
     Section section;
     bool streaming, sessionOwned, streamFailed, searchOpen, detailOpen;
+    bool startFailed=false; // with streamFailed: the stream never started, so there is nothing to resume
 };
 Screen screenFor(const Inputs&) noexcept;
 // Launch screen copy: the lit step (0 requested, 1 waiting for a rig, 2 setting up, 3 connecting) and its text.

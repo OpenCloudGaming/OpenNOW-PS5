@@ -108,7 +108,7 @@ bool publishedStream=false;
 bool publishedInputReady=false;
 bool publishedSession=false;
 opennow::ProviderEntry publishedSessionProvider; // viewMutex: the provider the retained session belongs to, empty without one
-bool publishedStreamFailure=false;
+bool publishedStreamFailure=false,publishedStartFailure=false; // start: the failure came before any stream ran
 opennow::RumbleNotice publishedRumble{};
 // Vibration mode set when the pad opens (render thread only), logged at each stream start.
 // Measured live on a DualSense: 2 and 3 vibrate, 1 silences the motors although it returns 0,
@@ -992,6 +992,7 @@ void* worker(void*) {
     };
     bool forwardPending=launchArgs.status==opennow::forwarder::LaunchArgsStatus::valid;
     char streamFailure[192]{};
+    bool startFailed=false; // streamFailure is a stream that never started, not one that dropped
     // Auto engine: why classic was left for WebRTC, shown on the launch screen until WebRTC streams.
     char classicNotice[96]{};
     bool signOutCleanupFailed=false;
@@ -1353,7 +1354,7 @@ void* worker(void*) {
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM fallback to WebRTC: %.160s",why);opennow_classic_note(line);
                     } else if(ran&&result.pictureShown()&&play) {
                         // The game was on screen: show it as an ended stream, not a failed launch.
-                        std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);
+                        std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);startFailed=false;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
                     } else {
                         rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
@@ -1422,7 +1423,7 @@ void* worker(void*) {
 #endif
             if(const int pending=command.load();pending==2||pending==10||pending==11||pending==18)continue;
             if(!profileSaveFailed&&!retainProfile()) {
-                profileSaveFailed=true;streamAttempted=true;
+                profileSaveFailed=true;streamAttempted=true;startFailed=true;
                 std::snprintf(streamFailure,sizeof(streamFailure),"Could not save the session resume profile");
             }
 #ifndef OPENNOW_HOST_PREVIEW
@@ -1439,9 +1440,9 @@ void* worker(void*) {
                 }
                 launchSettings=cloud.session().settings;
                 pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);
-                streamAttempted=true;
+                streamAttempted=true;startFailed=true;
                 if(!acceptSettings(launchSettings))std::snprintf(streamFailure,sizeof(streamFailure),"The accepted session profile is not qualified for this PS5");
-                else {++streamGeneration;inputQueue.clear();stream.start(cloud.session(),id);}
+                else {++streamGeneration;inputQueue.clear();startFailed=!stream.start(cloud.session(),id);}
             }
 #endif
         }
@@ -1483,7 +1484,7 @@ void* worker(void*) {
         }
         publishedSession=*cloud.session().id!=0;
         publishedSessionProvider=publishedSession?sessionProvider:opennow::ProviderEntry{};
-        publishedStreamFailure=*streamFailure!=0;
+        publishedStreamFailure=*streamFailure!=0;publishedStartFailure=publishedStreamFailure&&startFailed;
         if(*streamFailure) {
             if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.150s | Session retained",streamFailure);}
             else std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",streamFailure);
@@ -1646,7 +1647,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else {lastButtons=0;data=PS5_PadData{};}
     static opennow::View v;
     static opennow::CloudView cv,lv;
-    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,askBeforeClose=true;
+    bool streaming=false,inputReady=false,sessionOwned=false,streamFailed=false,startFailed=false,askBeforeClose=true;
     // Changes the shared preference and this frame's copy, so the frame drawn after the press shows it.
     const auto setAskBeforeClose=[&askBeforeClose](bool ask){pthread_mutex_lock(&viewMutex);closeConfirmWanted=ask;pthread_mutex_unlock(&viewMutex);askBeforeClose=ask;};
     opennow::RumbleNotice rumbleNotice;
@@ -1664,7 +1665,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::snprintf(tileStep,sizeof(tileStep),"%s",tile.step);
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
-    streamFailed=publishedStreamFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
+    streamFailed=publishedStreamFailure;startFailed=publishedStartFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
     network=publishedNetwork;providers=publishedProviders;askBeforeClose=closeConfirmWanted;
     opennow::ui::plan=publishedSubscription;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0||std::memcmp(levels,publishedLevels,sizeof(levels))!=0;
@@ -1837,7 +1838,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #endif
     (void)sendButtons(physicalButtons.count?physicalButtons.pending[0]:physicalButtons.current);
     pthread_mutex_lock(&viewMutex);publishedPad=gamePad;pthread_mutex_unlock(&viewMutex);
-    const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen});};
+    const auto screenNow=[&]{return opennow::ui::screenFor({v,cv,lv,section,streaming,sessionOwned,streamFailed,searchInput.open,detailOpen,startFailed});};
     Screen screen=screenNow();
     if(forwardLaunchMode.load()&&!streaming&&(pressed&PS5_PAD_BUTTON_CIRCLE)) {
         if(activeHttp)activeHttp->cancelled.store(true);

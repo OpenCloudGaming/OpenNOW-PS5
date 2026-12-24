@@ -2183,10 +2183,10 @@ Screen screenFor(const Inputs& in) noexcept {
     if(in.login.state!=State::authenticated)return Screen::signIn;
     const auto state=in.session.state;
     if(in.sessionOwned||state==CloudState::starting||state==CloudState::queued||state==CloudState::ready) {
-        if(in.sessionOwned&&state==CloudState::failed)return in.session.stopFailed?Screen::cleanupFailed:in.streamFailed?Screen::streamEnded:Screen::launchFailed;
+        if(in.sessionOwned&&state==CloudState::failed)return in.session.stopFailed?Screen::cleanupFailed:in.streamFailed&&!in.startFailed?Screen::streamEnded:Screen::launchFailed;
         return state==CloudState::ready?Screen::connecting:Screen::launching;
     }
-    if(in.streamFailed)return Screen::streamEnded;
+    if(in.streamFailed)return in.startFailed?Screen::launchFailed:Screen::streamEnded;
     if(in.session.launchError)return Screen::launchFailed;
     if(in.searchOpen)return Screen::search;
     if(in.section==Section::settings)return Screen::settings;
