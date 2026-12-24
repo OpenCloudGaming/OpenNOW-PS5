@@ -107,6 +107,17 @@ struct Login::AsyncRefresh {
         if (job.cancelled.load()) return {0,nullptr,0,"Request cancelled"};
         return job.request(job.context,method,url,body,bearer,device);
     }
+    // refresh() alone keeps over 100 KiB of token buffers on the stack, before HTTPS. The PS5's
+    // default thread stack is too small for that, so never fall back to it.
+    static constexpr std::size_t stackSize = 1024*1024;
+    bool start() noexcept {
+        pthread_attr_t attributes;
+        if (pthread_attr_init(&attributes) != 0) return false;
+        const bool started = pthread_attr_setstacksize(&attributes,stackSize) == 0 &&
+            pthread_create(&thread,&attributes,run,this) == 0;
+        pthread_attr_destroy(&attributes);
+        return started;
+    }
     static void* run(void* context) noexcept {
         auto& job = *static_cast<AsyncRefresh*>(context);
         job.snapshot.refresh(job.now);
@@ -150,7 +161,7 @@ void Login::tickAsync(std::uint64_t now, Request request, void* context) noexcep
     if (view_.state == State::authenticated ? !refreshAt_ || now < refreshAt_ : now < nextPoll_) return;
     if (!request) return;
     auto* job = new (std::nothrow) AsyncRefresh(*this,request,context,now);
-    if (!job || pthread_create(&job->thread,nullptr,AsyncRefresh::run,job) != 0) {
+    if (!job || !job->start()) {
         delete job; refreshAt_ = nextPoll_ = now + 30; return;
     }
     async_ = job;
