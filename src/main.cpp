@@ -1967,6 +1967,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     } else if ((streaming||sessionOwned||cv.state==CloudState::starting||cv.state==CloudState::queued||cv.state==CloudState::ready)&&
         (data.buttons&PS5_PAD_BUTTON_OPTIONS)&&(pressed&PS5_PAD_BUTTON_TOUCH_PAD) && activeHttp) {
         activeHttp->cancelled.store(true);submit(2,{});
+        pressed=0; // a Cross in the same press must not replace End session with Resume
     } else if (!streaming && screen==Screen::signIn && v.state!=State::waiting && v.state!=State::requesting && providers.count>1 && (pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT))) {
         const int delta=(pressed&PS5_PAD_BUTTON_RIGHT)?1:-1;
         selectedProviderIndex=(selectedProviderIndex+providers.count+delta)%providers.count;

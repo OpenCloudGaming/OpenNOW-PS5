@@ -94,11 +94,12 @@ std::string cutIpv6(const std::string& t) {
     std::string out;out.reserve(t.size());
     for(std::size_t i=0;i<t.size();) {
         std::size_t end=i;
-        while(end<t.size()&&(hex(t[end])||t[end]==':'||t[end]=='.'))++end;
+        // No address starts with a dot or holds two in a row: "peer...2001:db8::1".
+        while(end<t.size()&&(hex(t[end])||t[end]==':'||(t[end]=='.'&&end>i&&!(end+1<t.size()&&t[end+1]=='.'))))++end;
         if(end==i){out+=t[i++];continue;}
         const std::string_view run(t.data()+i,end-i);
-        // Not after an escaped "\\n". After "-" or "_" only a short group ends a label: "peer_2:", but not "ip-2001:".
-        const bool label=i&&word(t[i-1])&&!(i>1&&t[i-2]=='\\')&&(alnum(t[i-1])||run.find(':')<4);
+        // Not after an escaped "\\n". After "-", "_" or "." only a short group ends a label: "peer_2:", but not "ip-2001:".
+        const bool label=i&&(word(t[i-1])||(i>1&&t[i-1]=='.'&&word(t[i-2])))&&!(i>1&&t[i-2]=='\\')&&(alnum(t[i-1])||run.find(':')<4);
         const auto address=end<t.size()&&alnum(t[end])?std::string_view{}:ipv6In(run,label);
         if(address.empty())out+=run;
         else if(address==run&&!out.empty()&&out.back()=='['&&end<t.size()&&t[end]==']'){out.pop_back();out+="[ip]";++end;}

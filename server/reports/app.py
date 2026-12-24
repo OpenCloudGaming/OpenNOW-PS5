@@ -66,8 +66,9 @@ BASE64URL = re.compile(r"[A-Za-z0-9_\-]+")
 HEX = re.compile(r"[0-9a-fA-F]+")
 # IP addresses are cut too, public or private: IPv6 (bracketed or not), dotted IPv4, and IPv4 written
 # with hyphens in a host name. src/report.cpp applies the same rules on the console.
-IPV6_RUN = re.compile(r"(\[?)([0-9A-Fa-f:.]+)(\]?)")
-LABEL_END = re.compile(r"(?<!\\)[A-Za-z0-9_\-]\Z")
+# No IPv6 address starts with a dot or holds two in a row: "peer...2001:db8::1".
+IPV6_RUN = re.compile(r"(\[?)(?!\.)((?:[0-9A-Fa-f:]|\.(?!\.))+)(\]?)")
+LABEL_END = re.compile(r"(?<!\\)[A-Za-z0-9_\-]\.?\Z")
 DOTTED_RUN = re.compile(r"[A-Za-z0-9.]+")
 HYPHENATED_RUN = re.compile(r"[A-Za-z0-9\-]+")
 # 0 to 255, plain or padded to three digits ("009").
@@ -127,11 +128,11 @@ def _ipv6(match: re.Match) -> str:
     if first == last or (after.isascii() and after.isalnum()):
         return match.group(0)
     # With nine groups either end could go: the first when it ends a label (the run starts inside a word, but
-    # not after an escaped "\\n"), else the last (a port). After "-" or "_" only a short group ends a label:
-    # "peer_2:", but not "ip-2001:".
+    # not after an escaped "\\n"), else the last (a port). After "-", "_" or "." only a short group ends a
+    # label: "peer_2:", but not "ip-2001:".
     before = match.string[max(0, match.start(2) - 2):match.start(2)]
     unlabelled, portless = (first + 1, len(address)), (0, last)
-    label = LABEL_END.search(before) and (first < 4 or before[-1] not in "-_")
+    label = LABEL_END.search(before) and (first < 4 or before[-1] not in "-_.")
     ends = (unlabelled, portless) if label else (portless, unlabelled)
     for start, end in ((0, len(address)), *ends, (first + 1, last)):
         if _is_ipv6(address[start:end]):

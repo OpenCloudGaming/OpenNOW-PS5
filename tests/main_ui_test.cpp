@@ -810,6 +810,9 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD);
     assert(take()==2&&http.cancelled);
     http.cancelled=false;
+    press(PS5_PAD_BUTTON_OPTIONS|PS5_PAD_BUTTON_TOUCH_PAD|PS5_PAD_BUTTON_CROSS);
+    assert(take()==2&&http.cancelled);
+    http.cancelled=false;
     // A stream that never started has nothing to resume: a failed launch, with End session only.
     publishedStartFailure=true;
     assert(current()==Screen::launchFailed);
