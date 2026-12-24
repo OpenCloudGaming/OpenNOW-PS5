@@ -1307,5 +1307,131 @@ int main(){
   assert(!std::strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root,"variables"),"cursor")->valuestring,""));
   cJSON_Delete(root);
  }
+ {
+  struct SyncMock {
+   std::string userAccount;
+   long userAccountStatus=200;
+   const char* userAccountError=nullptr;
+   std::vector<std::string> alsUrls,alsBodies;
+   std::map<std::string,long> alsStatuses;
+   unsigned accountQueries=0,libraryQueries=0;
+   std::string lastCatalogBody;
+   static Response req(void* p,const char*,const char* url,const char* body,const char*,const char*) {
+    auto& m=*static_cast<SyncMock*>(p);
+    if(std::strstr(url,"serviceUrls"))return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
+    if(std::strstr(url,"serverInfo"))return response(R"({"requestStatus":{"statusCode":1,"serverId":"GFN-PC"},"metaData":[]})");
+    if(std::strstr(url,"als.geforcenow.com/v1/sync/")) {
+     m.alsUrls.emplace_back(url);m.alsBodies.emplace_back(body?body:"");
+     long status=202;if(auto it=m.alsStatuses.find(url);it!=m.alsStatuses.end())status=it->second;
+     auto r=response("{}");r.status=status;return r;
+    }
+    if(std::strstr(url,"graphql")) {
+     if(body&&std::strstr(body,"userAccount")) {
+      ++m.accountQueries;
+      auto r=response(m.userAccount.c_str());r.status=m.userAccountStatus;r.error=m.userAccountError;return r;
+     }
+     ++m.libraryQueries;m.lastCatalogBody=body?body:"";
+     return response(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"title":"Synced Game","variants":[{"id":"101","appStore":"STEAM","gfn":{"library":{"status":"PLATFORM_SYNC"}}}]}]}}})");
+    }
+    return response("{}");
+   }
+  };
+  // Multi-store sync: STEAM + XBOX accepted, EPIC (no sync) & expired GOG skipped.
+  SyncMock sm;
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[
+   {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:00.000Z"}}},
+   {"store":"EPIC","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:00.000Z"}}},
+   {"store":"XBOX","accountLinkingData":{"expiresIn":"3600","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:00.000Z"}}},
+   {"store":"GOG","accountLinkingData":{"expiresIn":"-120","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:00.000Z"}}}
+  ]}}})";
+  Cloud client(SyncMock::req,&sm);
+  client.syncLibrary("fixture-jwt","fixture-device",100);
+  assert(sm.accountQueries==1&&sm.libraryQueries==0);
+  assert(sm.alsUrls.size()==2&&sm.alsUrls[0]=="https://als.geforcenow.com/v1/sync/STEAM"&&sm.alsUrls[1]=="https://als.geforcenow.com/v1/sync/XBOX");
+  assert(sm.alsBodies[0]=="{}"&&sm.alsBodies[1]=="{}");
+  assert(client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::syncing);
+  assert(client.librarySync().total==2&&client.librarySync().completed==0&&client.librarySync().failed==0);
+  assert(!std::strcmp(client.librarySync().message,"Syncing Steam & Xbox\xE2\x80\xA6"));
+  // Pressing again while active is a no-op.
+  client.syncLibrary("fixture-jwt","fixture-device",101);
+  assert(sm.accountQueries==1&&sm.alsUrls.size()==2);
+  // Poll before 2 s does nothing.
+  client.tickLibrarySync("fixture-jwt","fixture-device",101);
+  assert(sm.accountQueries==1);
+  // Poll at 102 s: Steam finishes, Xbox still pending.
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[
+   {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}},
+   {"store":"XBOX","accountLinkingData":{"expiresIn":"3600","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:00.000Z"}}}
+  ]}}})";
+  client.tickLibrarySync("fixture-jwt","fixture-device",102);
+  assert(sm.accountQueries==2&&client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::syncing);
+  assert(client.librarySync().completed==1&&client.librarySync().failed==0);
+  assert(!std::strcmp(client.librarySync().message,"Syncing Steam & Xbox (1/2)\xE2\x80\xA6"));
+  // Poll at 104 s: Xbox finishes -> transitions to refreshing.
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[
+   {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}},
+   {"store":"XBOX","accountLinkingData":{"expiresIn":"3600","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:02.000Z"}}}
+  ]}}})";
+  client.tickLibrarySync("fixture-jwt","fixture-device",104);
+  assert(client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::refreshing&&sm.libraryQueries==0);
+  // Next tick reloads Library page 0 and finishes done.
+  client.tickLibrarySync("fixture-jwt","fixture-device",105);
+  assert(sm.libraryQueries==1&&!client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::done);
+  assert(!std::strcmp(client.librarySync().message,"Synced Steam & Xbox \xC2\xB7 Library updated"));
+  // Cooldown within 60 s skips ALS/account discovery, still refreshes library, shows remaining sec.
+  client.syncLibrary("fixture-jwt","fixture-device",125);
+  assert(sm.accountQueries==3&&sm.alsUrls.size()==2&&sm.libraryQueries==2);
+  assert(!client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::cooldown);
+  assert(!std::strcmp(client.librarySync().message,"Library refreshed \xC2\xB7 Store sync on cooldown (35 sec)"));
+  // Banner clears after 6 s.
+  client.tickLibrarySync("fixture-jwt","fixture-device",130);
+  assert(client.librarySync().stage==LibrarySyncStage::cooldown);
+  client.tickLibrarySync("fixture-jwt","fixture-device",131);
+  assert(client.librarySync().stage==LibrarySyncStage::idle&&!*client.librarySync().message);
+  // Timeout after 30 s still refreshes library and reports partial.
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[
+   {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}}
+  ]}}})";
+  sm.alsUrls.clear();
+  client.syncLibrary("fixture-jwt","fixture-device",200);
+  assert(sm.alsUrls.size()==1&&client.librarySync().stage==LibrarySyncStage::syncing);
+  client.tickLibrarySync("fixture-jwt","fixture-device",230);
+  assert(client.librarySync().stage==LibrarySyncStage::refreshing);
+  client.tickLibrarySync("fixture-jwt","fixture-device",231);
+  assert(client.librarySync().stage==LibrarySyncStage::partial&&!client.librarySync().active);
+  assert(!std::strcmp(client.librarySync().message,"Sync still running on NVIDIA \xC2\xB7 Library refreshed"));
+  // HTTP 429 rate-limit stops further POSTs, sets cooldown, refreshes library.
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[
+   {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}},
+   {"store":"UBISOFT","accountLinkingData":{"expiresIn":"3600","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}}
+  ]}}})";
+  sm.alsUrls.clear();sm.alsStatuses.clear();
+  sm.alsStatuses["https://als.geforcenow.com/v1/sync/STEAM"]=429;
+  const unsigned before429=sm.libraryQueries;
+  client.syncLibrary("fixture-jwt","fixture-device",300);
+  assert(sm.alsUrls.size()==1&&sm.libraryQueries==before429+1);
+  assert(client.librarySync().stage==LibrarySyncStage::failed&&!client.librarySync().active);
+  assert(!std::strcmp(client.librarySync().message,"Store sync rate-limited \xC2\xB7 Library refreshed"));
+  client.syncLibrary("fixture-jwt","fixture-device",310);
+  assert(client.librarySync().stage==LibrarySyncStage::cooldown);
+  // No syncable stores & discovery error both refresh library.
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[{"store":"EPIC","accountLinkingData":{"expiresIn":"-1"}}]}}})";
+  const unsigned beforeEmpty=sm.libraryQueries;
+  client.syncLibrary("fixture-jwt","fixture-device",400);
+  assert(sm.libraryQueries==beforeEmpty+1&&client.librarySync().stage==LibrarySyncStage::done);
+  sm.userAccountStatus=500;
+  client.syncLibrary("fixture-jwt","fixture-device",500);
+  assert(sm.libraryQueries==beforeEmpty+2&&client.librarySync().stage==LibrarySyncStage::failed);
+  // reset() clears sync state and cooldown.
+  sm.userAccountStatus=200;
+  sm.userAccount=R"({"data":{"userAccount":{"storesData":[{"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}}]}}})";
+  sm.alsStatuses.clear();sm.alsUrls.clear();
+  client.syncLibrary("fixture-jwt","fixture-device",600);
+  assert(client.librarySync().active);
+  client.reset();
+  assert(!client.librarySync().active&&client.librarySync().stage==LibrarySyncStage::idle);
+  client.syncLibrary("fixture-jwt","fixture-device",601);
+  assert(client.librarySync().active&&sm.alsUrls.size()==2);
+ }
  puts("Catalog and cloud lifecycle regressions passed");
 }

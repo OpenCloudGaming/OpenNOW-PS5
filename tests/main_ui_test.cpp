@@ -287,8 +287,25 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     {
         Request request;
         press(PS5_PAD_BUTTON_SQUARE);
-        assert(take(request)==12&&request.index==0);
+        assert(take(request)==22&&request.index==0);
     }
+    // While a library store sync is active, pressing Square on Library is ignored.
+    publishedLibrarySync.stage=opennow::LibrarySyncStage::syncing;
+    publishedLibrarySync.active=true;
+    std::snprintf(publishedLibrarySync.message,sizeof(publishedLibrarySync.message),"Syncing Steam & Xbox (1/2)\xE2\x80\xA6");
+    testButtons=0;draw(canvas);
+    press(PS5_PAD_BUTTON_SQUARE);
+    assert(command.load()==0);
+    // Exercise non-active sync pill tones across grid and empty states.
+    publishedLibrarySync.active=false;
+    for(const auto stage:{opennow::LibrarySyncStage::done,opennow::LibrarySyncStage::partial,opennow::LibrarySyncStage::cooldown,opennow::LibrarySyncStage::failed}) {
+        publishedLibrarySync.stage=stage;
+        ++publishedLibrarySync.revision;
+        std::snprintf(publishedLibrarySync.message,sizeof(publishedLibrarySync.message),"Library refreshed \xC2\xB7 Store sync on cooldown (42 sec)");
+        testButtons=0;draw(canvas);
+    }
+    publishedLibrarySync={};
+    ++publishedLibrarySync.revision;
 
     press(PS5_PAD_BUTTON_R1);
     assert(section==Section::browse&&browsers[1].focus==0&&browsers[0].focus==0&&current()==Screen::grid);
