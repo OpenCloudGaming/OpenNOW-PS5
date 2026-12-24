@@ -1,6 +1,8 @@
 #pragma once
 #include <type_traits>
+#include <cstring>
 #include "audio_format.hpp"
+#include "../language.hpp"
 namespace opennow {
 // Streaming targets. Native profiles are exposed only after console startup
 // qualification; sustained frame rate and received codec are measured separately.
@@ -30,6 +32,8 @@ struct StreamSettings {
  // Touchpad click while streaming: Select (the gamepad Back/View button) or a mouse click. Moving a finger
  // always moves the pointer. Options + L3 flips it for the current stream only.
  bool touchpad_select=true;
+ // GeForce NOW session languageCode (empty means en_US). Preserves exact wire spelling.
+ char game_language[gameLanguageSize]{};
  VideoCodec codec() const noexcept {return tenBit()?VideoCodec::hevc:VideoCodec::h264;}
  bool hardware() const noexcept {return mode!=VideoMode::h264Software;}
  bool hdr() const noexcept {return mode==VideoMode::hevcMain10HdrHardware;}
@@ -37,7 +41,7 @@ struct StreamSettings {
  bool operator==(const StreamSettings&) const = default;
 };
 static_assert(std::is_trivially_copyable_v<StreamSettings> && std::is_standard_layout_v<StreamSettings>);
-enum class SettingsError { none, mode, quality, network, dimensions, fps, bitrate, audio, controller, mouse, engine };
+enum class SettingsError { none, mode, quality, network, dimensions, fps, bitrate, audio, controller, mouse, engine, gameLanguage };
 inline SettingsError validateSettings(const StreamSettings& settings) noexcept {
  if(settings.mode<VideoMode::h264Software||settings.mode>VideoMode::hevcMain10HdrHardware)return SettingsError::mode;
  if(settings.quality<QualityMode::original||settings.quality>QualityMode::clarity)return SettingsError::quality;
@@ -53,6 +57,8 @@ inline SettingsError validateSettings(const StreamSettings& settings) noexcept {
     settings.vibration_intensity<0||settings.vibration_intensity>100)return SettingsError::controller;
  if(settings.mouse_sensitivity<10||settings.mouse_sensitivity>300)return SettingsError::mouse;
  if(settings.engine<StreamEngine::automatic||settings.engine>StreamEngine::webrtc)return SettingsError::engine;
+ if(!std::memchr(settings.game_language,0,gameLanguageSize)||
+    (*settings.game_language&&!validGameLanguage(settings.game_language)))return SettingsError::gameLanguage;
  return SettingsError::none;
 }
 inline StreamSettings settingsFor(StreamProfile profile) {

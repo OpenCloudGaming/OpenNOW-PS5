@@ -129,6 +129,7 @@ opennow::ui::SettingsInfo publishedSettings;
 opennow::ui::AudioInfo publishedAudio;
 opennow::NetworkView publishedNetwork;
 opennow::ProviderView publishedProviders=opennow::defaultProviderView();
+opennow::GameLanguageView publishedLanguages;
 unsigned selectedProviderIndex=0;
 opennow::Subscription publishedSubscription; // viewMutex: the signed-in account's plan (MES)
 // Channels the AudioOut port accepted at startup (8 when the eight-channel port opens, else 2).
@@ -958,13 +959,21 @@ void* worker(void*) {
     cloud.setProvider(login.providerId());
     opennow::ProviderView providers=opennow::defaultProviderView();
     bool providersAttempted=false;
+    opennow::GameLanguageView gameLanguages;
+    bool languagesAttempted=false;
     opennow::ProviderEntry sessionProvider; // the signed-in provider, kept after its login expires
     const auto publishProviders=[&]{
         pthread_mutex_lock(&viewMutex);
         publishedProviders=providers;
         pthread_mutex_unlock(&viewMutex);
     };
+    const auto publishLanguages=[&]{
+        pthread_mutex_lock(&viewMutex);
+        publishedLanguages=gameLanguages;
+        pthread_mutex_unlock(&viewMutex);
+    };
     publishProviders();
+    publishLanguages();
     bool catalogLoaded=false,streamAttempted=false,skipCatalogRecovery=false;
     // The account's plan: read after the catalog, then every 10 minutes between sessions (play
     // time left changes); a failed read retries after a minute. Cleared with the catalog.
@@ -985,6 +994,7 @@ void* worker(void*) {
         auto retainedSettings=retainedProfile.settings;retainedSettings.swap_cross_circle=session.settings.swap_cross_circle;
         retainedSettings.touchpad_select=session.settings.touchpad_select;
         retainedSettings.engine=session.settings.engine;
+        std::memcpy(retainedSettings.game_language,session.settings.game_language,sizeof(retainedSettings.game_language));
         if(!std::strcmp(retainedProfile.owner,login.userId())&&!std::strcmp(retainedProfile.sessionId,session.id)&&
            retainedSettings==session.settings&&retainedProfile.audioChannels==session.audioChannels&&retainedProfile.resumeAllowed==resumeAllowed&&retainedProfile.classic==session.classic)return true;
         return opennow::sessionFile::save(OPENNOW_SESSION_PATH,login.userId(),session,resumeAllowed)==0&&
@@ -999,6 +1009,7 @@ void* worker(void*) {
     opennow::ui::StreamStore store;
     pthread_mutex_lock(&viewMutex);const bool artworkStart=artworkWanted;pthread_mutex_unlock(&viewMutex);
     store.load(OPENNOW_SETTINGS_PATH,opennow::gpu::bestSettings(),artworkStart,opennow::gpu::settingsAvailable);
+    cloud.setGameLanguage(store.defaults.game_language);
     bool regionApplied=false;
     int regionSaveError=0;
     unsigned regionAcknowledged=0;
@@ -1118,8 +1129,8 @@ void* worker(void*) {
                 cloud.setProvider(login.providerId());
             }
         }
-        if(action==16&&request.hasSettings)store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);
-        if(action==17)store.reset(OPENNOW_SETTINGS_PATH);
+        if(action==16&&request.hasSettings){store.save(OPENNOW_SETTINGS_PATH,request.settings,opennow::gpu::settingsAvailable);cloud.setGameLanguage(store.defaults.game_language);}
+        if(action==17){store.reset(OPENNOW_SETTINGS_PATH);cloud.setGameLanguage(store.defaults.game_language);}
         {
             pthread_mutex_lock(&viewMutex);const bool wanted=artworkWanted,ask=closeConfirmWanted;pthread_mutex_unlock(&viewMutex);
             store.artwork(OPENNOW_SETTINGS_PATH,wanted);
@@ -1254,14 +1265,16 @@ void* worker(void*) {
                     rejectedGame=*game;
                     // Keep game settings: the same effective value as the WebRTC create request.
                     probeTarget.persistGameSettings=classicSettings->persist_game_settings&&rejectedGame.supportsPersistence;
+                    opennow::setGameLanguage(probeTarget.gameLanguage,classicResume?store.defaults.game_language:classicSettings->game_language);
                     const bool play=probeTarget.play;
                     opennow_classic_log_begin();classicRumbleLogs=0;
                     pthread_mutex_lock(&viewMutex);rumbleStats.reset();pthread_mutex_unlock(&viewMutex);
                     {
-                        char line[200];
-                        std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch%s",
+                        char line[256];
+                        std::snprintf(line,sizeof(line),"CLASSIC-STREAM session start engine=%s target=%dx%d@%d %s%s bitrate=%dkbps audio=%uch language=%s%s",
                             opennow::ui::engineName(classicSettings->engine),probeTarget.width,probeTarget.height,probeTarget.fps,probeTarget.h264?"h264":probeTarget.tenBit?"hevc-main10":"hevc",
-                            probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,classicResume?" (resume)":classicDebug?" (debug probe)":"");
+                            probeTarget.hdr?" hdr":" sdr",probeTarget.bitrateKbps,probeTarget.audioChannels,opennow::effectiveGameLanguage(probeTarget.gameLanguage),
+                            classicResume?" (resume)":classicDebug?" (debug probe)":"");
                         opennow_classic_note(line);
                     }
                     pthread_mutex_lock(&viewMutex);publishedCloud.current=rejectedGame;publishedCloud.launchError=false;pthread_mutex_unlock(&viewMutex);
@@ -1535,6 +1548,16 @@ void* worker(void*) {
             }
             providers.loading=false;publishProviders();
         }
+        const bool langIdle=onSignInIdle||(loginState==State::authenticated&&!*cloud.session().id&&!publishedStream);
+        if((action==24||(!languagesAttempted&&!forwardLaunchMode.load()))&&langIdle) {
+            gameLanguages.loading=true;publishLanguages();
+            if(!command.load()) {
+                cloud.fetchGameLanguages(gameLanguages);
+                languagesAttempted=!http.cancelled.load();
+                if(!languagesAttempted)gameLanguages.error[0]=0;
+            }
+            gameLanguages.loading=false;publishLanguages();
+        }
         sceKernelUsleep(publishedStream?2000:100000);
     }
 }
@@ -1656,6 +1679,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     opennow::StreamSettings defaults,launch;opennow::ui::SettingsInfo settings;opennow::ui::AudioInfo audio;
     static opennow::NetworkView network;
     static opennow::ProviderView providers;
+    static opennow::GameLanguageView languages;
     static char stats[sizeof(publishedStats)];
     static char levels[sizeof(publishedLevels)];
     unsigned cancelledRegion=0;
@@ -1667,7 +1691,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     tile.step=tileStep;
     v=published;cv=publishedCloud;lv=publishedLibrary;streaming=publishedStream;inputReady=publishedInputReady;sessionOwned=publishedSession;
     streamFailed=publishedStreamFailure;startFailed=publishedStartFailure;defaults=publishedDefaults;launch=publishedLaunch;settings=publishedSettings;audio=publishedAudio;
-    network=publishedNetwork;providers=publishedProviders;askBeforeClose=closeConfirmWanted;
+    network=publishedNetwork;providers=publishedProviders;languages=publishedLanguages;askBeforeClose=closeConfirmWanted;
     opennow::ui::plan=publishedSubscription;
     const bool statsChanged=std::memcmp(stats,publishedStats,sizeof(stats))!=0||std::memcmp(levels,publishedLevels,sizeof(levels))!=0;
     std::memcpy(stats,publishedStats,sizeof(stats));std::memcpy(levels,publishedLevels,sizeof(levels));
@@ -2048,11 +2072,18 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                         using opennow::ui::ControllerRow;
                         const auto row=static_cast<ControllerRow>(settingsRow);
                         const int direction=(pressed&PS5_PAD_BUTTON_RIGHT)?1:(pressed&PS5_PAD_BUTTON_LEFT)?-1:0;
-                        if(direction)draft=opennow::ui::stepController(draft,row,direction);
-                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::persistGameSettings)draft.persist_game_settings=!draft.persist_game_settings;
-                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::swapCrossCircle)draft.swap_cross_circle=!draft.swap_cross_circle;
-                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::touchpadSelect)draft.touchpad_select=!draft.touchpad_select;
-                        if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::testVibration&&pad>=0)testVibration(now);
+                        const int jump=(pressed&PS5_PAD_BUTTON_R1)?1:(pressed&PS5_PAD_BUTTON_L1)?-1:0;
+                        if(row==ControllerRow::inGameLanguage) {
+                            if(direction)opennow::setGameLanguage(draft.game_language,opennow::stepGameLanguage(languages,draft.game_language,direction));
+                            else if(jump)opennow::setGameLanguage(draft.game_language,opennow::stepGameLanguage(languages,draft.game_language,jump*10));
+                            if((pressed&PS5_PAD_BUTTON_CROSS)&&!languages.loading)submit(24,{});
+                        } else {
+                            if(direction)draft=opennow::ui::stepController(draft,row,direction);
+                            if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::persistGameSettings)draft.persist_game_settings=!draft.persist_game_settings;
+                            if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::swapCrossCircle)draft.swap_cross_circle=!draft.swap_cross_circle;
+                            if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::touchpadSelect)draft.touchpad_select=!draft.touchpad_select;
+                            if((pressed&PS5_PAD_BUTTON_CROSS)&&row==ControllerRow::testVibration&&pad>=0)testVibration(now);
+                        }
                         draftCommands(pressed);
                     } else if(settingsPane==SettingsPane::network) {
                         if(settingsRow==0&&(pressed&(PS5_PAD_BUTTON_LEFT|PS5_PAD_BUTTON_RIGHT|PS5_PAD_BUTTON_CROSS))) {
@@ -2153,6 +2184,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     static opennow::ui::AudioInfo previousAudio;
     static opennow::NetworkView previousNetwork;
     static opennow::ProviderView previousProviders;
+    static opennow::GameLanguageView previousLanguages;
     static opennow::Subscription previousPlan;
     static ReportState previousReport;
     static char previousReportNotice[sizeof(ReportNotice::text)];
@@ -2214,13 +2246,13 @@ bool draw(ps5::demo::Canvas& c) noexcept {
        std::memcmp(&previousCloud,&cv,sizeof(cv))==0&&std::memcmp(&previousLibrary,&lv,sizeof(lv))==0&&
        previousDefaults==defaults&&previousLaunch==launch&&std::memcmp(&previousSettings,&settings,sizeof(settings))==0&&previousAudio==audio&&
        previousReady==inputReady&&previousKeyboard==keyboard.open&&previousAsk==askBeforeClose&&diskSame&&previousTile==tile.revision&&
-       std::memcmp(&previousNetwork,&network,sizeof(network))==0&&std::memcmp(&previousProviders,&providers,sizeof(providers))==0&&previousPlan==opennow::ui::plan&&previousReport==report&&
+       std::memcmp(&previousNetwork,&network,sizeof(network))==0&&std::memcmp(&previousProviders,&providers,sizeof(providers))==0&&std::memcmp(&previousLanguages,&languages,sizeof(languages))==0&&previousPlan==opennow::ui::plan&&previousReport==report&&
        std::strcmp(previousReportNotice,reportNotice)==0)
         return false;
     previousReport=report;std::snprintf(previousReportNotice,sizeof(previousReportNotice),"%s",reportNotice);
     first=false;previous=v;previousCloud=cv;previousLibrary=lv;previousDefaults=defaults;previousLaunch=launch;previousDisk=disk;
     previousSettings=settings;previousAudio=audio;previousArt=artGeneration;previousTile=tile.revision;previousReady=inputReady;previousKeyboard=keyboard.open;
-    previousNetwork=network;previousProviders=providers;previousAsk=askBeforeClose;previousPlan=opennow::ui::plan;
+    previousNetwork=network;previousProviders=providers;previousLanguages=languages;previousAsk=askBeforeClose;previousPlan=opennow::ui::plan;
 #ifndef OPENNOW_HOST_PREVIEW
     const char* output=opennow::gpu::outputLabel();
 #else
@@ -2252,7 +2284,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
 #else
         "",false,
 #endif
-        reportText,reportReady,reportNotice,hasLastLaunch,&providers,sessionOwned});
+        reportText,reportReady,reportNotice,hasLastLaunch,&providers,sessionOwned,&languages});
     return true;
 }
 #ifdef OPENNOW_HOST_PREVIEW

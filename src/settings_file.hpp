@@ -26,8 +26,10 @@ inline const char* regionForProvider(const Saved& saved,const char* id) noexcept
 // Version 9: 216 bytes, close confirmation at 208 (1 = ask), checksum at 212.
 // Version 8 (212 bytes) put the checksum at 208; older records load with the confirmation on.
 // Version 10: 440 bytes, partner identifier at 212, its region at 308, checksum at 436.
-// Version 9 is still written while no partner region is saved, to preserve downgrade compatibility.
-using Record=std::array<unsigned char,440>;
+// Version 11: 504 bytes, same layout with gameLanguage[64] at 436 and checksum at 500.
+// Version 9 (or 10 with a partner region) is still written while game_language is default (en_US),
+// to preserve downgrade compatibility.
+using Record=std::array<unsigned char,504>;
 inline std::uint32_t read32(const unsigned char* bytes) noexcept {
     return std::uint32_t(bytes[0])|(std::uint32_t(bytes[1])<<8)|
            (std::uint32_t(bytes[2])<<16)|(std::uint32_t(bytes[3])<<24);
@@ -56,7 +58,7 @@ inline Status load(const char* path,Saved& out) noexcept {
     }
     if(accountFile::close(fd)!=0&&!error)error=errno;
     if(error){errno=error;return Status::unreadable;}
-    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212&&offset!=216&&offset!=440)||std::memcmp(record.data(),"ONST",4)!=0||
+    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212&&offset!=216&&offset!=440&&offset!=504)||std::memcmp(record.data(),"ONST",4)!=0||
        read32(record.data()+offset-4)!=checksum(record.data(),offset-4))
         return Status::corrupt;
     const auto version=read32(record.data()+4);
@@ -70,7 +72,7 @@ inline Status load(const char* path,Saved& out) noexcept {
         out.settings.audio_mode=audio::Mode::stereo;
         return Status::loaded;
     }
-    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)||(version==9&&offset==216)||(version==10&&offset==440)))return Status::corrupt;
+    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)||(version==9&&offset==216)||(version==10&&offset==440)||(version==11&&offset==504)))return Status::corrupt;
     const auto hasSettings=read32(record.data()+8);
     const auto artworkCache=read32(record.data()+12);
     const auto mode=read32(record.data()+32);
@@ -110,9 +112,20 @@ inline Status load(const char* path,Saved& out) noexcept {
         settings.touchpad_select=read32(record.data()+204)==1;
     }
     if(version>=9&&read32(record.data()+208)>1)return Status::corrupt;
-    if(validateSettings(settings)!=SettingsError::none)return Status::corrupt;
     const auto* provider=reinterpret_cast<const char*>(record.data()+212);
+    const auto* partnerRegion=reinterpret_cast<const char*>(record.data()+308);
     if(version==10&&(!std::memchr(provider,0,providerIdSize)||!validProviderId(provider)||isDefaultProvider(provider)))return Status::corrupt;
+    if(version==11) {
+        const auto* lang=reinterpret_cast<const char*>(record.data()+436);
+        if(!std::memchr(provider,0,providerIdSize)||!std::memchr(partnerRegion,0,regionNameSize)||!std::memchr(lang,0,gameLanguageSize))
+            return Status::corrupt;
+        if(*provider) {
+            if(!validProviderId(provider)||isDefaultProvider(provider)||!validRegionName(partnerRegion))return Status::corrupt;
+        } else if(*partnerRegion) return Status::corrupt;
+        if(*lang&&!validGameLanguage(lang))return Status::corrupt;
+        setGameLanguage(settings.game_language,lang);
+    }
+    if(validateSettings(settings)!=SettingsError::none)return Status::corrupt;
     out={hasSettings==1,settings,artworkCache==1};
     if(version>=5) {
         const auto* region=reinterpret_cast<const char*>(record.data()+68);
@@ -120,10 +133,12 @@ inline Status load(const char* path,Saved& out) noexcept {
         std::snprintf(out.region,sizeof(out.region),"%s",region);
     }
     if(version==10) {
-        const auto* region=reinterpret_cast<const char*>(record.data()+308);
-        if(!validRegionName(region)){out={};return Status::corrupt;}
+        if(!validRegionName(partnerRegion)){out={};return Status::corrupt;}
         std::snprintf(out.regionProvider,sizeof(out.regionProvider),"%s",provider);
-        std::snprintf(out.partnerRegion,sizeof(out.partnerRegion),"%s",region);
+        std::snprintf(out.partnerRegion,sizeof(out.partnerRegion),"%s",partnerRegion);
+    } else if(version==11&&*provider) {
+        std::snprintf(out.regionProvider,sizeof(out.regionProvider),"%s",provider);
+        std::snprintf(out.partnerRegion,sizeof(out.partnerRegion),"%s",partnerRegion);
     }
     out.confirmClose=version<9||read32(record.data()+208)==1;
     return Status::loaded;
@@ -136,8 +151,9 @@ inline int save(const char* path,const Saved& saved) noexcept {
     if(std::snprintf(temporary,sizeof(temporary),"%s.tmp",path)>=static_cast<int>(sizeof(temporary)))return ENAMETOOLONG;
     Record record{'O','N','S','T'};
     const bool scoped=*saved.regionProvider&&!isDefaultProvider(saved.regionProvider)&&*saved.partnerRegion;
-    const std::size_t recordSize=scoped?440:216;
-    write32(record.data()+4,scoped?10:9);
+    const bool customLang=!isDefaultGameLanguage(saved.settings.game_language);
+    const std::size_t recordSize=customLang?504:scoped?440:216;
+    write32(record.data()+4,customLang?11:scoped?10:9);
     write32(record.data()+8,saved.hasSettings?1:0);
     write32(record.data()+12,saved.artworkCache?1:0);
     write32(record.data()+16,static_cast<std::uint32_t>(saved.settings.width));
@@ -162,6 +178,7 @@ inline int save(const char* path,const Saved& saved) noexcept {
         std::memcpy(record.data()+212,saved.regionProvider,std::strlen(saved.regionProvider));
         std::memcpy(record.data()+308,saved.partnerRegion,std::strlen(saved.partnerRegion));
     }
+    if(customLang)std::memcpy(record.data()+436,saved.settings.game_language,std::strlen(saved.settings.game_language));
     write32(record.data()+recordSize-4,checksum(record.data(),recordSize-4));
     const int fd=accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
     if(fd<0)return errno;

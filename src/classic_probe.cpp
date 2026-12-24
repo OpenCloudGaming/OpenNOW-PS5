@@ -398,6 +398,7 @@ bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& r
     // streams SDR 10-bit rather than falling back to WebRTC.
     target.width=settings.width;target.height=settings.height;target.fps=settings.fps;target.bitrateKbps=settings.bitrate_kbps;
     target.hdr=settings.hdr();target.tenBit=settings.tenBit();target.h264=!settings.tenBit();
+    setGameLanguage(target.gameLanguage,settings.game_language);
     target.stream=target.play=true;
     return true;
 }
@@ -515,11 +516,11 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
     const int appId=std::atoi(game.id);
     if(!env.request||!allocationBase||!*allocationBase||appId<=0)FINISH("not started: missing endpoint or game");
     char subSession[37];if(!newUuid(subSession))FINISH("not started: no entropy");
-    note(env,"CLASSIC-PROBE start target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d hevcHint=%d appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
-         target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit,target.hevcHint,appId);
+    note(env,"CLASSIC-PROBE start target=%dx%d@%d bitrate=%dkbps hdr=%d tenBit=%d hevcHint=%d language=%s appId=%d identity=NATIVE/NVIDIA-CLASSIC platform=Windows streamerVersion=14 secureRTSP=1",
+         target.width,target.height,target.fps,target.bitrateKbps,target.hdr,target.tenBit,target.hevcHint,effectiveGameLanguage(target.gameLanguage),appId);
     note(env,"CLASSIC-HDR game appId=%d title=\"%.80s\" store=%.24s catalogFeatures=%u catalogHdr=%d%s%s hdrRequested=%d",appId,game.title,game.store,
          game.catalogFeatures,game.catalogHdr,*game.catalogHdrKey?" key=":"",game.catalogHdrKey,target.hdr?1:0);
-    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=%s",allocationBase,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty",effectiveGameLanguage(target.gameLanguage));
     char sessionId[128]{},control[512];std::snprintf(control,sizeof(control),"%s",allocationBase);
     // HDR (docs/CLASSIC_STREAMER.md section 9): one request with the capabilities shape, and the
     // first seat is kept whatever its create answer says. Live, CloudMatch answers sdrHdrMode 0 at
@@ -625,7 +626,7 @@ Result resume(const Environment& env,const char* controlBase,const char* keyboar
         auto* body=cJSON_Parse(createBody(sent,appId,game.title,game.owned,device,subSession).c_str());
         if(body){cJSON_AddNumberToObject(body,"action",2);cJSON_AddStringToObject(body,"data","RESUME");cJSON_AddNullToObject(body,"metaData");cJSON_AddNullToObject(body,"adUpdates");}
         char* encoded=body?cJSON_PrintUnformatted(body):nullptr;cJSON_Delete(body);
-        char putUrl[768];std::snprintf(putUrl,sizeof(putUrl),"%s?keyboardLayout=%s&languageCode=en_US",url,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty");
+        char putUrl[768];std::snprintf(putUrl,sizeof(putUrl),"%s?keyboardLayout=%s&languageCode=%s",url,keyboardLayout&&*keyboardLayout?keyboardLayout:"en-US_qwerty",effectiveGameLanguage(target.gameLanguage));
         const auto r=encoded?env.request(env.context,"PUT",putUrl,encoded,jwt,device):Response{};
         const bool built=encoded!=nullptr;if(encoded)cJSON_free(encoded);
         Json root(r);const auto* status=obj(root.p,"requestStatus");

@@ -4,6 +4,7 @@
 #include "../gfn.hpp"
 #include "../cloud.hpp"
 #include "../provider.hpp"
+#include "../language.hpp"
 #include "../catalog_search.hpp"
 #include "../stream/stream_settings.hpp"
 #include "../input/stream_keyboard.hpp"
@@ -143,6 +144,8 @@ struct Model {
     const ProviderView* providers=nullptr;
     // Failure screens: the cloud session is still held, so it can be ended (and resumed after a stream failure).
     bool sessionOwned=false;
+    // Supported GFN game languages (from public.games.geforce.com/graphql).
+    const GameLanguageView* languages=nullptr;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

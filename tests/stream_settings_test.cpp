@@ -4,6 +4,8 @@
 #include "stream/video_geometry.hpp"
 #include <cassert>
 #include <climits>
+#include <cstdio>
+#include <cstring>
 #include <utility>
 
 int main() {
@@ -41,6 +43,9 @@ int main() {
  for(int value:{0,5,50}){settings={};settings.controller_left_deadzone=settings.controller_right_deadzone=value;assert(validateSettings(settings)==SettingsError::none);}
  for(int value:{0,100}){settings={};settings.vibration_intensity=value;assert(validateSettings(settings)==SettingsError::none);}
  for(int value:{10,100,300}){settings={};settings.mouse_sensitivity=value;assert(validateSettings(settings)==SettingsError::none);}
+ for(const char* lang:{"","en_US","ru_RU","es_419","zh_Hant_TW"}){settings={};std::snprintf(settings.game_language,sizeof(settings.game_language),"%s",lang);assert(validateSettings(settings)==SettingsError::none);}
+ for(const char* bad:{"auto","system","en/US","1en","en__US"}){settings={};std::snprintf(settings.game_language,sizeof(settings.game_language),"%s",bad);assert(validateSettings(settings)==SettingsError::gameLanguage);}
+ settings={};std::memset(settings.game_language,'a',sizeof(settings.game_language));assert(validateSettings(settings)==SettingsError::gameLanguage);
 
  assert(nativeMode(NativeCodec::hevc_main10,1920,1080,60)->level==123);
  assert(nativeMode(NativeCodec::hevc_main10,1920,2160,60)->level==150);

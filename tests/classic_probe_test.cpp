@@ -352,7 +352,16 @@ int main() {
         classic::ProbeTarget target;
         const auto result=classic::resume(environment(m),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
         assert(result.allocated&&result.ready&&result.released&&*result.rtsps&&m.createIndex==0);
-        assert(m.calls[0]=="GET https://203.0.113.50/v2/session/seat-secret-id"&&m.calls[1].rfind("PUT https://203.0.113.50/v2/session/seat-secret-id?keyboardLayout=fr-FR",0)==0);
+        assert(m.calls[0]=="GET https://203.0.113.50/v2/session/seat-secret-id"&&m.calls[1].rfind("PUT https://203.0.113.50/v2/session/seat-secret-id?keyboardLayout=fr-FR&languageCode=en_US",0)==0);
+        {
+            Mock ru;ru.polls={signalingOnly,readySeat};
+            classic::ProbeTarget ruTarget;setGameLanguage(ruTarget.gameLanguage,"ru_RU");
+            const auto ruRes=classic::resume(environment(ru),"https://203.0.113.50/","en-US_qwerty","jwt","device","seat-secret-id",fixtureGame(),ruTarget);
+            assert(ruRes.ready&&ru.calls[1].find("languageCode=ru_RU")!=std::string::npos);
+            Mock createRu;createRu.polls={readySeat};
+            const auto createRes=classic::run(environment(createRu),"https://203.0.113.50/","en-US_qwerty","jwt","device",fixtureGame(),ruTarget);
+            assert(createRes.ready&&createRu.calls[0].find("languageCode=ru_RU")!=std::string::npos);
+        }
         auto* root=cJSON_Parse(m.putBody.c_str());assert(root);const auto* data=item(root,"sessionRequestData");
         assert(item(root,"action")->valueint==2&&!std::strcmp(item(root,"data")->valuestring,"RESUME"));
         assert(!std::strcmp(item(data,"clientPlatformName")->valuestring,"Windows")&&!std::strcmp(item(data,"streamerVersion")->valuestring,"14")&&cJSON_IsTrue(item(data,"secureRTSPSupported")));
