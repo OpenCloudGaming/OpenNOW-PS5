@@ -82,9 +82,13 @@ bool ipv6(std::string_view t) noexcept {
 // The run can also hold the end of a label ("addr:2001:...") and a port after the address.
 std::string_view ipv6In(std::string_view run) noexcept {
     while(!run.empty()&&run.back()=='.')run.remove_suffix(1);
+    if(run.ends_with(':')&&!run.ends_with("::"))run.remove_suffix(1); // punctuation: "2001:db8::1:49005: refused"
     const auto first=run.find(':'),last=run.rfind(':');
     if(first==last)return {};
-    for(const auto t:{run,run.substr(first+1),run.substr(0,last),run.substr(first+1,last-first-1)})if(ipv6(t))return t;
+    // With nine groups either end could go: the first when it is only letters (a label), else the last (a port).
+    const auto unlabelled=run.substr(first+1),portless=run.substr(0,last);
+    const bool label=run.substr(0,first).find_first_of(decimal)==run.npos;
+    for(const auto t:{run,label?unlabelled:portless,label?portless:unlabelled,run.substr(first+1,last-first-1)})if(ipv6(t))return t;
     return {};
 }
 std::string cutIpv6(const std::string& t) {

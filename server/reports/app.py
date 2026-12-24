@@ -119,10 +119,15 @@ def _ipv6(match: re.Match) -> str:
     is not one. The run can also hold the end of a label ("addr:2001:...") and a port after the address."""
     opening, run, closing = match.groups()
     address = run.rstrip(".")
+    if address.endswith(":") and not address.endswith("::"):  # punctuation: "2001:db8::1:49005: refused"
+        address = address[:-1]
     first, last = address.find(":"), address.rfind(":")
     if first == last or (not closing and match.string[match.end():match.end() + 1].isalnum()):
         return match.group(0)
-    for start, end in ((0, len(address)), (first + 1, len(address)), (0, last), (first + 1, last)):
+    # With nine groups either end could go: the first when it is only letters (a label), else the last (a port).
+    unlabelled, portless = (first + 1, len(address)), (0, last)
+    ends = (unlabelled, portless) if not re.search("[0-9]", address[:first]) else (portless, unlabelled)
+    for start, end in ((0, len(address)), *ends, (first + 1, last)):
         if _is_ipv6(address[start:end]):
             if opening and closing and end - start == len(run):
                 return "[ip]"

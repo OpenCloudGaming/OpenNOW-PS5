@@ -130,6 +130,13 @@ class ReportTests(unittest.TestCase):
                 ("::ffff:192.0.2.1 [::ffff:192.0.2.1]:80 2001:db8::.", "[ip] [ip]:80 [ip]."),
                 ("addr:2001:db8::1 ip=2001:db8:1:2:3:4:5:6:49005 host:2001:db8::1: refused",
                  "addr:[ip] ip=[ip]:49005 host:[ip]: refused"),
+                ("connect 2001:db8::1:49005: refused [2001:db8::1]:49005: refused",
+                 "connect [ip]:49005: refused [ip]:49005: refused"),
+                ("2001:db8:1:2:3:4:5:6:443: x addr:fe80::1:49005: 2001:db8:::49005: x",
+                 "[ip]:443: x addr:[ip]:49005: [ip]:49005: x"),
+                ("candidate:2001:db8:1:2:3:4:5:6 candidate:2001:db8:1:2:3:4:5:6:443: x",
+                 "candidate:[ip] candidate:[ip]:443: x"),
+                ("route 2001:db8:: via fe80::: ok", "route [ip] via [ip]: ok"),
                 # IPv4 written with hyphens in a host name.
                 ("1-2-3-4.something 80-84-170-155.cloudmatchbeta.nvidiagrid.net:443",
                  "[ip].something [ip].cloudmatchbeta.nvidiagrid.net:443"),
