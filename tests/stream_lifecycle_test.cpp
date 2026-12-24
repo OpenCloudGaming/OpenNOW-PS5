@@ -10,7 +10,7 @@
 
 namespace {
 int peers = 0, sockets = 0, runtimes = 0;
-bool inPoll = false, inLoop = false, dropSocket = false;
+bool inPoll = false, inLoop = false, dropSocket = false, dropAssociation = false;
 bool mediaStarts = true, peerStarts = true, socketStarts = true, entropyWorks = true;
 bool assemblerReady = true, nullAnswer = false;
 bool mediaRunning = false;
@@ -177,6 +177,12 @@ const char* peer_connection_state_to_string(PeerConnectionState state) { return 
 PeerConnectionState peer_connection_get_state(PeerConnection* pc) { return pc->state; }
 int peer_connection_loop(PeerConnection* pc) {
     inLoop = true;
+    if (dropAssociation) {  // As libpeer: the data channels close, then the connection fails.
+        dropAssociation = false;
+        dataClosed(pc->config.user_data);
+        pc->state = PEER_CONNECTION_FAILED;
+        pc->onState(pc->state, pc->config.user_data);
+    }
     if (nextState != PEER_CONNECTION_NEW) {
         pc->state = nextState;
         nextState = PEER_CONNECTION_NEW;
@@ -346,6 +352,18 @@ void closeDiagnostics() {
         for (const char* secret : {"203.0.113.10", "198.51.100.55", "192.168.1.2", "session-test", "signaling.example", "test-password", "AA:BB:CC"})
             assert(note.find(secret) == std::string::npos);
     clean();
+    // The data channels close first: that stays the reason, and the summary is still written, once per stream.
+    for (int run = 0; run < 2; ++run) {
+        assert(stream.start(launch, "test"));
+        diagnostics.clear();
+        dropAssociation = true;
+        nextState = PEER_CONNECTION_CLOSED;
+        stream.tick(4500000);
+        assert(stream.failed() && !std::strcmp(stream.status(), "Input data channel closed"));
+        assert(std::count_if(diagnostics.begin(), diagnostics.end(), [](const auto& note) { return note.rfind("WEBRTC state=", 0) == 0; }) == 1);
+        assert(std::any_of(diagnostics.begin(), diagnostics.end(), [](const auto& note) { return note.rfind("WEBRTC state=failed t=0ms ", 0) == 0; }));
+        clean();
+    }
     rtpStats = {};
     processTime = 0;
 }

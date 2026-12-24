@@ -57,7 +57,7 @@ private:
  std::string candidateMid_;int candidateMLine_=0;unsigned localCandidates_=0,remoteCandidateCount_=0;
  std::uint64_t nextHeartbeat_=0,started_=0,lastInput_=0,nextChannelAttempt_=0;
  unsigned channelRequests_=0;
- bool peerRemoved_=false;unsigned signalingRetries_=0;
+ bool peerRemoved_=false,closeNoted_=false;unsigned signalingRetries_=0;
  std::uint64_t signalingRetryAt_=0,signalingLostAt_=0,nextInputHeartbeat_=0,inputBlockedAt_=0,lastRtpAt_=0;
  std::uint32_t rtpPackets_=0;std::uint16_t lastControl_=0;
  bool handshakeReceived_=false;

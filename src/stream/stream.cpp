@@ -64,7 +64,7 @@ bool Stream::start(const Session& s,const char* device) {
  if(validateSettings(s.settings)!=SettingsError::none){stop();fail("Invalid stream settings");return false;}
  if((s.audioChannels!=2&&s.audioChannels!=6&&s.audioChannels!=8)||audio::requestedChannels(s.settings.audio_mode,s.audioChannels)!=s.audioChannels){stop();fail("Invalid audio channel request");return false;}
  stop();opennow_media_note("START " OPENNOW_VERSION);entropyFailed=false;session_=s;settings_=s.settings;name_=std::string("opennow-")+device;peerId_=ack_=0;remoteId_=1;answerSent_=inputReady_=false;nextHeartbeat_=started_=lastInput_=0;keyHeld_=false;physicalHeld_=0;mouseHeld_=0;keyUpAt_=nextKeyAt_=0;keyframeRequested_=0;candidates_.clear();lastVideoLoss_=0;localCandidates_=remoteCandidateCount_=0;
- peerRemoved_=false;signalingRetries_=0;signalingRetryAt_=signalingLostAt_=nextInputHeartbeat_=inputBlockedAt_=lastRtpAt_=0;rtpPackets_=0;lastControl_=0;
+ peerRemoved_=false;signalingRetries_=0;signalingRetryAt_=signalingLostAt_=nextInputHeartbeat_=inputBlockedAt_=lastRtpAt_=0;rtpPackets_=0;lastControl_=0;closeNoted_=false;
  qos_={};nextQos_=0;protocol_=2;channelRequests_=0;nextChannelAttempt_=0;handshakeReceived_=false;handshakeAt_=0;
  decodedFrames_=presentedFrames_=0;lastDecodedAt_=recoveryRequestedAt_=0;videoSeen_=false;sessionTimer_={};serverTermination_={};rumble_.reset();
  capture_.arm(OPENNOW_STORAGE_ROOT,settings_.codec()==VideoCodec::hevc,sceKernelGetProcessTime());
@@ -228,8 +228,13 @@ void Stream::noteClosed(const char* state){
  opennow_media_note(note);
 }
 void Stream::trackRtp(const PeerVideoRtpStats& stats){if(stats.transport_rtp!=rtpPackets_){rtpPackets_=stats.transport_rtp;lastRtpAt_=sceKernelGetProcessTime();}}
-void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(self.failed_||!self.pc_)return;const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);
- self.noteIce((std::string("state=")+peer_connection_state_to_string(s)).c_str());if(s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED){self.noteClosed(peer_connection_state_to_string(s));self.fail(status.c_str());}else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
+void Stream::state(PeerConnectionState s,void* ctx){auto& self=*static_cast<Stream*>(ctx);if(!self.pc_)return;
+ const bool closed=s==PEER_CONNECTION_FAILED||s==PEER_CONNECTION_CLOSED||s==PEER_CONNECTION_DISCONNECTED;
+ // Before the failure check: libpeer closes the data channels first, which has already failed the stream.
+ if(closed&&!self.closeNoted_){self.closeNoted_=true;self.noteClosed(peer_connection_state_to_string(s));}
+ if(self.failed_)return;
+ const auto status=std::string("WebRTC: ")+peer_connection_state_to_string(s);
+ self.noteIce((std::string("state=")+peer_connection_state_to_string(s)).c_str());if(closed)self.fail(status.c_str());else std::snprintf(self.status_,sizeof(self.status_),"%s",status.c_str());}
 void Stream::recoverVideoLoss(){
  PeerVideoRtpStats stats{};peer_connection_get_video_rtp_stats(pc_,&stats);trackRtp(stats);
  if(stats.access_units_dropped!=lastVideoLoss_){lastVideoLoss_=stats.access_units_dropped;media_.requireKeyframe();}
