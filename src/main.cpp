@@ -107,6 +107,7 @@ bool drawQueueAd(ps5::demo::Canvas& c,int x,int y,float radius,void*) noexcept {
 bool publishedStream=false;
 bool publishedInputReady=false;
 bool publishedSession=false;
+opennow::ProviderEntry publishedSessionProvider; // viewMutex: the provider the retained session belongs to, empty without one
 bool publishedStreamFailure=false;
 opennow::RumbleNotice publishedRumble{};
 // Vibration mode set when the pad opens (render thread only), logged at each stream start.
@@ -252,6 +253,9 @@ void previewVideoFrame(Canvas& c) noexcept {
 void submit(int code,Request payload) noexcept {
     pthread_mutex_lock(&viewMutex);
     if(code!=20&&command.load()==20)supersededRegion=pendingRequest.regionRequest;
+    // Sign in must not wait for partner discovery. The worker looks for a command after it publishes
+    // loading, so whichever of the two takes the lock first, the discovery is cancelled or skipped.
+    if(code==1&&publishedProviders.loading&&activeHttp)activeHttp->cancelled.store(true);
     pendingRequest=payload;command.store(code);pthread_mutex_unlock(&viewMutex);
 }
 int takeCommand(Request& payload) noexcept {
@@ -954,6 +958,7 @@ void* worker(void*) {
     cloud.setProvider(login.providerId());
     opennow::ProviderView providers=opennow::defaultProviderView();
     bool providersAttempted=false;
+    opennow::ProviderEntry sessionProvider; // the signed-in provider, kept after its login expires
     const auto publishProviders=[&]{
         pthread_mutex_lock(&viewMutex);
         publishedProviders=providers;
@@ -1099,8 +1104,9 @@ void* worker(void*) {
             refreshHttp.cancelled.store(true);login.stopAsync();refreshHttp.cancelled.store(false);
             if(!*cloud.session().id) {cloud.reset();catalogLoaded=false;}
             streamAttempted=false;streamFailure[0]=0;
-            const char* targetId=*request.providerId?request.providerId:opennow::defaultProviderId;
-            const char* targetName=*request.providerName?request.providerName:opennow::defaultProviderName;
+            const bool retained=*cloud.session().id;
+            const char* targetId=retained?sessionProvider.idpId:*request.providerId?request.providerId:opennow::defaultProviderId;
+            const char* targetName=retained?sessionProvider.name:*request.providerName?request.providerName:opennow::defaultProviderName;
             opennow::View v; v.state=State::requesting;
             std::snprintf(v.providerName,sizeof(v.providerName),"%s",targetName);
             std::snprintf(v.message,sizeof(v.message),"Contacting %s securely...",opennow::isDefaultProvider(targetId)?"NVIDIA":targetName); publish(v);
@@ -1122,6 +1128,8 @@ void* worker(void*) {
         login.tickAsync(now/1000000,opennow::Http::request,&refreshHttp);
         if(command.load()==18)continue;
         if(login.view().state==State::authenticated) {
+            std::snprintf(sessionProvider.idpId,sizeof(sessionProvider.idpId),"%s",login.providerId());
+            std::snprintf(sessionProvider.name,sizeof(sessionProvider.name),"%s",login.providerName());
             if(!regionApplied&&!*cloud.session().id) {
                 cloud.setProvider(login.providerId());
                 cloud.selectRegion(opennow::settingsFile::regionForProvider(store.saved,login.providerId()));
@@ -1469,6 +1477,7 @@ void* worker(void*) {
             std::memcpy(publishedCloud.message,line,sizeof(line));
         }
         publishedSession=*cloud.session().id!=0;
+        publishedSessionProvider=publishedSession?sessionProvider:opennow::ProviderEntry{};
         publishedStreamFailure=*streamFailure!=0;
         if(*streamFailure) {
             if(publishedSession){publishedCloud.state=CloudState::failed;std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%.125s | Session retained. Stop or relaunch to resume",streamFailure);}
@@ -1657,12 +1666,14 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     std::memcpy(stats,publishedStats,sizeof(stats));std::memcpy(levels,publishedLevels,sizeof(levels));
     cancelledRegion=supersededRegion;
     rumbleNotice=publishedRumble;rumbleSession=publishedStreamGeneration;
+    const auto sessionProvider=publishedSessionProvider;
     static ReportState report;static char reportNotice[sizeof(ReportNotice::text)];
     report=publishedReport;std::snprintf(reportNotice,sizeof(reportNotice),"%s",publishedNoticeCount?publishedNotices[0].text:"");
     pthread_mutex_unlock(&viewMutex);
     if(providers.count==0)providers=opennow::defaultProviderView();
     if(selectedProviderIndex>=providers.count)selectedProviderIndex=0;
     providers.selected=selectedProviderIndex;
+    opennow::lockProvider(providers,sessionProvider);
     if(v.state!=State::authenticated||streaming||sessionOwned)regionPending=false;
     if(regionPending&&(network.selectionRequest==regionSequence||cancelledRegion==regionSequence))regionPending=false;
     if(regionPending) {
@@ -1962,7 +1973,6 @@ bool draw(ps5::demo::Canvas& c) noexcept {
         const auto& chosen=opennow::selectedProvider(providers);
         std::snprintf(req.providerId,sizeof(req.providerId),"%s",chosen.idpId);
         std::snprintf(req.providerName,sizeof(req.providerName),"%s",chosen.name);
-        if(providers.loading&&activeHttp)activeHttp->cancelled.store(true);
         submit(1,req);
     }
     if(v.state==State::authenticated&&!streaming&&!sessionOwned&&pressed) {

@@ -1757,7 +1757,7 @@ void signIn(Canvas& c, const Model& m) {
         const float shownW=std::min(labelSpace,textWidth(Face::black,17,providerName));
         fitted(c,Face::black,17,pillX+(pillW-shownW)/2,rowCy,providerName,labelSpace,face);
         eyebrow(c,rowX+24,rowY+24,"Provider",muted,13);
-        const char* hint=canSwitch?"Left / right to switch":prov.loading?"Loading partners\xE2\x80\xA6":*prov.error?"Square to reload partners":"Global (default)";
+        const char* hint=canSwitch?"Left / right to switch":prov.loading?"Loading partners\xE2\x80\xA6":*prov.error?"Square to reload partners":alliance?"Alliance partner":"Global (default)";
         const float subMaxW=std::max(80.0f,pillX-(rowX+24)-16);
         fitted(c,Face::semibold,16,rowX+24,rowY+49,hint,subMaxW,*prov.error&&!canSwitch&&!prov.loading?coral:muted);
         char buttonText[96];

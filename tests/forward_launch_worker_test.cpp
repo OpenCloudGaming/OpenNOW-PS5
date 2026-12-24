@@ -16,7 +16,8 @@ std::string testRoot;
 unsigned scenario=0,lookups=0,catalogs=0,launches=0,networkTests=0,sessionLists=0,deletes=0,subscriptions=0;
 unsigned removalAttempts=0,signOutStage=0,recoveryInfos=0;
 unsigned regionStage=0;
-unsigned launchStage=0,discoveries=0;
+unsigned launchStage=0,discoveries=0,expiryStage=0;
+std::string authorizeBody;
 bool manualRegionChecked=false;
 bool launchRecoveryScenario() {return scenario==11||scenario==12;}
 std::atomic_uint refreshes{0};
@@ -52,7 +53,8 @@ int sceKernelUnlink(const char* path) {
 int sceKernelMkdir(const char* path,unsigned mode) {std::string mapped;return static_cast<int>(native(::mkdir(mapPath(path,mapped),mode)));}
 unsigned long long sceKernelGetProcessTime() {return clockUs;}
 int sceKernelUsleep(unsigned) {
-    if(clockUs<50000000)clockUs+=1000000;
+    // Scenario 14 needs time left for a second sign-in once the first login has expired.
+    if(clockUs<(expiryStage?90000000:50000000))clockUs+=1000000;
     assert(std::chrono::steady_clock::now()<deadline);
     std::this_thread::yield();
     if(scenario==2&&!startedSignIn) {
@@ -127,6 +129,17 @@ int sceKernelUsleep(unsigned) {
         assert(publishedCloud.launchError&&!publishedSession&&launches==1&&!sessionLists&&!deletes);
         launchStage=3;command.store(10);
     }
+    if(scenario==14&&expiryStage==0&&published.state==State::failed) {
+        // The login expired while partner A's seat is held: a sign-in asking for partner B stays on A.
+        assert(launches==1&&publishedSession&&!std::strcmp(publishedSessionProvider.idpId,"partner_A")&&!std::strcmp(publishedSessionProvider.name,"Partner A"));
+        expiryStage=1;Request other;
+        std::snprintf(other.providerId,sizeof(other.providerId),"partner_B");std::snprintf(other.providerName,sizeof(other.providerName),"Partner B");
+        submit(1,other);
+    } else if(scenario==14&&expiryStage==1&&published.state==State::authenticated) {
+        assert(authorizeBody.ends_with("&idp_id=partner_A")&&!std::strcmp(published.providerName,"Partner A"));
+        assert(publishedSession&&!deletes);
+        expiryStage=2;command.store(10);
+    }
     if(scenario>=3&&scenario!=10&&!launchRecoveryScenario()&&catalogs==2)command.store(10);
     return 0;
 }
@@ -145,11 +158,13 @@ bool Http::allowCloudEndpoint(void*,const char* url) noexcept {
     return true;
 }
 Response Http::request(void*,const char* method,const char* url,const char* body,const char* bearer,const char* device) noexcept {
-    if(std::strstr(url,"/device/authorize"))return reply(challenge);
+    if(std::strstr(url,"/device/authorize")){authorizeBody=body;return reply(challenge);}
     if(std::strstr(url,"/token")) {
         if(!seed) {
             ++refreshes;
             if((scenario==1||scenario==3)&&refreshes<=2)return reply("{}",503);
+            if(scenario==14&&refreshes==1)return reply(R"({"access_token":"fixture-access","id_token":"fixture-cloud","refresh_token":"fixture-refresh","expires_in":60})");
+            if(scenario==14&&refreshes<=3)return reply(R"({"error":"invalid_grant"})",400);
         }
         return reply(R"({"access_token":"fixture-access","id_token":"fixture-cloud","refresh_token":"fixture-refresh","expires_in":3600})");
     }
@@ -159,12 +174,13 @@ Response Http::request(void*,const char* method,const char* url,const char* body
         // Partner discovery runs behind a sign-in screen that is already usable; Sign in cancels it.
         assert(!std::strcmp(url,providerDiscoveryUrl)&&published.state==State::idle&&publishedProviders.loading);
         ++discoveries;startedSignIn=escaped=true;
-        activeHttp->cancelled.store(true);submit(1,{});
+        submit(1,{});assert(activeHttp->cancelled);
         return {0,nullptr,0,"Request cancelled"};
     }
     assert(verified);
     if(std::strstr(url,"serviceUrls")) {
         assert(!std::strcmp(method,"GET")&&!body&&!bearer&&!device);
+        if(scenario==14)return reply(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"partner_A","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
         return reply(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
     }
     assert(bearer&&!std::strcmp(bearer,"fixture-cloud")&&device&&std::strlen(device)==36);
@@ -221,6 +237,8 @@ Response Http::request(void*,const char* method,const char* url,const char* body
         if(scenario==9||launchRecoveryScenario())return reply("{}",500);
         return reply(R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-new","status":0}})");
     }
+    if(scenario==14&&!std::strcmp(method,"GET")&&!std::strcmp(url,"https://test.geforcenow.com/v2/session/fixture-new"))
+        return reply(R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"fixture-new","status":0}})");
     assert(!std::strcmp(method,"DELETE")&&std::string(url)==std::string(allocationOrigin())+"v2/session/fixture-new");
     ++deletes;return reply("{}",scenario==7||scenario==8?401:200);
 }
@@ -235,7 +253,8 @@ static void runScenario(unsigned value) {
     opennow::Http http;activeHttp=&http;
     if(scenario!=2&&scenario!=13) {
         opennow::Login login(opennow::Http::request,&http,OPENNOW_ACCOUNT_PATH);
-        login.begin("00000000-0000-4000-8000-000000000000",0);login.tick(5);
+        if(scenario==14)login.begin("00000000-0000-4000-8000-000000000000",0,"partner_A","Partner A");
+        else login.begin("00000000-0000-4000-8000-000000000000",0);login.tick(5);
         assert(login.view().sessionSaved);
     }
     seed=false;
@@ -259,13 +278,14 @@ static void runScenario(unsigned value) {
     if(scenario==10)assert(regionStage==2&&manualRegionChecked&&catalogs==2&&!lookups&&!launches&&!networkTests&&!sessionLists&&!deletes);
     if(scenario==11)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!deletes&&!publishedSession);
     if(scenario==12)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!sessionLists&&!deletes&&!publishedSession);
+    if(scenario==14)assert(expiryStage==2&&launches==1&&deletes==1);
     if(scenario==13)assert(discoveries==1&&catalogs==2&&!publishedProviders.loading&&!*publishedProviders.error&&!activeHttp->cancelled);
     assert(std::filesystem::exists(testRoot+"/account.bin")== (scenario!=7&&scenario!=8));
     assert(!std::filesystem::exists(testRoot+"/session.bin"));
     std::filesystem::remove_all(testRoot);
 }
 int main() {
-    for(unsigned scenario=0;scenario<14;++scenario) {
+    for(unsigned scenario=0;scenario<15;++scenario) {
         const pid_t child=fork();assert(child>=0);
         if(!child){runScenario(scenario);std::exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

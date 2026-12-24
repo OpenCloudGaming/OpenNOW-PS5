@@ -22,7 +22,8 @@ int scePadSetVibration(int,const PS5_PadVibration* value) {testMotors=*value;ret
 int scePadSetVibrationMode(int,int mode) {testVibrationMode=mode;++testVibrationModeCalls;return mode==3?testVibrationModeRc:0;}
 void opennow_classic_note(const char* line) {testNotes.emplace_back(line);}
 unsigned long long testNow=1000000;
-unsigned long long sceKernelGetProcessTime() {testNow+=16000;return testNow;}
+void (*testMidFrame)()=nullptr; // runs while a frame is being drawn, after its copy of the published state
+unsigned long long sceKernelGetProcessTime() {if(testMidFrame)testMidFrame();testNow+=16000;return testNow;}
 }
 opennow::Http::Http() noexcept=default;
 opennow::Http::~Http()=default;
@@ -1181,6 +1182,24 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     publishedProviders.loading=true;
     press(PS5_PAD_BUTTON_CROSS);assert(take()==1&&http.cancelled);
     publishedProviders.loading=false;http.cancelled=false;
+    // A discovery that starts after the frame took its copy of the provider list is cancelled too.
+    testButtons=0;draw(canvas);
+    testMidFrame=[]{publishedProviders.loading=true;};
+    testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);testMidFrame=nullptr;
+    assert(take()==1&&http.cancelled);
+    publishedProviders.loading=false;http.cancelled=false;
+    // The login expired while partner A holds a seat: no switching, and Sign in asks for partner A.
+    publishedSession=true;
+    std::snprintf(publishedSessionProvider.idpId,opennow::providerIdSize,"partner_A");
+    std::snprintf(publishedSessionProvider.name,opennow::providerNameSize,"Partner A");
+    press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_LEFT);press(PS5_PAD_BUTTON_LEFT);
+    assert(selectedProviderIndex==0&&command.load()==0);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take(signInReq)==1&&!std::strcmp(signInReq.providerId,"partner_A")&&!std::strcmp(signInReq.providerName,"Partner A"));
+    // Once the session is gone the list is back.
+    publishedSession=false;publishedSessionProvider={};
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==1);
+    press(PS5_PAD_BUTTON_LEFT);assert(selectedProviderIndex==0&&command.load()==0);
     published.state=State::waiting;
     press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==0&&command.load()==0);
     published.state=State::idle;

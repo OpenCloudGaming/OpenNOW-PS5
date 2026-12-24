@@ -710,6 +710,33 @@ static void subscriptionTests() {
  mesUrl.clear();
  assert(!cloud.fetchSubscription("jwt","device","a&b=c",s)&&!cloud.fetchSubscription("jwt","device","",s)&&!cloud.fetchSubscription("","device","id",s)&&mesUrl.empty());
 }
+static void providerTextTests() {
+ const auto clean=[](const std::string& in){char out[providerNameSize];sanitizeProviderText(out,sizeof(out),in.c_str());return std::string(out);};
+ assert(clean("GFN.AM")=="GFN.AM"&&clean("a\tb\x7f\n")=="ab"&&clean("").empty());
+ // Two, three and four byte characters at every position around the limit (63 bytes and the terminator).
+ for(const std::string ch:{"\xc3\xa9","\xe6\x97\xa5","\xf0\x9f\x8e\xae"})
+  for(std::size_t before=providerNameSize-6;before<providerNameSize;++before) {
+   const std::string ascii(before,'x');
+   const bool fits=before+ch.size()<providerNameSize;
+   assert(clean(ascii+ch)==(fits?ascii+ch:ascii)&&clean(ascii+ch+ch+ch).size()<providerNameSize);
+   assert(clean(ascii+ch+"tail").rfind(fits?ascii+ch:ascii,0)==0);
+  }
+ std::string kana;for(int i=0;i<30;++i)kana+="\xe3\x82\xab";
+ assert(clean(kana)==kana.substr(0,63));
+ // Malformed bytes (stray, cut short, overlong, surrogate, above U+10FFFF) go; what surrounds them stays.
+ for(const char* bad:{"\x80","\xff","\xc3","\xe6\x97","\xf0\x9f\x8e","\xc0\xaf","\xe0\x80\xaf","\xed\xa0\x80","\xf4\x90\x80\x80","\xf5\x80\x80\x80"})
+  assert(clean(std::string("A")+bad+"B")=="AB"&&clean(std::string("A")+bad)=="A");
+}
+static void providerLockTests() {
+ ProviderView view=defaultProviderView();view.count=2;view.selected=1;
+ std::snprintf(view.items[1].idpId,providerIdSize,"partner_B");
+ // No retained session: nothing changes.
+ lockProvider(view,{});assert(view.count==2&&!std::strcmp(selectedProvider(view).idpId,"partner_B"));
+ // A retained session offers its own provider only, whatever was selected or is loading.
+ ProviderEntry retained;std::snprintf(retained.idpId,providerIdSize,"partner_A");std::snprintf(retained.name,providerNameSize,"Partner A");
+ view.loading=true;lockProvider(view,retained);
+ assert(view.count==1&&!view.loading&&!std::strcmp(selectedProvider(view).idpId,"partner_A")&&!std::strcmp(selectedProvider(view).name,"Partner A"));
+}
 static void providerTests() {
  struct ProviderMock {
   std::string serverInfoUrl;
@@ -852,7 +879,7 @@ static void partnerVpcTests() {
   }
 }
 int main(){
- providerTests();digevoFallbackTests();partnerVpcTests();
+ providerTextTests();providerLockTests();providerTests();digevoFallbackTests();partnerVpcTests();
  subscriptionTests();
  regionTests();
  requestParityTests();conflictTests();retainedProfileTests();acceptedProfileTests();recoveryTests();classicRecoveryTests();progressAndCleanupTests();queueAdTests();

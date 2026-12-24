@@ -29,14 +29,31 @@ inline bool isDefaultProvider(const char* id) noexcept {
     return !id || !*id || std::strcmp(id, defaultProviderId) == 0;
 }
 
+// Length of the UTF-8 sequence at p, 0 when it is malformed or cut short by the end of the string.
+inline std::size_t utf8Length(const unsigned char* p) noexcept {
+    const unsigned char lead = *p;
+    if (lead < 0x80) return 1;
+    const std::size_t length = lead >= 0xc2 && lead <= 0xdf ? 2 : (lead & 0xf0) == 0xe0 ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+    for (std::size_t i = 1; i < length; ++i)
+        if ((p[i] & 0xc0) != 0x80) return 0;
+    // Overlong forms, surrogates and values above U+10FFFF.
+    if ((lead == 0xe0 && p[1] < 0xa0) || (lead == 0xed && p[1] > 0x9f) || (lead == 0xf0 && p[1] < 0x90) || (lead == 0xf4 && p[1] > 0x8f))
+        return 0;
+    return length;
+}
+
+// Drops control characters and malformed bytes, and truncates between code points: out is always valid UTF-8.
 inline void sanitizeProviderText(char* out, std::size_t capacity, const char* in) noexcept {
     if (!out || !capacity) return;
     out[0] = 0;
     if (!in) return;
     std::size_t n = 0;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(in); *p && n + 1 < capacity; ++p) {
-        if (*p < 32 || *p == 127) continue;
-        out[n++] = static_cast<char>(*p);
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(in); *p;) {
+        const std::size_t length = utf8Length(p);
+        if (!length || *p < 32 || *p == 127) { ++p; continue; }
+        if (n + length >= capacity) break;
+        std::memcpy(out + n, p, length);
+        n += length; p += length;
     }
     out[n] = 0;
 }
@@ -66,6 +83,16 @@ inline ProviderView defaultProviderView() noexcept {
     view.count = 1;
     view.selected = 0;
     return view;
+}
+
+// While a cloud session is retained, its provider is the only one offered: another account could
+// neither poll nor stop that session. An empty entry (no session) leaves the view as it is.
+inline void lockProvider(ProviderView& view, const ProviderEntry& retained) noexcept {
+    if (!validProviderId(retained.idpId)) return;
+    view = {};
+    view.items[0] = retained;
+    view.count = 1;
+    view.loaded = true;
 }
 
 inline const ProviderEntry& selectedProvider(const ProviderView& view) noexcept {
