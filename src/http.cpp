@@ -4,6 +4,7 @@
 #include "cloud.hpp"
 #include "cloud_endpoint.hpp"
 #include <curl/curl.h>
+#include <netdb.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,12 @@ bool Http::allowCloudEndpoint(void* ptr,const char* url) noexcept {
     for(unsigned i=0;i<self.cloudOriginCount_;++i)if(!std::strcmp(self.cloudOrigins_[i],origin))return true;
     if(self.cloudOriginCount_==64)return false;
     std::memcpy(self.cloudOrigins_[self.cloudOriginCount_++],origin,std::strlen(origin)+1);
+    return true;
+}
+bool Http::resolves(void*,const char* host) noexcept {
+    addrinfo hints{};hints.ai_socktype=SOCK_STREAM;addrinfo* found=nullptr;
+    if(getaddrinfo(host,"443",&hints,&found)!=0)return false;
+    freeaddrinfo(found);
     return true;
 }
 Response Http::request(void* ptr,const char* method,const char* url,const char* body,const char* bearer,const char* device) noexcept {
@@ -102,7 +109,7 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     curl_easy_setopt(easy,CURLOPT_CONNECTTIMEOUT,10L);
     const bool discovery=cloudmatch&&!std::strcmp(method,"GET")&&
         (!std::strncmp(path,"/v2/serverInfo",14)||!std::strcmp(path,"/v2/session"));
-    curl_easy_setopt(easy,CURLOPT_TIMEOUT,!cloud?5L:nettest||!std::strcmp(method,"DELETE")?8L:discovery?3L:20L);
+    curl_easy_setopt(easy,CURLOPT_TIMEOUT,!cloud||!std::strcmp(url,providerDiscoveryUrl)?5L:nettest||!std::strcmp(method,"DELETE")?8L:discovery?3L:20L);
     curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(easy,CURLOPT_WRITEFUNCTION,&Http::write);
     curl_easy_setopt(easy,CURLOPT_WRITEDATA,&self);

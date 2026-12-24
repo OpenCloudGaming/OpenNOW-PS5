@@ -205,6 +205,42 @@ int main() {
         assertRoundtrip(path,saved);
     }
 
+    // A region belongs to the provider that selected it. Legacy v9 belongs to Global.
+    {
+        settingsFile::Saved global{true,{}};
+        std::snprintf(global.region,sizeof(global.region),"EU Central");
+        assert(settingsFile::save(path.c_str(),global)==0&&readRaw(path)==current(global));
+        settingsFile::Saved reloaded;
+        assert(settingsFile::load(path.c_str(),reloaded)==settingsFile::Status::loaded);
+        assert(!std::strcmp(settingsFile::regionForProvider(reloaded,defaultProviderId),"EU Central"));
+        assert(!*settingsFile::regionForProvider(reloaded,"partner_A"));
+        auto partner=global;
+        std::snprintf(partner.partnerRegion,sizeof(partner.partnerRegion),"Caucasus South");
+        std::snprintf(partner.regionProvider,sizeof(partner.regionProvider),"partner_A");
+        auto bytes=current(partner);
+        bytes.resize(440);set32(bytes,4,10);
+        std::fill(bytes.begin()+212,bytes.end(),0);
+        std::memcpy(bytes.data()+212,partner.regionProvider,std::strlen(partner.regionProvider));
+        std::memcpy(bytes.data()+308,partner.partnerRegion,std::strlen(partner.partnerRegion));
+        sign(bytes);
+        assert(settingsFile::save(path.c_str(),partner)==0&&readRaw(path)==bytes);
+        assert(settingsFile::load(path.c_str(),reloaded)==settingsFile::Status::loaded);
+        assert(!std::strcmp(settingsFile::regionForProvider(reloaded,"partner_A"),"Caucasus South"));
+        assert(!std::strcmp(settingsFile::regionForProvider(reloaded,defaultProviderId),"EU Central"));
+        assert(!*settingsFile::regionForProvider(reloaded,"partner_B"));
+        auto corrupt=bytes;
+        corrupt[212]='!';sign(corrupt);assertCorrupt(path,corrupt);
+        for(const auto& [from,to]:{std::pair{212,308},std::pair{308,436}}) {
+            corrupt=bytes;std::fill(corrupt.begin()+from,corrupt.begin()+to,'a');
+            sign(corrupt);assertCorrupt(path,corrupt);
+        }
+        corrupt=bytes;corrupt[308]='/';sign(corrupt);assertCorrupt(path,corrupt);
+        auto invalid=partner;std::snprintf(invalid.partnerRegion,sizeof(invalid.partnerRegion),"../west");
+        assert(settingsFile::save(path.c_str(),invalid)==EINVAL);
+        // With no partner region the record is a plain v9 again.
+        partner.partnerRegion[0]=0;
+        assert(settingsFile::save(path.c_str(),partner)==0&&readRaw(path)==current(global));
+    }
     assertRoundtrip(path,{true,{}});
     for(auto mode:{VideoMode::h264Software,VideoMode::h264Hardware,VideoMode::hevcMain10SdrHardware,VideoMode::hevcMain10HdrHardware})
         for(auto quality:{QualityMode::original,QualityMode::adaptive,QualityMode::clarity})

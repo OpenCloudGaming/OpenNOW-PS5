@@ -3,6 +3,7 @@
 #include "account_file.hpp"
 #include "stream/stream_settings.hpp"
 #include "region.hpp"
+#include "provider.hpp"
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -13,12 +14,20 @@ struct Saved {
     bool hasSettings=false;
     StreamSettings settings{};
     bool artworkCache=true;
-    char region[regionNameSize]{};
+    char region[regionNameSize]{}; // NVIDIA Global
     bool confirmClose=true; // Circle asks before closing OpenNOW
+    char regionProvider[providerIdSize]{}; // Alliance partner that partnerRegion belongs to; empty for none
+    char partnerRegion[regionNameSize]{};
 };
+inline const char* regionForProvider(const Saved& saved,const char* id) noexcept {
+    if(isDefaultProvider(id))return saved.region;
+    return !std::strcmp(saved.regionProvider,id)?saved.partnerRegion:"";
+}
 // Version 9: 216 bytes, close confirmation at 208 (1 = ask), checksum at 212.
 // Version 8 (212 bytes) put the checksum at 208; older records load with the confirmation on.
-using Record=std::array<unsigned char,216>;
+// Version 10: 440 bytes, partner identifier at 212, its region at 308, checksum at 436.
+// Version 9 is still written while no partner region is saved, to preserve downgrade compatibility.
+using Record=std::array<unsigned char,440>;
 inline std::uint32_t read32(const unsigned char* bytes) noexcept {
     return std::uint32_t(bytes[0])|(std::uint32_t(bytes[1])<<8)|
            (std::uint32_t(bytes[2])<<16)|(std::uint32_t(bytes[3])<<24);
@@ -47,7 +56,7 @@ inline Status load(const char* path,Saved& out) noexcept {
     }
     if(accountFile::close(fd)!=0&&!error)error=errno;
     if(error){errno=error;return Status::unreadable;}
-    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212&&offset!=216)||std::memcmp(record.data(),"ONST",4)!=0||
+    if((offset!=16&&offset!=48&&offset!=52&&offset!=72&&offset!=200&&offset!=204&&offset!=208&&offset!=212&&offset!=216&&offset!=440)||std::memcmp(record.data(),"ONST",4)!=0||
        read32(record.data()+offset-4)!=checksum(record.data(),offset-4))
         return Status::corrupt;
     const auto version=read32(record.data()+4);
@@ -61,7 +70,7 @@ inline Status load(const char* path,Saved& out) noexcept {
         out.settings.audio_mode=audio::Mode::stereo;
         return Status::loaded;
     }
-    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)||(version==9&&offset==216)))return Status::corrupt;
+    if(!((version==2&&offset==48)||(version==3&&offset==52)||(version==4&&offset==72)||(version==5&&offset==200)||(version==6&&offset==204)||(version==7&&offset==208)||(version==8&&offset==212)||(version==9&&offset==216)||(version==10&&offset==440)))return Status::corrupt;
     const auto hasSettings=read32(record.data()+8);
     const auto artworkCache=read32(record.data()+12);
     const auto mode=read32(record.data()+32);
@@ -102,21 +111,33 @@ inline Status load(const char* path,Saved& out) noexcept {
     }
     if(version>=9&&read32(record.data()+208)>1)return Status::corrupt;
     if(validateSettings(settings)!=SettingsError::none)return Status::corrupt;
+    const auto* provider=reinterpret_cast<const char*>(record.data()+212);
+    if(version==10&&(!std::memchr(provider,0,providerIdSize)||!validProviderId(provider)||isDefaultProvider(provider)))return Status::corrupt;
     out={hasSettings==1,settings,artworkCache==1};
     if(version>=5) {
         const auto* region=reinterpret_cast<const char*>(record.data()+68);
-        if(!validRegionName(region)){out={};return Status::corrupt;}
+        if(!std::memchr(region,0,regionNameSize)||!validRegionName(region)){out={};return Status::corrupt;}
         std::snprintf(out.region,sizeof(out.region),"%s",region);
+    }
+    if(version==10) {
+        const auto* region=reinterpret_cast<const char*>(record.data()+308);
+        if(!validRegionName(region)){out={};return Status::corrupt;}
+        std::snprintf(out.regionProvider,sizeof(out.regionProvider),"%s",provider);
+        std::snprintf(out.partnerRegion,sizeof(out.partnerRegion),"%s",region);
     }
     out.confirmClose=version<9||read32(record.data()+208)==1;
     return Status::loaded;
 }
 inline int save(const char* path,const Saved& saved) noexcept {
-    if(validateSettings(saved.settings)!=SettingsError::none||!validRegionName(saved.region))return EINVAL;
+    if(validateSettings(saved.settings)!=SettingsError::none||!validRegionName(saved.region)||!validRegionName(saved.partnerRegion)||
+       !std::memchr(saved.regionProvider,0,sizeof(saved.regionProvider))||
+       (*saved.regionProvider&&!validProviderId(saved.regionProvider)))return EINVAL;
     char temporary[1024];
     if(std::snprintf(temporary,sizeof(temporary),"%s.tmp",path)>=static_cast<int>(sizeof(temporary)))return ENAMETOOLONG;
     Record record{'O','N','S','T'};
-    write32(record.data()+4,9);
+    const bool scoped=*saved.regionProvider&&!isDefaultProvider(saved.regionProvider)&&*saved.partnerRegion;
+    const std::size_t recordSize=scoped?440:216;
+    write32(record.data()+4,scoped?10:9);
     write32(record.data()+8,saved.hasSettings?1:0);
     write32(record.data()+12,saved.artworkCache?1:0);
     write32(record.data()+16,static_cast<std::uint32_t>(saved.settings.width));
@@ -137,13 +158,17 @@ inline int save(const char* path,const Saved& saved) noexcept {
     write32(record.data()+200,static_cast<std::uint32_t>(saved.settings.engine));
     write32(record.data()+204,saved.settings.touchpad_select?1:0);
     write32(record.data()+208,saved.confirmClose?1:0);
-    write32(record.data()+212,checksum(record.data(),212));
+    if(scoped) {
+        std::memcpy(record.data()+212,saved.regionProvider,std::strlen(saved.regionProvider));
+        std::memcpy(record.data()+308,saved.partnerRegion,std::strlen(saved.partnerRegion));
+    }
+    write32(record.data()+recordSize-4,checksum(record.data(),recordSize-4));
     const int fd=accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
     if(fd<0)return errno;
     int error=accountFile::permissions(fd,0600)==0?0:errno;
     std::size_t offset=0;
-    while(!error&&offset<record.size()) {
-        const auto n=accountFile::write(fd,record.data()+offset,record.size()-offset);
+    while(!error&&offset<recordSize) {
+        const auto n=accountFile::write(fd,record.data()+offset,recordSize-offset);
         if(n<0&&errno==EINTR)continue;
         if(n<=0)error=n<0?errno:EIO;
         else offset+=static_cast<std::size_t>(n);

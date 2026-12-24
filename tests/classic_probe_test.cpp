@@ -94,6 +94,16 @@ int main() {
         assert(classic::targetFor(hdr,t,why)&&!why&&t.hdr&&t.tenBit&&!t.h264&&t.play);
         hdr.engine=opennow::StreamEngine::classic;
         assert(classic::targetFor(hdr,t,why)&&t.hdr&&t.tenBit);
+        // Alliance partners: Auto never tries classic; an explicit Classic choice (and a classic resume) still does.
+        for(auto partner:{sdr,p1080,opennow::settingsFor(opennow::StreamProfile::native_hdr120)}) {
+            assert(partner.engine==opennow::StreamEngine::automatic);
+            assert(!classic::targetFor(partner,t,why,true)&&why&&!t.play&&!t.stream);
+            assert(classic::targetFor(partner,t,why,false)&&!why&&t.play);
+            partner.engine=opennow::StreamEngine::classic;
+            assert(classic::targetFor(partner,t,why,true)&&!why&&t.play);
+            partner.engine=opennow::StreamEngine::webrtc;
+            assert(!classic::targetFor(partner,t,why,true)&&why);
+        }
         auto soft=opennow::StreamSettings{};
         assert(!classic::targetFor(soft,t,why)&&why);
         sdr.engine=opennow::StreamEngine::webrtc;

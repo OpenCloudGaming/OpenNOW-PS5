@@ -81,8 +81,9 @@ struct Result {
     bool seatHeld() const noexcept {return allocated&&!released;}
 };
 // Production launch: the classic target for the chosen stream settings. False (with a short
-// reason) when the classic engine cannot honour them, so Auto goes straight to WebRTC.
-bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason) noexcept;
+// reason) when the classic engine cannot honour them, so Auto goes straight to WebRTC. Auto also
+// skips classic for Alliance partners: a failed classic attempt costs the seat its queue position.
+bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason,bool alliance=false) noexcept;
 // Text WebSocket carrying NVST RTSP (milestone 2). The PS5 build wires WebSocketClient.
 struct RtspChannel {
     void* context=nullptr;

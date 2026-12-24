@@ -3,6 +3,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include "provider.hpp"
 
 namespace opennow {
 enum class State { idle, requesting, waiting, authenticated, denied, expired, failed, cancelled };
@@ -12,6 +13,7 @@ struct View {
     char url[512]{};
     char qrUrl[1024]{};
     char message[192] = "Press CROSS to sign in with NVIDIA";
+    char providerName[providerNameSize]{};
     unsigned expiresIn = 0;
     bool profileVerified = false;
     bool sessionSaved = false;
@@ -32,7 +34,7 @@ public:
     explicit Login(Request request, void* context, const char* sessionPath = nullptr) noexcept
         : request_(request), context_(context), sessionPath_(sessionPath) {}
     bool restore(char (&deviceId)[37], std::uint64_t now) noexcept;
-    void begin(const char* deviceId, std::uint64_t now) noexcept;
+    void begin(const char* deviceId, std::uint64_t now, const char* providerId = nullptr, const char* providerName = nullptr) noexcept;
     void tick(std::uint64_t now) noexcept;
     void tickAsync(std::uint64_t now, Request refreshRequest, void* refreshContext) noexcept;
     void finishAsync(std::uint64_t now) noexcept;
@@ -41,6 +43,8 @@ public:
     const View& view() const noexcept { return view_; }
     const char* userId() const noexcept { return view_.profileVerified ? session_.subject : ""; }
     const char* cloudToken() const noexcept;
+    const char* providerId() const noexcept { return *session_.providerId ? session_.providerId : defaultProviderId; }
+    const char* providerName() const noexcept { return *session_.providerName ? session_.providerName : defaultProviderName; }
     Login(const Login&) = delete;
     Login& operator=(const Login&) = delete;
     ~Login();
@@ -61,6 +65,15 @@ private:
     void* context_;
     View view_{};
     char deviceCode_[2048]{};
+    struct SessionV1 {
+        char magic[8] = "ONAUTH1";
+        char deviceId[37]{};
+        char accessToken[16384]{};
+        char idToken[16384]{};
+        char refreshToken[16384]{};
+        char clientToken[16384]{};
+        char subject[1024]{};
+    };
     struct Session {
         char magic[8] = "ONAUTH1";
         char deviceId[37]{};
@@ -69,7 +82,12 @@ private:
         char refreshToken[16384]{};
         char clientToken[16384]{};
         char subject[1024]{};
+        char providerId[providerIdSize]{};
+        char providerName[providerNameSize]{};
     } session_;
+    static_assert(sizeof(SessionV1) == 66605);
+    static_assert(offsetof(Session, providerId) == sizeof(SessionV1));
+    static_assert(sizeof(Session) == sizeof(SessionV1) + providerIdSize + providerNameSize);
     const char* sessionPath_ = nullptr;
     std::uint64_t refreshAt_ = 0;
     std::uint64_t accessExpiresAt_ = 0, serviceExpiresAt_ = 0, serviceWallExpiry_ = 0, now_ = 0;

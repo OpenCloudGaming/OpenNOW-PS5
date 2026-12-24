@@ -2,12 +2,15 @@
 #pragma once
 #include <cstdio>
 #include "gfn.hpp"
+#include "provider.hpp"
 #include "region.hpp"
 #include "subscription.hpp"
 #include "stream/stream_settings.hpp"
 struct cJSON;
 namespace opennow {
 using TrustEndpoint=bool(*)(void*,const char*);
+// True when the host name has an address. Null assumes it does.
+using ResolveHost=bool(*)(void*,const char*);
 struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{}; bool owned=false,supportsPersistence=false;
     // Catalog variant features (diagnostics, classic HDR log): how many, and the first key naming
     // HDR with its value (1 on, 0 off, -1 no such key). Not part of the forwarder entry.
@@ -77,7 +80,7 @@ bool parseSubscription(const Response&,Subscription&) noexcept;
 enum class AdAction { start=1, pause=2, resume=3, finish=4, cancel=5 };
 class Cloud {
 public:
-    Cloud(Request r,void* c,TrustEndpoint trust=nullptr):request_(r),context_(c),trust_(trust){}
+    Cloud(Request r,void* c,TrustEndpoint trust=nullptr,ResolveHost resolve=nullptr):request_(r),context_(c),trust_(trust),resolve_(resolve){}
     void load(const char* jwt,const char* device,const char* search="",bool next=false) noexcept;
     void loadPage(CatalogSource source,unsigned page,const char* jwt,const char* device,int direction=1) noexcept;
     void select(int delta) noexcept;
@@ -100,6 +103,9 @@ public:
     bool allocationOrigin(const char* jwt,const char* device,char* out,std::size_t capacity) noexcept;
     const char* allocationError() const noexcept {return allocationError_;}
     void reset() noexcept;
+    void setProvider(const char* idpId) noexcept;
+    const char* providerId() const noexcept {return *providerId_?providerId_:defaultProviderId;}
+    bool fetchProviders(ProviderView& out) noexcept;
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;
     // Times one HTTPS request to each discovered region (bounded to about 12 s in total). Returns the number measured.
@@ -136,10 +142,12 @@ private:
     Request request_;void* context_;
     QueueAd ad_{};
     TrustEndpoint trust_;
+    ResolveHost resolve_;
     CloudView view_{},library_{};Session session_{};
     NetworkView network_{};
     StreamSettings allocationSettings_{};
     char base_[512]{},vpc_[128]{},search_[128]{};
+    char providerId_[providerIdSize]{};
     char allocationBase_[512]{},regionOrigins_[maxRegions][272]{};
     char controlBase_[512]{};
     char allocationError_[192]{};
@@ -154,6 +162,7 @@ private:
     std::uint64_t nextPoll_=0;
 };
 bool trustedCloudUrl(const char*) noexcept;
+bool parseProviders(const Response&,ProviderView&) noexcept;
 bool parseCatalog(const Response&,CloudView&,char*,std::size_t,bool ownedOnly=false) noexcept;
 bool ownedLibraryStatus(const char* status) noexcept;
 bool artworkUrl(const char* url) noexcept;

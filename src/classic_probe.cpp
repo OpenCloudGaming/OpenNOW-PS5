@@ -389,9 +389,10 @@ int seatHdr(const cJSON* session) noexcept {
     if(const auto* v=obj(obj(session,"sessionRequestData"),"sdrHdrMode"))return integer(v)==1?1:0;
     return -1;
 }
-bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason) noexcept {
+bool targetFor(const StreamSettings& settings,ProbeTarget& target,const char*& reason,bool alliance) noexcept {
     reason=nullptr;target={};
     if(settings.engine==StreamEngine::webrtc){reason="WebRTC chosen in settings";return false;}
+    if(alliance&&settings.engine==StreamEngine::automatic){reason="Alliance partner seats use WebRTC in Auto";return false;}
     if(!settings.hardware()){reason="classic streaming needs hardware decoding";return false;}
     // HDR profiles stay on classic (Auto and Classic): HDR is requested, and a seat that stays SDR
     // streams SDR 10-bit rather than falling back to WebRTC.

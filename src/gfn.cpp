@@ -16,7 +16,6 @@
 namespace opennow {
 namespace {
 constexpr const char* clientId = "q61ddeJrVt7O90Nl-P-N7I36yctih4Ml6FyXLrb6j-U";
-constexpr const char* providerId = "PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg";
 struct Json {
     cJSON* value;
     explicit Json(const Response& r) : value(r.body ? cJSON_ParseWithLengthOpts(r.body, r.length + 1, nullptr, true) : nullptr) {}
@@ -199,6 +198,8 @@ void Login::erase() noexcept {
     secureErase(session_.refreshToken, sizeof(session_.refreshToken));
     secureErase(session_.clientToken, sizeof(session_.clientToken));
     secureErase(session_.subject, sizeof(session_.subject));
+    secureErase(session_.providerId, sizeof(session_.providerId));
+    secureErase(session_.providerName, sizeof(session_.providerName));
     refreshAt_ = accessExpiresAt_ = serviceExpiresAt_ = serviceWallExpiry_ = 0;
     serviceJwt_ = false; restoring_ = false;
 }
@@ -213,14 +214,22 @@ void Login::cancel() noexcept {
         "Could not remove saved login. Try signing out again", State::cancelled);
     view_.canSignOut = !removed;
 }
-void Login::begin(const char* deviceId, std::uint64_t now) noexcept {
+void Login::begin(const char* deviceId, std::uint64_t now, const char* providerId, const char* providerName) noexcept {
     stopAsync(); now_ = now;
     erase(); view_ = {}; view_.state = State::requesting;
     if (!copy(session_.deviceId,deviceId)) { fail("Invalid device identity"); return; }
-    char id[256];
+    const char* selectedId = (providerId && *providerId) ? providerId : defaultProviderId;
+    if (!validProviderId(selectedId) || !copy(session_.providerId,selectedId)) { fail("Invalid provider identity"); return; }
+    char cleanName[providerNameSize]{};
+    if (providerName && *providerName) sanitizeProviderText(cleanName,sizeof(cleanName),providerName);
+    if (!*cleanName) copy(cleanName,isDefaultProvider(selectedId) ? defaultProviderName : "Alliance partner");
+    copy(session_.providerName,cleanName);
+    copy(view_.providerName,cleanName);
+    char id[256], encodedProvider[providerIdSize*3];
     if (!encodeForm(deviceId,id,sizeof(id)) || !deviceId[0]) { fail("Invalid device identity"); return; }
+    if (!encodeForm(session_.providerId,encodedProvider,sizeof(encodedProvider))) { fail("Invalid provider identity"); return; }
     char body[1024];
-    std::snprintf(body,sizeof(body),"client_id=%s&scope=openid%%20consent%%20email%%20tk_client%%20age&device_id=%s&display_name=OpenNOW%%20PS5&idp_id=%s",clientId,id,providerId);
+    std::snprintf(body,sizeof(body),"client_id=%s&scope=openid%%20consent%%20email%%20tk_client%%20age&device_id=%s&display_name=OpenNOW%%20PS5&idp_id=%s",clientId,id,encodedProvider);
     auto r = request_(context_,"POST","https://login.nvidia.com/device/authorize",body,nullptr,deviceId);
     if (r.error) { fail(r.error); return; }
     if (r.status != 200) { char msg[128]; std::snprintf(msg,sizeof(msg),"NVIDIA authorization returned HTTP %ld",r.status); fail(msg); return; }
@@ -312,6 +321,7 @@ void Login::authenticated(std::uint64_t now) noexcept {
     secureErase(deviceCode_,sizeof(deviceCode_));
     const bool saved = view_.sessionSaved;
     view_ = {}; view_.profileVerified = true; view_.sessionSaved = saved;
+    copy(view_.providerName,providerName());
     if (!serviceValid(now)) {
         restoring_ = true; view_.state = State::requesting; refreshAt_ = nextPoll_ = now + 30;
         view_.canSignOut = true;
@@ -407,12 +417,15 @@ bool Login::save() noexcept {
     if (!sessionPath_) return false;
     char temporary[1024];
     if (std::snprintf(temporary,sizeof(temporary),"%s.tmp",sessionPath_) >= static_cast<int>(sizeof(temporary))) return false;
+    const bool useLegacy = isDefaultProvider(session_.providerId);
+    std::memcpy(session_.magic,useLegacy ? "ONAUTH1" : "ONAUTH2",8);
+    const std::size_t recordSize = useLegacy ? sizeof(SessionV1) : sizeof(Session);
     const int fd = accountFile::open(temporary,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
     if (fd < 0) return false;
     bool ok = accountFile::permissions(fd,0600) == 0;
     std::size_t offset = 0;
-    while (ok && offset < sizeof(session_)) {
-        const auto n = accountFile::write(fd,reinterpret_cast<const char*>(&session_)+offset,sizeof(session_)-offset);
+    while (ok && offset < recordSize) {
+        const auto n = accountFile::write(fd,reinterpret_cast<const char*>(&session_)+offset,recordSize-offset);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = false; break; }
         offset += static_cast<std::size_t>(n);
@@ -450,13 +463,29 @@ bool Login::restore(char (&deviceId)[37], std::uint64_t now) noexcept {
     }
     char extra; const bool exact = accountFile::read(fd,&extra,1) == 0;
     accountFile::close(fd);
-    bool valid = offset == sizeof(session_) && exact && !std::memcmp(session_.magic,"ONAUTH1",8);
+    const bool isV1 = offset == sizeof(SessionV1) && exact && !std::memcmp(session_.magic,"ONAUTH1",8);
+    const bool isV2 = offset == sizeof(Session) && exact && !std::memcmp(session_.magic,"ONAUTH2",8);
+    bool valid = isV1 || isV2;
     for (const auto& field : {std::pair<const char*,std::size_t>{session_.deviceId,sizeof(session_.deviceId)},
         {session_.accessToken,sizeof(session_.accessToken)}, {session_.idToken,sizeof(session_.idToken)},
         {session_.refreshToken,sizeof(session_.refreshToken)}, {session_.clientToken,sizeof(session_.clientToken)},
         {session_.subject,sizeof(session_.subject)}}) valid = valid && std::memchr(field.first,0,field.second);
+    if (isV2) {
+        valid = valid && std::memchr(session_.providerId,0,sizeof(session_.providerId)) &&
+            std::memchr(session_.providerName,0,sizeof(session_.providerName)) &&
+            validProviderId(session_.providerId);
+    }
     if (!valid || std::strlen(session_.deviceId) != 36 || !*session_.accessToken || !*session_.idToken) {
         erase(); std::memcpy(session_.magic,"ONAUTH1",8); return false;
+    }
+    if (isV1) {
+        copy(session_.providerId,defaultProviderId);
+        copy(session_.providerName,defaultProviderName);
+    } else {
+        char cleanName[providerNameSize]{};
+        sanitizeProviderText(cleanName,sizeof(cleanName),session_.providerName);
+        if (!*cleanName) copy(cleanName,isDefaultProvider(session_.providerId) ? defaultProviderName : "Alliance partner");
+        copy(session_.providerName,cleanName);
     }
     copy(deviceId,session_.deviceId);
     const auto expiry = jwtExpiry(session_.idToken);
@@ -465,6 +494,7 @@ bool Login::restore(char (&deviceId)[37], std::uint64_t now) noexcept {
     serviceExpiresAt_ = serviceJwt_ ? now + (serviceWallExpiry_ > wall ? serviceWallExpiry_-wall : 0) : now + 3600;
     view_ = {}; view_.state = State::requesting; restoring_ = true;
     view_.canSignOut = true;
+    copy(view_.providerName,session_.providerName);
     copy(view_.message,"Restoring saved NVIDIA login...");
     refresh(now);
     return true;

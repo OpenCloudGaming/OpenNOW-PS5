@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <map>
+#include <netdb.h>
 #include <string>
 
 namespace {
@@ -12,13 +13,15 @@ std::map<CURLoption,std::string> strings;
 curl_slist* requestHeaders=nullptr;
 std::map<std::string,std::string> headers;
 unsigned performed=0;
-long bodyLength=-1;
+long bodyLength=-1,timeout=0;
+bool hostKnown=true;
 void reset(){strings.clear();headers.clear();requestHeaders=nullptr;bodyLength=-1;}
 }
 namespace opennow {
 bool trustedCloudUrl(const char* url) noexcept {
     return std::strncmp(url,"https://test.geforcenow.com/",26)==0||
-           std::strncmp(url,"https://games.geforce.com/",25)==0;
+           std::strncmp(url,"https://games.geforce.com/",25)==0||
+           std::strcmp(url,providerDiscoveryUrl)==0;
 }
 void secureErase(void* data,std::size_t size) noexcept {volatile auto* p=static_cast<unsigned char*>(data);while(size--)*p++=0;}
 }
@@ -30,6 +33,7 @@ extern "C" CURLcode curl_easy_setopt(CURL*,CURLoption option,...) {
     va_list args;va_start(args,option);
     if(option==CURLOPT_HTTPHEADER)requestHeaders=va_arg(args,curl_slist*);
     else if(option==CURLOPT_POSTFIELDSIZE)bodyLength=va_arg(args,long);
+    else if(option==CURLOPT_TIMEOUT)timeout=va_arg(args,long);
     else if(option==CURLOPT_URL||option==CURLOPT_USERAGENT||option==CURLOPT_CUSTOMREQUEST||option==CURLOPT_POSTFIELDS) {
         const auto* value=va_arg(args,const char*);strings[option]=value?value:"";
     }
@@ -54,6 +58,12 @@ extern "C" CURLcode curl_easy_getinfo(CURL*,CURLINFO info,...) {
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
+extern "C" int getaddrinfo(const char*,const char*,const addrinfo*,addrinfo** out) {
+    static addrinfo found{};
+    if(!hostKnown)return EAI_NONAME;
+    *out=&found;return 0;
+}
+extern "C" void freeaddrinfo(addrinfo*) noexcept {}
 int main() {
     opennow::Http http;assert(http.ready());
     const char* ua="GFN-PC/30.0 (Windows NT 10.0) BifrostClientSDK/4.9 (38495286)";
@@ -90,6 +100,13 @@ int main() {
     assert(!result.error&&browserIdentity()&&headers.count("Origin"));
     reset();result=opennow::Http::request(&http,"POST","https://login.nvidia.com/token","grant_type=refresh_token",nullptr,nullptr);
     assert(!result.error&&headers["Content-Type"]=="application/x-www-form-urlencoded; charset=UTF-8");
+    // Provider discovery stands between the player and the sign-in list: 5 s, not the 20 s of other cloud calls.
+    reset();result=opennow::Http::request(&http,"GET",opennow::providerDiscoveryUrl,nullptr,nullptr,nullptr);
+    assert(!result.error&&timeout==5);
+    result=opennow::Http::request(&http,"POST","https://games.geforce.com/graphql","{}","synthetic-token","synthetic-device");
+    assert(!result.error&&timeout==20);
+    assert(opennow::Http::resolves(&http,"known.example"));
+    hostKnown=false;assert(!opennow::Http::resolves(&http,"unknown.example"));
     const auto before=performed;
     for(const char* token:{"bad\r\nInjected: value","bad\x7f", "bad\tvalue"}) {
         result=opennow::Http::request(&http,"GET","https://test.geforcenow.com/v2/session",nullptr,token,"synthetic-device");

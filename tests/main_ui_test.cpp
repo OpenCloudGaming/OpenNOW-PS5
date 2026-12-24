@@ -22,10 +22,12 @@ int scePadSetVibration(int,const PS5_PadVibration* value) {testMotors=*value;ret
 int scePadSetVibrationMode(int,int mode) {testVibrationMode=mode;++testVibrationModeCalls;return mode==3?testVibrationModeRc:0;}
 void opennow_classic_note(const char* line) {testNotes.emplace_back(line);}
 unsigned long long testNow=1000000;
-unsigned long long sceKernelGetProcessTime() {testNow+=16000;return testNow;}
+void (*testMidFrame)()=nullptr; // runs while a frame is being drawn, after its copy of the published state
+unsigned long long sceKernelGetProcessTime() {if(testMidFrame)testMidFrame();testNow+=16000;return testNow;}
 }
 opennow::Http::Http() noexcept=default;
 opennow::Http::~Http()=default;
+bool opennow::Http::resolves(void*,const char*) noexcept {return true;}
 namespace { bool testHardware=false; }
 namespace opennow::gpu {
 bool settingsAvailable(const StreamSettings& settings) noexcept {
@@ -171,6 +173,16 @@ void storeChecks() {
     assert(opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded&&!file.hasSettings&&!file.artworkCache);
     assert(!std::strcmp(file.region,"EU-WEST"));
     assert(store.region(broken,"EU-CENTRAL")!=0&&!std::strcmp(store.saved.region,"EU-WEST"));
+    {   // A partner's region never replaces the NVIDIA Global one, in either direction.
+        const auto region=[&](const char* id){return std::string(opennow::settingsFile::regionForProvider(file,id));};
+        const auto saved=[&]{return opennow::settingsFile::load(path,file)==opennow::settingsFile::Status::loaded;};
+        assert(store.region(path,"Caucasus South","partner_A")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-WEST"&&region("partner_A")=="Caucasus South"&&region("partner_B").empty());
+        assert(store.region(path,"EU-CENTRAL")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-CENTRAL"&&region("partner_A")=="Caucasus South");
+        assert(store.region(path,"","partner_A")==0&&saved());
+        assert(region(opennow::defaultProviderId)=="EU-CENTRAL"&&region("partner_A").empty());
+    }
     writeV1(path,StreamProfile::smooth);
     store.load(path,quality,true,available);
     assert(store.info.saved&&!store.info.savedUnavailable&&store.defaults==smooth&&store.artworkSaved);
@@ -441,6 +453,11 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(current()==Screen::launchFailed&&publishedCloud.launchError&&publishedCloud.state==CloudState::catalog);
         assert(!std::strcmp(publishedCloud.current.title,publishedLibrary.games[7].title)&&std::strstr(publishedCloud.message,"Not qualified"));
         testButtons=0;draw(canvas);
+        // The report names the provider the player is signed in with.
+        std::snprintf(published.providerName,sizeof(published.providerName),"GFN.AM");
+        press(PS5_PAD_BUTTON_TRIANGLE);
+        assert(reportJob.task==ReportTask::send&&!std::strcmp(reportJob.provider,"GFN.AM"));
+        published.providerName[0]=0;
         press(PS5_PAD_BUTTON_CIRCLE);assert(take()==19);
         publishedCloud=before;
     }
@@ -1148,6 +1165,53 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==10&&http.cancelled);
     http.cancelled=false;publishedSession=false;
+    // Sign-in provider selector: default NVIDIA, cycle Left/Right, submit partner metadata, reload when alone.
+    publishedProviders=opennow::defaultProviderView();
+    publishedProviders.loaded=true;publishedProviders.count=2;
+    std::snprintf(publishedProviders.items[1].idpId,opennow::providerIdSize,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs");
+    std::snprintf(publishedProviders.items[1].code,opennow::providerCodeSize,"GCS");
+    std::snprintf(publishedProviders.items[1].name,opennow::providerNameSize,"GFN.AM");
+    selectedProviderIndex=0;
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==1&&command.load()==0);
+    Request signInReq;
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take(signInReq)==1&&!std::strcmp(signInReq.providerId,"z6t8yLbASocZyaERyRoWvr4cm3P2lN7qZgqNqmPpJOs")&&!std::strcmp(signInReq.providerName,"GFN.AM"));
+    press(PS5_PAD_BUTTON_LEFT);assert(selectedProviderIndex==0&&command.load()==0);
+    // Sign in never waits for partner discovery: it cancels a running one, and nothing else.
+    assert(!http.cancelled);
+    publishedProviders.loading=true;
+    press(PS5_PAD_BUTTON_CROSS);assert(take()==1&&http.cancelled);
+    publishedProviders.loading=false;http.cancelled=false;
+    // A discovery that starts after the frame took its copy of the provider list is cancelled too.
+    testButtons=0;draw(canvas);
+    testMidFrame=[]{publishedProviders.loading=true;};
+    testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);testMidFrame=nullptr;
+    assert(take()==1&&http.cancelled);
+    publishedProviders.loading=false;http.cancelled=false;
+    // The login expired while partner A holds a seat: no switching, and Sign in asks for partner A.
+    publishedSession=true;
+    std::snprintf(publishedSessionProvider.idpId,opennow::providerIdSize,"partner_A");
+    std::snprintf(publishedSessionProvider.name,opennow::providerNameSize,"Partner A");
+    press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_LEFT);press(PS5_PAD_BUTTON_LEFT);
+    assert(selectedProviderIndex==0&&command.load()==0);
+    press(PS5_PAD_BUTTON_CROSS);
+    assert(take(signInReq)==1&&!std::strcmp(signInReq.providerId,"partner_A")&&!std::strcmp(signInReq.providerName,"Partner A"));
+    // Once the session is gone the list is back.
+    publishedSession=false;publishedSessionProvider={};
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==1);
+    press(PS5_PAD_BUTTON_LEFT);assert(selectedProviderIndex==0&&command.load()==0);
+    published.state=State::waiting;
+    press(PS5_PAD_BUTTON_RIGHT);assert(selectedProviderIndex==0&&command.load()==0);
+    published.state=State::idle;
+    publishedProviders=opennow::defaultProviderView();selectedProviderIndex=0;
+    std::snprintf(publishedProviders.error,sizeof(publishedProviders.error),"offline");
+    press(PS5_PAD_BUTTON_SQUARE);assert(take()==22);
+    publishedProviders=opennow::defaultProviderView();
+    // Render Account pane with an Alliance Partner badge.
+    published.state=State::authenticated;std::snprintf(published.providerName,sizeof(published.providerName),"GFN.AM");
+    section=Section::settings;settingsPane=SettingsPane::account;settingsContent=true;testButtons=0;draw(canvas);
+    published.providerName[0]=0;section=Section::library;settingsContent=false;
+    published.state=State::failed;
     press(PS5_PAD_BUTTON_CROSS);
     assert(take()==1);
     published.state=State::waiting;

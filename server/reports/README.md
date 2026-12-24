@@ -10,6 +10,7 @@ Players need no account, GitHub or other.
 ## What a report holds
 
 - OpenNOW version, console firmware, GeForce NOW plan (FREE, PERFORMANCE, ULTIMATE)
+- the sign-in provider (NVIDIA or the Alliance partner's name)
 - what failed (`launch_failed`, `stream_ended`, `cleanup_failed`) and the message on screen
 - the stream settings of that launch (engine, resolution, frame rate, codec, HDR, bitrate, audio)
 - the newest part of `media.log` (48 KiB), `classic-stream.log` (160 KiB) and `network.log` (16 KiB)

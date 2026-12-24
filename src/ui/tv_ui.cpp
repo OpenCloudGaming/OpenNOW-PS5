@@ -1246,13 +1246,27 @@ void accountPane(Canvas& c, const Model& m) {
     const float bw=textWidth(Face::mono,13,tier,0.08f)+20;
     c.roundRect(tx+nw+12,cy-36,bw,24,10,m.login.sessionSaved?violet:yellow,41);
     label(c,Face::mono,13,tx+nw+22,cy-24,tier,m.login.sessionSaved?violet:yellow,0.08f);
+    float nextBadgeX=tx+nw+12+bw+8;
     if(plan.loaded&&plan.tier[0]) {
         const Color ink=tierColor(plan.tier);
-        const float pw=textWidth(Face::mono,13,plan.tier,0.08f)+20, px=tx+nw+12+bw+8;
+        const float pw=textWidth(Face::mono,13,plan.tier,0.08f)+20, px=nextBadgeX;
         c.roundRect(px,cy-36,pw,24,10,ink,41);
         label(c,Face::mono,13,px+10,cy-24,plan.tier,ink,0.08f);
+        nextBadgeX=px+pw+8;
     }
-    label(c,Face::bold,17,tx,cy+6,"Signed in to GeForce NOW on this PS5",muted);
+    const bool alliance=*m.login.providerName&&std::strcmp(m.login.providerName,defaultProviderName)!=0;
+    if(alliance) {
+        const float maxW=std::max(0.0f,(rowsX+rowsW-22)-nextBadgeX);
+        if(maxW>48) {
+            const float pw=std::min(maxW,textWidth(Face::mono,13,m.login.providerName,0.08f)+20);
+            c.roundRect(nextBadgeX,cy-36,pw,24,10,accent,41);
+            fitted(c,Face::mono,13,nextBadgeX+10,cy-24,m.login.providerName,std::max(1.0f,pw-20),accent,0.08f);
+        }
+    }
+    char sub[128];
+    if(alliance)std::snprintf(sub,sizeof(sub),"Signed in via %s on this PS5",m.login.providerName);
+    else std::snprintf(sub,sizeof(sub),"Signed in to GeForce NOW on this PS5");
+    label(c,Face::bold,17,tx,cy+6,sub,muted);
     label(c,Face::semibold,14,tx,cy+30,m.login.sessionSaved?"Login saved on this PS5 and restored when OpenNOW starts.":"Signed in for now \xC2\xB7 the login couldn\xE2\x80\x99t be saved on this PS5.",m.login.sessionSaved?muted:yellow);
     y+=cardH+4;
     y=planRows(c,m,y);
@@ -1682,11 +1696,24 @@ void signIn(Canvas& c, const Model& m) {
     const auto& v=m.login;
     const bool waiting=v.state==State::waiting, requesting=v.state==State::requesting;
     const bool failed=v.state==State::failed||v.state==State::denied||v.state==State::expired;
+    const ProviderView fallbackProviders=defaultProviderView();
+    const ProviderView& prov=m.providers?*m.providers:fallbackProviders;
+    const ProviderEntry& active=selectedProvider(prov);
+    const char* providerName=((waiting||requesting)&&*v.providerName)?v.providerName:active.name;
+    const bool alliance=std::strcmp(providerName,defaultProviderName)!=0;
     screenBase(c,shell);
     pageLayer(c,m);
-    const char* tag=waiting?"Sign in with NVIDIA":!failed?"Sign in":v.state==State::expired?"Code expired":v.state==State::denied?"Sign-in declined":"Sign-in problem";
+    char tagBuf[96];
+    const char* tag=tagBuf;
+    if(waiting)std::snprintf(tagBuf,sizeof(tagBuf),"Sign in with %s",providerName);
+    else if(!failed)tag="Sign in";
+    else if(v.state==State::expired)tag="Code expired";
+    else if(v.state==State::denied)tag="Sign-in declined";
+    else tag="Sign-in problem";
     eyebrow(c,120,217,tag,failed?coral:accent,16);
-    const char* head=waiting?"Scan the code with your phone":requesting?"Contacting NVIDIA\xE2\x80\xA6":failed?"Sign-in didn\xE2\x80\x99t finish":"Bring your games to the big screen.";
+    char headBuf[96];
+    const char* head=waiting?"Scan the code with your phone":failed?"Sign-in didn\xE2\x80\x99t finish":"Bring your games to the big screen.";
+    if(requesting){std::snprintf(headBuf,sizeof(headBuf),"Contacting %s\xE2\x80\xA6",alliance?providerName:"NVIDIA");head=headBuf;}
     const unsigned lines=drawWrapped(c,Face::black,64,120,250,90,head,880,2,face);
     float y=250+lines*90.0f+20;
     char text[640];
@@ -1695,7 +1722,7 @@ void signIn(Canvas& c, const Model& m) {
         if(url.rfind("https://",0)==0)url.remove_prefix(8);
         std::snprintf(text,sizeof(text),"Or visit %.*s on any device and enter this code. Your login stays saved on this PS5.",static_cast<int>(url.size()),url.data());
     } else if(requesting||failed||(v.state==State::cancelled&&*v.message))std::snprintf(text,sizeof(text),"%s",v.message);
-    else std::snprintf(text,sizeof(text),"OpenNOW connects to your GeForce NOW account without storing your NVIDIA password. Sign in from your phone, then come straight back to the controller.");
+    else std::snprintf(text,sizeof(text),"OpenNOW connects to your GeForce NOW account without storing your password. Sign in from your phone, then come straight back to the controller.");
     y+=drawWrapped(c,Face::semibold,22,120,y,37,text,800,3,failed?coral:muted)*37.0f;
     if(waiting) {
         string_view code(v.code);
@@ -1711,14 +1738,40 @@ void signIn(Canvas& c, const Model& m) {
             x+=cell+10;
         }
     } else {
-        const Button start{Glyph::cross,failed?"Try again":"Sign in with NVIDIA",true};
-        actionButton(c,start,120,668,72,640,22,34,!requesting);
-        if(!requesting)focusRing(c,m,0,120,668,640,72,26);
+        const bool canSwitch=!requesting&&prov.count>1;
+        const float rowX=120,rowY=580,rowW=640,rowH=72,rowCy=rowY+rowH/2;
+        c.roundRect(rowX,rowY,rowW,rowH,22,face,14);
+        c.roundRectStroke(rowX,rowY,rowW,rowH,22,1,face,seamAlpha);
+        const float pillRight=rowX+rowW-20;
+        const float pillW=canSwitch?std::min(300.0f,std::max(180.0f,textWidth(Face::black,17,providerName)+92)):
+            std::min(280.0f,std::max(120.0f,textWidth(Face::black,17,providerName)+40));
+        const float pillX=pillRight-pillW;
+        const float pillH=44,pillY=rowCy-pillH/2;
+        c.roundRect(pillX,pillY,pillW,pillH,22,face,24);
+        c.roundRectStroke(pillX,pillY,pillW,pillH,22,1,face,canSwitch?84:46);
+        if(canSwitch) {
+            chevron(c,pillX+20,rowCy,-1,face);
+            chevron(c,pillRight-20,rowCy,1,face);
+        }
+        const float labelSpace=canSwitch?pillW-72:pillW-32;
+        const float shownW=std::min(labelSpace,textWidth(Face::black,17,providerName));
+        fitted(c,Face::black,17,pillX+(pillW-shownW)/2,rowCy,providerName,labelSpace,face);
+        eyebrow(c,rowX+24,rowY+24,"Provider",muted,13);
+        const char* hint=canSwitch?"Left / right to switch":prov.loading?"Loading partners\xE2\x80\xA6":*prov.error?"Square to reload partners":alliance?"Alliance partner":"Global (default)";
+        const float subMaxW=std::max(80.0f,pillX-(rowX+24)-16);
+        fitted(c,Face::semibold,16,rowX+24,rowY+49,hint,subMaxW,*prov.error&&!canSwitch&&!prov.loading?coral:muted);
+        char buttonText[96];
+        if(failed)std::snprintf(buttonText,sizeof(buttonText),"Try again");
+        else if(alliance)std::snprintf(buttonText,sizeof(buttonText),"Sign in with %s",providerName);
+        else std::snprintf(buttonText,sizeof(buttonText),"Sign in with NVIDIA");
+        const Button start{Glyph::cross,buttonText,true};
+        actionButton(c,start,120,674,72,640,22,34,!requesting);
+        if(!requesting)focusRing(c,m,0,120,674,640,72,26);
     }
     char status[96];
     Color tone=muted;
     if(waiting){std::snprintf(status,sizeof(status),"Waiting for approval \xC2\xB7 code expires in %u:%02u",v.expiresIn/60,v.expiresIn%60);tone=mint;}
-    else if(requesting){std::snprintf(status,sizeof(status),"Talking to NVIDIA\xE2\x80\xA6");tone=accent;}
+    else if(requesting){std::snprintf(status,sizeof(status),"Talking to %s\xE2\x80\xA6",alliance?providerName:"NVIDIA");tone=accent;}
     else std::snprintf(status,sizeof(status),"Unofficial client \xC2\xB7 not affiliated with NVIDIA or Sony");
     dot(c,125,859,tone);
     label(c,Face::semibold,18,142,859,status,muted);
@@ -1736,10 +1789,13 @@ void signIn(Canvas& c, const Model& m) {
         labelCenter(c,Face::black,19,1520,558,requesting?"Getting a code\xE2\x80\xA6":"Ready when you are",faceText);
     }
     labelCenter(c,Face::black,22,1520,708,"Scan with your phone",face);
-    labelCenter(c,Face::semibold,16,1520,754,waiting?"Opens NVIDIA sign-in with this code filled in":"A QR code appears after sign-in starts",muted);
+    labelCenter(c,Face::semibold,16,1520,754,waiting?"Opens sign-in with this code filled in":"A QR code appears after sign-in starts",muted);
     const Hint left[]={v.canSignOut?Hint{Glyph::circle,"Sign out"}:closeAppHint};
-    const Hint right[]={{Glyph::cross,failed?"Try again":"Sign in"}};
-    chrome(c,m,"Welcome to OpenNOW",false,left,1,right,waiting||requesting?0:1);
+    Hint right[3]{};unsigned rc=0;
+    if(prov.count>1)right[rc++]={Glyph::dpad,"Provider"};
+    else if(*prov.error)right[rc++]={Glyph::square,"Reload"};
+    right[rc++]={Glyph::cross,failed?"Try again":"Sign in"};
+    chrome(c,m,"Welcome to OpenNOW",false,left,1,right,waiting||requesting?0:rc);
 }
 
 void searchScreen(Canvas& c, const Model& m) {

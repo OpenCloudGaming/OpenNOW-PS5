@@ -68,6 +68,12 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(list(json.loads(row[1])), ["classic"])
         self.assertNotEqual(row[2], SECRET)
 
+    def test_provider(self):
+        for value, stored in (({"provider": "GFN.AM"}, "GFN.AM"), ({}, "")):
+            code = json.loads(self.post(body(**value))[1])["code"]
+            self.assertEqual(app.db().execute("SELECT provider FROM reports WHERE code=?", (code,)).fetchone()[0], stored)
+            self.assertIn(f"<td>Provider</td><td>{stored}</td>".encode(), self.admin.request("GET", f"/r/{code}")[1])
+
     def test_rejects_bad_bodies(self):
         self.assertEqual(self.post(body(secret="short"))[0], 400)
         self.assertEqual(self.post(body(app=""))[0], 400)
