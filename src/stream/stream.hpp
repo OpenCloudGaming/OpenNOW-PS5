@@ -31,6 +31,8 @@ public:
  void stop();
  bool active() const {return pc_||ws_||runtimeReady_;}
  bool failed() const {return failed_;}
+ // The offer was answered. Kept after a failure, until stop(): a stream that fails without it never started.
+ bool answered() const {return answerSent_;}
  bool inputReady() const {return inputReady_&&pc_;}
  const char* status() const {return status_;}
  const SessionTimer& sessionTimer() const {return sessionTimer_;}

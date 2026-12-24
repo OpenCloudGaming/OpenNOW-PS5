@@ -263,7 +263,7 @@ void peerRemovedRecovery() {
             ++attempts;
             if (connects) incoming = peerRemoved;
         }
-        assert(attempts == 2 && !stream.active() && !std::strcmp(stream.status(), "Signaling: peerRemoved"));
+        assert(attempts == 2 && !stream.active() && !stream.answered() && !std::strcmp(stream.status(), "Signaling: peerRemoved"));
         clean();
         socketStarts = true;
         incoming.clear();
@@ -346,12 +346,16 @@ void closeDiagnostics() {
     processTime = 4500000;
     nextState = PEER_CONNECTION_CLOSED;
     stream.tick(4500000);
-    assert(stream.failed() && !std::strcmp(stream.status(), "WebRTC: closed"));
+    // The answer outlives the failure, so the worker can tell a drop from a stream that never started.
+    assert(stream.failed() && !stream.active() && stream.answered() && !std::strcmp(stream.status(), "WebRTC: closed"));
     assert(noted("WEBRTC state=closed t=3500ms signalingLost=1500ms lastControl=0x0104 lastRtp=2500ms"));
     for (const auto& note : diagnostics)
         for (const char* secret : {"203.0.113.10", "198.51.100.55", "192.168.1.2", "session-test", "signaling.example", "test-password", "AA:BB:CC"})
             assert(note.find(secret) == std::string::npos);
     clean();
+    auto invalid = launch;
+    invalid.settings.fps = 240;
+    assert(!stream.start(invalid, "test") && stream.failed() && !stream.answered());
     // The data channels close first: that stays the reason, and the summary is still written, once per stream.
     for (int run = 0; run < 2; ++run) {
         assert(stream.start(launch, "test"));
@@ -475,7 +479,7 @@ int main() {
     assert(!stream.active());
     assert(stream.failed());
     clean();
-    assert(std::strstr(stream.status(), "mock socket loss"));
+    assert(!stream.answered() && std::strstr(stream.status(), "mock socket loss"));
     stream.tick(2000000);
     assert(stream.failed());
 
@@ -518,7 +522,7 @@ int main() {
     assert(stream.start(launch, "test"));
     stream.tick(1000000);
     stream.tick(46000001);
-    assert(std::strstr(stream.status(), "Video timeout"));
+    assert(!stream.answered() && std::strstr(stream.status(), "Video timeout"));
     assert(stream.failed());
     clean();
 

@@ -136,6 +136,9 @@ class ReportTests(unittest.TestCase):
                  "[ip]:443: x addr:[ip]:49005: [ip]:49005: x"),
                 ("candidate:2001:db8:1:2:3:4:5:6 candidate:2001:db8:1:2:3:4:5:6:443: x",
                  "candidate:[ip] candidate:[ip]:443: x"),
+                ("addr2:2001:db8:1:2:3:4:5:6 addr2:2001:db8:1:2:3:4:5:6:443: x", "addr2:[ip] addr2:[ip]:443: x"),
+                ("fdab:cdef:1:2:3:4:5:6:443 a\\n2001:db8:1:2:3:4:5:6:443", "[ip]:443 a\\n[ip]:443"),
+                ("2001:db8::1\u00e9", "[ip]\u00e9"),
                 ("route 2001:db8:: via fe80::: ok", "route [ip] via [ip]: ok"),
                 # IPv4 written with hyphens in a host name.
                 ("1-2-3-4.something 80-84-170-155.cloudmatchbeta.nvidiagrid.net:443",

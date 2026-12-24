@@ -67,6 +67,7 @@ HEX = re.compile(r"[0-9a-fA-F]+")
 # IP addresses are cut too, public or private: IPv6 (bracketed or not), dotted IPv4, and IPv4 written
 # with hyphens in a host name. src/report.cpp applies the same rules on the console.
 IPV6_RUN = re.compile(r"(\[?)([0-9A-Fa-f:.]+)(\]?)")
+LABEL_END = re.compile(r"(?<!\\)[A-Za-z0-9_\-]\Z")
 DOTTED_RUN = re.compile(r"[A-Za-z0-9.]+")
 HYPHENATED_RUN = re.compile(r"[A-Za-z0-9\-]+")
 # 0 to 255, plain or padded to three digits ("009").
@@ -122,11 +123,14 @@ def _ipv6(match: re.Match) -> str:
     if address.endswith(":") and not address.endswith("::"):  # punctuation: "2001:db8::1:49005: refused"
         address = address[:-1]
     first, last = address.find(":"), address.rfind(":")
-    if first == last or (not closing and match.string[match.end():match.end() + 1].isalnum()):
+    after = "" if closing else match.string[match.end():match.end() + 1]
+    if first == last or (after.isascii() and after.isalnum()):
         return match.group(0)
-    # With nine groups either end could go: the first when it is only letters (a label), else the last (a port).
+    # With nine groups either end could go: the first when it ends a label (the run starts inside a word, but
+    # not after an escaped "\\n"), else the last (a port).
+    before = match.string[max(0, match.start(2) - 2):match.start(2)]
     unlabelled, portless = (first + 1, len(address)), (0, last)
-    ends = (unlabelled, portless) if not re.search("[0-9]", address[:first]) else (portless, unlabelled)
+    ends = (unlabelled, portless) if LABEL_END.search(before) else (portless, unlabelled)
     for start, end in ((0, len(address)), *ends, (first + 1, last)):
         if _is_ipv6(address[start:end]):
             if opening and closing and end - start == len(run):

@@ -1442,7 +1442,7 @@ void* worker(void*) {
                 pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);
                 streamAttempted=true;startFailed=true;
                 if(!acceptSettings(launchSettings))std::snprintf(streamFailure,sizeof(streamFailure),"The accepted session profile is not qualified for this PS5");
-                else {++streamGeneration;inputQueue.clear();startFailed=!stream.start(cloud.session(),id);}
+                else {++streamGeneration;inputQueue.clear();stream.start(cloud.session(),id);}
             }
 #endif
         }
@@ -1453,6 +1453,7 @@ void* worker(void*) {
         }
         if(stream.failed()) {
             std::snprintf(streamFailure,sizeof(streamFailure),"%s",stream.status());
+            startFailed=!stream.answered();
             const auto termination=stream.serverTermination();
             stream.stop();
             if(termination.present&&termination.resumable==false) {
