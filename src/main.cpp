@@ -1548,7 +1548,8 @@ void* worker(void*) {
             }
             providers.loading=false;publishProviders();
         }
-        const bool langIdle=onSignInIdle||(loginState==State::authenticated&&!*cloud.session().id&&!publishedStream);
+        // Only once signed in: Settings is not reachable before, and Sign in must not wait for this request.
+        const bool langIdle=loginState==State::authenticated&&!*cloud.session().id&&!publishedStream;
         if((action==24||(!languagesAttempted&&!forwardLaunchMode.load()))&&langIdle) {
             gameLanguages.loading=true;publishLanguages();
             if(!command.load()) {

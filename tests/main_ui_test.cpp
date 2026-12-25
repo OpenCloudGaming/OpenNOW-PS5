@@ -511,6 +511,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         assert(draft.mouse_sensitivity==10);
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::persistGameSettings));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::inGameLanguage));
+        assert(opennow::ui::textWidth(opennow::ui::Face::semibold,16,opennow::ui::gameLanguageHint)<=opennow::ui::gameLanguageTextWidth);
         {
             publishedLanguages={};
             publishedLanguages.loaded=true;
@@ -530,7 +531,12 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
             press(PS5_PAD_BUTTON_RIGHT);assert(!*draft.game_language);
             assert(!(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::gameLanguageBit));
             press(PS5_PAD_BUTTON_CROSS);assert(take()==24);
+            // Without the list only en_US and the saved code are offered: a jump of 10 lands back on the saved code.
             publishedLanguages={};
+            opennow::setGameLanguage(draft.game_language,"ru_RU");
+            press(PS5_PAD_BUTTON_R1);assert(!std::strcmp(draft.game_language,"ru_RU"));
+            press(PS5_PAD_BUTTON_L1);assert(!std::strcmp(draft.game_language,"ru_RU"));
+            press(PS5_PAD_BUTTON_LEFT);assert(!*draft.game_language);
         }
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::swapCrossCircle));
         press(PS5_PAD_BUTTON_DOWN);assert(settingsRow==static_cast<unsigned>(ControllerRow::touchpadSelect));

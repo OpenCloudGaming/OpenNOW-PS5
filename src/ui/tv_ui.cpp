@@ -1412,10 +1412,10 @@ void controllerPane(Canvas& c, const Model& m) {
     const bool langFailed=!langs.loaded&&!langs.loading&&*langs.error;
     const char* langDesc=langs.loading?"Loading supported languages from GeForce NOW\xE2\x80\xA6 Applies to new sessions.":
         langFailed?"Couldn\xE2\x80\x99t load language list \xC2\xB7 press Cross to retry. Applies to new sessions.":
-        "Requested when the game supports it; some games require an in-game change. Applies to new sessions.";
+        gameLanguageHint;
     const bool langDirty=std::strcmp(effectiveGameLanguage(draft.game_language),effectiveGameLanguage(saved.game_language))!=0;
     rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==langRow);
-    rowText(c,rowsX,y,h,"Game language",langDesc,langFailed?yellow:muted,langDirty,face,760);
+    rowText(c,rowsX,y,h,"Game language",langDesc,langFailed?yellow:muted,langDirty,face,gameLanguageTextWidth);
     valuePill(c,rx,y+h/2,langLabel,false);
     y+=h+4;
     const unsigned swapRow=static_cast<unsigned>(ControllerRow::swapCrossCircle);

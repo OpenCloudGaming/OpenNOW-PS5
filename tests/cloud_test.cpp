@@ -1313,7 +1313,11 @@ int main(){
    assert(validGameLanguage(valid));
   for(const char* invalid:{"","auto","AUTO","system","SYSTEM","en US","en\nUS","en__US","en/US","1en","en_","_en"})
    assert(!validGameLanguage(invalid));
-  assert(!validGameLanguage(std::string(65,'a').c_str()));
+  // 63 bytes fit char[64]; a valid 64-byte code would be stored and sent truncated.
+  const std::string longest="aaaaaaa_bbbbbbb_ccccccc_ddddddd_eeeeeee_fffffff_ggggggg_hhhhhhh";
+  char stored[gameLanguageSize];setGameLanguage(stored,longest.c_str());
+  assert(longest.size()==63&&validGameLanguage(longest.c_str())&&longest==stored);
+  assert(!validGameLanguage(("a"+longest).c_str()));
   struct LangMock {
    std::string url,body;bool sawAuth=false,sawDevice=false;long status=200;
    const char* reply=R"({"data":{"overallGfnSupportedLanguages":[{"language":"en_US"},{"language":"ru_RU"},{"language":"zh_TW"},{"language":"en_US"}]}})";

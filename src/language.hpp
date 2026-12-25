@@ -2,7 +2,6 @@
 // Game language preferences matching desktop OpenCloudGaming/OpenNOW (native/opennow-core/src/language.rs
 // and catalog.rs overallGfnSupportedLanguages).
 #pragma once
-#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -31,15 +30,15 @@ inline bool asciiEqualsIgnoreCase(const char* a,const char* b) noexcept {
 }
 }
 
-// Exact port of desktop OpenNOW valid_game_language:
-// - at most 64 bytes, never "auto" or "system" (case-insensitive)
+// Port of desktop OpenNOW valid_game_language:
+// - at most 63 bytes (desktop allows 64; the last byte here is the terminator), never "auto" or "system" (case-insensitive)
 // - '_' or '-' separated subtags
 // - first subtag: 2..8 ASCII letters
 // - subsequent subtags: 1..8 ASCII alphanumerics
 inline bool validGameLanguage(const char* value) noexcept {
     if(!value)return false;
-    const std::size_t len=strnlen(value,gameLanguageSize+1);
-    if(!len||len>gameLanguageSize)return false;
+    const std::size_t len=strnlen(value,gameLanguageSize);
+    if(!len||len>=gameLanguageSize)return false;
     if(detail::asciiEqualsIgnoreCase(value,"auto")||detail::asciiEqualsIgnoreCase(value,"system"))return false;
     std::size_t partIndex=0,partLen=0;
     for(std::size_t i=0;i<=len;++i) {
@@ -71,12 +70,11 @@ inline const char* effectiveGameLanguage(const char* value) noexcept {
     return value&&*value&&validGameLanguage(value)?value:defaultGameLanguage;
 }
 
+// value may point into dest: stepGameLanguage returns the current code when it has nowhere to go.
 inline void setGameLanguage(char (&dest)[gameLanguageSize],const char* value) noexcept {
-    std::memset(dest,0,sizeof(dest));
-    if(value&&*value&&!isDefaultGameLanguage(value)&&validGameLanguage(value)) {
-        const std::size_t n=std::min(std::strlen(value),gameLanguageSize-1);
-        std::memcpy(dest,value,n);
-    }
+    char next[gameLanguageSize]{};
+    if(!isDefaultGameLanguage(value)&&validGameLanguage(value))std::memcpy(next,value,std::strlen(value));
+    std::memcpy(dest,next,sizeof(dest));
 }
 
 inline const char* gameLanguageDisplayName(const char* code) noexcept {

@@ -48,6 +48,9 @@ struct LaunchCopy {int active=0;const char* head="";const char* text="";};
 LaunchCopy launchCopy(const CloudView& session,bool connecting) noexcept;
 const CloudView& catalogFor(Section section,const CloudView& session,const CloudView& library) noexcept;
 unsigned settingsRows(SettingsPane pane) noexcept;
+// The Game language row's text shares its line with the value pill, so it must fit this width (16 px semibold).
+constexpr float gameLanguageTextWidth=760;
+constexpr const char* gameLanguageHint="Requested when the game supports it; some games need an in-game change. Applies to new sessions.";
 
 unsigned qualifiedPresets(StreamProfile* out, unsigned capacity, bool (*available)(const StreamSettings&)) noexcept;
 // Entries of the same game (same title) on other stores, the owned stores first, including index itself.
