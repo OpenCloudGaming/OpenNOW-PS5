@@ -90,7 +90,7 @@ struct Net {
     bool sctpInit=false,versionSent=false;std::map<unsigned,unsigned> codes;std::map<unsigned,unsigned> codesBySid;media::Bytes rfi;
     bool play=false,audioSent=false,rumbleSent=false;std::vector<media::Bytes> opus; // level-4 seat extras
     // DS4: what the seat got on control_channel_reliable, and Sony rumble around the device's life.
-    std::vector<media::Bytes> reliableInput;bool sony=false,sonyEarly=false,sonyLive=false,sonyLate=false,holdReplies=false;
+    std::vector<media::Bytes> reliableInput;bool sony=false,sonyEarly=false,sonyLive=false,sonyLate=false,holdReplies=false;unsigned allowReplies=0; // allowed through while held
     bool closeAfterRumble=false,dtlsClosed=false; // the seat closes DTLS once the session is up
     // NACK: once frame ACKs flow, frames 5 (seq 107 + 108, 108 held back) and 6 (seq 110) go out;
     // 108 is sent only when a 0x0317 asks for it.
@@ -103,6 +103,16 @@ std::size_t sonyDevice(const Net& n,std::uint8_t action) {
     const auto command=classic::sony::deviceChangeCommand(action==1,6);
     const auto it=std::find(n.reliableInput.begin(),n.reliableInput.end(),*command);
     return it==n.reliableInput.end()?0:static_cast<std::size_t>(it-n.reliableInput.begin())+1;
+}
+bool isDescriptor(const media::Bytes& b,std::uint16_t bitmap) {
+    std::uint64_t stamp=0;if(b.size()!=52)return false;
+    for(int i=5;i<13;++i)stamp=stamp<<8|b[i];
+    return b==classic::control::deviceDescriptor(stamp,bitmap);
+}
+// The announced XInput slot 0 was retired: an empty descriptor after a 0x0101 one.
+bool slotRetired(const Net& n) {
+    const auto announced=std::find_if(n.reliableInput.begin(),n.reliableInput.end(),[](const auto& b){return isDescriptor(b,0x0101);});
+    return std::any_of(announced,n.reliableInput.end(),[](const auto& b){return isDescriptor(b,0);});
 }
 void seatPump(Net& n,int h) {
     std::vector<classic::dtls::Bytes> records;n.seat->step(*n.clock/1000,records);
@@ -255,7 +265,8 @@ bool udpSend(void* p,int h,const std::uint8_t* data,std::size_t size,std::uint32
     n.served=true;return true;
 }
 long udpReceive(void* p,int h,std::uint8_t* out,std::size_t size,std::uint32_t& ip,std::uint16_t& port,unsigned) {
-    auto& n=*static_cast<Net*>(p);auto& q=n.inbox[h];if(q.empty()||(n.holdReplies&&n.ports[h]==49006))return 0;
+    auto& n=*static_cast<Net*>(p);auto& q=n.inbox[h];if(q.empty())return 0;
+    if(n.holdReplies&&n.ports[h]==49006){if(!n.allowReplies)return 0;--n.allowReplies;}
     const auto d=q.front();q.pop_front();assert(d.data.size()<=size);std::memcpy(out,d.data.data(),d.data.size());ip=d.ip;port=d.port;return static_cast<long>(d.data.size());
 }
 void udpClose(void* p,int){++static_cast<Net*>(p)->closed;}
@@ -289,13 +300,15 @@ void playerCollect(void* p,std::uint64_t stamp,bool final,std::vector<std::vecto
 }
 void playerControl(void* p,const std::uint8_t* data,std::size_t size){static_cast<Player*>(p)->controls.emplace_back(data,data+size);}
 // The same player with a DS4-capable pad: it appears after the first XInput report and the seat's
-// early rumble, then disconnects while SCTP is full (the seat's SACKs are held back).
+// early rumble, then disconnects while SCTP is full (the seat's SACKs are held back) and comes back
+// after the fallback. refuseAttach: SCTP is full when it appears, with room for two commands a pass.
 struct SonyPlayer:Player {
-    Net* net=nullptr;unsigned sonyCollects=0,connected=0,gone=0,detachedAt=0,detachedCollects=0;std::vector<bool> modes;std::vector<std::pair<unsigned,unsigned>> rumbles;
+    Net* net=nullptr;bool refuseAttach=false,full=false;unsigned retiredCollects=0,sonyCollects=0,connected=0,gone=0,detachedAt=0,detachedCollects=0;std::vector<bool> modes;std::vector<std::pair<unsigned,unsigned>> rumbles;
 };
 bool sonyStop(void* p) {
     auto& pl=*static_cast<SonyPlayer*>(static_cast<Player*>(p));
     if(!pl.sonyCollects)return playerStop(p)&&(pl.controls.size()>=2||pl.collects>=20000);
+    if(pl.refuseAttach)return (pl.retiredCollects&&pl.collects>=pl.retiredCollects+400)||pl.collects>=20000;
     return (pl.net->sonyLate&&pl.collects>=pl.detachedCollects+400)||pl.collects>=20000;
 }
 void sonyMode(void* p,bool active){auto& pl=*static_cast<SonyPlayer*>(static_cast<Player*>(p));pl.modes.push_back(active);if(!active){pl.detachedAt=pl.gone;pl.detachedCollects=pl.collects;}}
@@ -304,16 +317,26 @@ bool sonyCollect(void* p,std::uint64_t stamp,bool,classic::sony::Snapshot& out) 
     auto& pl=*static_cast<SonyPlayer*>(static_cast<Player*>(p));++pl.sonyCollects;
     out.observedAtUs=stamp;
     if(!pl.net->sonyEarly||pl.controls.size()<2)return true;
+    if(pl.refuseAttach){out.connected=pl.full&&!slotRetired(*pl.net);return true;}
     if(pl.rumbles.empty()||pl.connected<50){++pl.connected;out.connected=true;out.buttons=classic::sony::btnCross;return true;}
     if(++pl.gone==20)pl.net->holdReplies=false;
     return true;
 }
 void sonyCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std::vector<std::uint8_t>>& out) {
     auto& pl=*static_cast<SonyPlayer*>(static_cast<Player*>(p));playerCollect(p,stamp,final,out);
-    // The pass before the pad goes away fills the send queue.
-    if(!final&&!pl.net->holdReplies&&!pl.gone&&pl.connected>=50&&!pl.rumbles.empty()) {
-        pl.net->holdReplies=true;for(int i=0;i<4200;++i)out.push_back(wire::mouseMove(1,1,3,stamp));
+    if(final)return;
+    auto& n=*pl.net;GamepadState pad;pad.connected=true;pad.buttons=0x2000;
+    const auto fill=[&]{n.holdReplies=true;for(int i=0;i<4200;++i)out.push_back(wire::mouseMove(1,1,3,stamp));};
+    if(pl.refuseAttach) {
+        if(pl.full)out.push_back(wire::gamepad(pad,3,stamp)); // the XInput source repeats its state
+        else if(n.sonyEarly&&pl.controls.size()>=2){pl.full=true;fill();}
+        if(pl.full&&!pl.retiredCollects&&slotRetired(n)){pl.retiredCollects=pl.collects;n.holdReplies=false;}
+        n.allowReplies=2;
+        return;
     }
+    if(pl.detachedCollects&&pl.collects==pl.detachedCollects+10)out.push_back(wire::gamepad(pad,3,stamp));
+    // The pass before the pad goes away fills the send queue.
+    if(!n.holdReplies&&!pl.gone&&pl.connected>=50&&!pl.rumbles.empty())fill();
 }
 bool sinkStart(void* p,bool hevc,bool hdr,unsigned w,unsigned h,unsigned fps){auto& d=*static_cast<Decoder*>(p);if(d.latePicture)d.hiddenUntil=*d.clock+20000000-1000;d.started=true;d.hevc=hevc;d.hdr=hdr;d.w=w;d.h=h;d.fps=fps;return true;}
 bool sinkFrame(void* p,const std::uint8_t* data,std::size_t size,bool key){auto& d=*static_cast<Decoder*>(p);d.units.emplace_back(data,data+size);d.keys.push_back(key);if(d.queue)d.depthAtPush.push_back(++d.depth);return true;}
@@ -516,10 +539,12 @@ int main() {
         for(const auto& l:notes)assert(l.find("seat-secret-id")==std::string::npos&&l.find(serverPassword)==std::string::npos);
     }
     // Sony DS4 HID: only with both ri.hidDeviceMask bits, and exactly one device on the seat at a time.
-    for(const char* mask:{"0x5","0x4"}) {
+    // The third session never gets its attach through: XInput has to come back.
+    for(int variant=0;variant<3;++variant) {
+        const char* mask=variant==1?"0x4":"0x5";
         const bool admitted=!std::strcmp(mask,"0x5");
         notes.clear();methods.clear();
-        Channel playChannel;Net playNet;playNet.channel=&playChannel;playNet.play=playNet.sony=true;Decoder playDecoder;SonyPlayer player;player.decoder=&playDecoder;player.net=&playNet;
+        Channel playChannel;Net playNet;playNet.channel=&playChannel;playNet.play=playNet.sony=true;Decoder playDecoder;SonyPlayer player;player.decoder=&playDecoder;player.net=&playNet;player.refuseAttach=variant==2;
         classic::dtls::Endpoint playSeat;std::string fp,err;assert(playSeat.init(false,fp,err));
         playNet.seat=&playSeat;playNet.clock=&clock;
         classic::sctp::Association sctp(0x5ea75eaa,79);classic::sctp::DataChannels seatCh(sctp);playNet.sctp=&sctp;playNet.channels=&seatCh;
@@ -548,12 +573,24 @@ int main() {
         }
         // The XInput pad announced first is retired (neutral report, empty descriptor) right before the attach.
         const auto& sent=playNet.reliableInput;
+        const auto announcedAfter=[&](std::size_t at){return std::any_of(sent.begin()+static_cast<std::ptrdiff_t>(at),sent.end(),[](const auto& b){return isDescriptor(b,0x0101);});};
+        if(variant==2) {
+            const auto first=std::find_if(sent.begin(),sent.end(),[](const auto& b){return isDescriptor(b,0x0101);});
+            const auto retired=std::find_if(first,sent.end(),[](const auto& b){return isDescriptor(b,0);});
+            assert(player.retiredCollects&&!attach&&player.modes.empty()&&retired!=sent.end());
+            assert(announcedAfter(static_cast<std::size_t>(retired-sent.begin())));
+            continue;
+        }
         assert(attach>=3&&sent[attach-3].size()==52&&sent[attach-2].size()==52);
         const auto& neutral=sent[attach-3];const auto& descriptor=sent[attach-2];
         assert(neutral[22]==1&&neutral[23]==1&&std::all_of(neutral.begin()+26,neutral.begin()+38,[](std::uint8_t b){return b==0;}));
         assert(descriptor[22]==0&&descriptor[23]==0);
         // The removal was refused at first, and still reached the seat after a neutral report.
         assert(player.detachedAt>=20&&removal>attach&&sent[removal-2].size()==76&&sent[removal-2][12+5]==0x08);
+        assert(std::any_of(sent.begin()+static_cast<std::ptrdiff_t>(attach),sent.begin()+static_cast<std::ptrdiff_t>(removal-2),
+                           [](const auto& b){return b.size()==76&&b[12+5]==0x28;})); // Cross held on the DS4
+        // The pad that came back is announced as XInput again, with its state on SID 10.
+        assert(announcedAfter(removal)&&playNet.codesBySid[0x020d<<8|10]==2);
         assert(player.modes==(std::vector<bool>{true,false})&&logged("sony-hid detached"));
         // Only rumble for the attached DS4 on control_channel_reliable plays: byte 5 is the large motor.
         assert(playNet.sonyLate&&player.rumbles==(std::vector<std::pair<unsigned,unsigned>>{{0x8000,0x4000}}));

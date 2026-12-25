@@ -196,8 +196,16 @@ int main() {
         const auto retired=live.setRichSlotMask(0x0101u,5000);
         assert(retired.size()==2&&retired[0].type==in::typeGamepad&&retired[1].type==0&&live.bitmap()==0);
         assert(retired[0].route==in::Route::controlReliable&&retired[1].route==in::Route::controlReliable);
+        assert(in::Bytes(retired[0].bytes.begin()+44,retired[0].bytes.begin()+52)==hex("0000000000001388")); // big endian, as in the wrapper
         assert(live.setRichSlotMask(0x0101u,6000).empty()&&live.setRichSlotMask(0).empty());
         assert(encode(live,gamepadFixture(0,0x0101)).size()==2); // announced again after the fallback
+
+        // A refused descriptor is repeated by the next packet, for a new pad and for a retired one.
+        in::Codec refused;
+        assert(encode(refused,gamepadFixture(0,0x0101)).size()==2);refused.descriptorRefused();assert(!refused.bitmap());
+        assert(encode(refused,gamepadFixture(0,0x0101)).size()==2&&encode(refused,gamepadFixture(0,0x0101)).size()==1);
+        assert(refused.setRichSlotMask(0x0101u).size()==2);refused.descriptorRefused();
+        assert(refused.bitmap()==0x0101&&refused.setRichSlotMask(0x0101u).size()==2);
 
         // sonySnapshotFromPad preserves non-inverted Y and swapCrossCircle; Select becomes Share.
         PS5_PadData pad{};pad.connected=1;

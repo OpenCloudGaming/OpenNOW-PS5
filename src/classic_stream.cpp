@@ -465,17 +465,24 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                        static_cast<unsigned>(-endpoint.lastError()),endpoint.lastError()==dtls::errorPeerFingerprint?" (seat certificate does not match DESCRIBE)":"",endpoint.records());
         }
     };
+    // False when SCTP refused any command; a refused descriptor is announced again later.
+    auto sendEncoded=[&](const std::vector<in::Encoded>& encoded,std::uint64_t t) {
+        bool all=true;
+        for(const auto& e:encoded) {
+            const auto sid=in::sid(e.route);
+            const bool ok=sendControl(sid,e.bytes,t);
+            if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
+            else {all=false;if(!e.type)inputCodec.descriptorRefused();}
+            if(++inputLogs<=8)trace("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
+        }
+        return all;
+    };
     auto sendInput=[&](const std::vector<std::vector<std::uint8_t>>& packets,std::uint64_t t) {
         for(const auto& packet:packets) {
             std::vector<in::Encoded> encoded;
             const auto error=inputCodec.encode(packet.data(),packet.size(),t-armed,encoded);
             if(error!=in::Error::none){if(++inputErrors<=4)log("CLASSIC-STREAM input packet rejected bytes=%zu error=%d",packet.size(),static_cast<int>(error));continue;}
-            for(const auto& e:encoded) {
-                const auto sid=in::sid(e.route);
-                const bool ok=sendControl(sid,e.bytes,t);
-                if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
-                if(++inputLogs<=8)trace("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
-            }
+            sendEncoded(encoded,t);
         }
     };
     // Neutral report, then removal. False when SCTP refused either: the DS4 is still on the seat.
@@ -579,15 +586,13 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     if(c.play.collectSony(c.play.context,t-armed,false,snap)) {
                         if(snap.connected) {
                             if(!sonyAttached) {
-                                // Retire an XInput slot 0 announced earlier; retried in full until SCTP takes it all.
-                                auto masked=inputCodec;bool sent=true;
-                                for(const auto& e:masked.setRichSlotMask(0x0101u,t-armed))sent=sent&&sendControl(in::sid(e.route),e.bytes,t);
-                                if(const auto attach=sony::deviceChangeCommand(true,sony::ds4LowIdBase);sent&&attach&&sendControl(sc::sidControlReliable,*attach,t)) {
+                                // Retire an XInput slot 0 announced earlier, then attach.
+                                const bool retired=sendEncoded(inputCodec.setRichSlotMask(0x0101u,t-armed),t);
+                                if(const auto attach=sony::deviceChangeCommand(true,sony::ds4LowIdBase);retired&&attach&&sendControl(sc::sidControlReliable,*attach,t)) {
                                     sonyAttached=true;
-                                    inputCodec=masked;
                                     if(c.play.sonyMode)c.play.sonyMode(c.play.context,true);
                                     log("CLASSIC-STREAM sony-hid attached lowId=%u hidDeviceMask=0x%x",sony::ds4LowIdBase,hidDeviceMask);
-                                }
+                                } else inputCodec.setRichSlotMask(0); // XInput goes on, announced again if it was retired
                             }
                             if(sonyAttached) {
                                 const bool immediate=!lastSony||snap.buttons!=lastSony->buttons||snap.leftTrigger!=lastSony->leftTrigger||

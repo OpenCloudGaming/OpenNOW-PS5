@@ -33,9 +33,11 @@ public:
     std::optional<std::uint16_t> bitmap() const {return bitmap_;}
     // Returns the commands that retire (neutral report + descriptor) announced pads the mask now hides.
     std::vector<Encoded> setRichSlotMask(std::uint16_t mask,std::uint64_t timestampUs=0);
+    // The last descriptor was not sent: the next gamepad packet repeats the topology change.
+    void descriptorRefused() {bitmap_=previousBitmap_;}
 private:
     void topology(std::uint16_t previous,std::uint16_t filtered,std::uint64_t timestampUs,std::vector<Encoded>& out);
-    std::optional<std::uint16_t> bitmap_;
+    std::optional<std::uint16_t> bitmap_,previousBitmap_;
     std::optional<std::array<std::uint8_t,38>> lastReport_;
     std::uint16_t richSlotMask_=0;
 };

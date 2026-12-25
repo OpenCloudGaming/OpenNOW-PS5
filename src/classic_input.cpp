@@ -99,7 +99,7 @@ void Codec::topology(std::uint16_t previous,std::uint16_t filtered,std::uint64_t
         out.push_back({Route::controlReliable,control::command(0x020d,p),false,typeGamepad});
     }
     for(unsigned id=0;id<sequences.size();++id)if(!(filtered&(1u<<id)))sequences[id]=0;
-    bitmap_=filtered;
+    previousBitmap_=bitmap_;bitmap_=filtered;
     out.push_back({Route::controlReliable,control::deviceDescriptor(timestampUs,filtered),false,0});
 }
 std::vector<Encoded> Codec::setRichSlotMask(std::uint16_t mask,std::uint64_t timestampUs) {
