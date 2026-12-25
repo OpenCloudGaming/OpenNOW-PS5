@@ -170,7 +170,9 @@ int main() {
         const auto rumblePkt=hex("06020d0011000000080400050100004080");
         unsigned seen=0;
         sony::forEachSonyRumble(rumblePkt.data(),rumblePkt.size(),[&](std::uint8_t slot,std::uint16_t lo,std::uint16_t hi) {
-            assert(slot==2&&lo==0x4000u&&hi==0x8000u);++seen;
+            assert(slot==2&&lo==0x8000u&&hi==0x4000u);++seen;
+            const auto motors=opennow::rumbleMotors({0,lo,hi},100);
+            assert(motors.large_motor==0x80&&motors.small_motor==0x40); // byte 5 left/large, byte 4 right/small
         });
         assert(seen==1);
         for(const char* badHex:{
@@ -189,14 +191,37 @@ int main() {
         in::Codec masked;masked.setRichSlotMask(0x0101u);
         assert(encode(masked,gamepadFixture(0,0x0101)).size()==1); // empty descriptor only, no gamepad state
 
-        // sonySnapshotFromPad preserves non-inverted Y, swapCrossCircle, and touchpadClick.
+        // Masking a pad already announced retires it once: neutral report, then the empty descriptor.
+        in::Codec live;encode(live,gamepadFixture(0,0x0101));
+        const auto retired=live.setRichSlotMask(0x0101u,5000);
+        assert(retired.size()==2&&retired[0].type==in::typeGamepad&&retired[1].type==0&&live.bitmap()==0);
+        assert(retired[0].route==in::Route::controlReliable&&retired[1].route==in::Route::controlReliable);
+        assert(live.setRichSlotMask(0x0101u,6000).empty()&&live.setRichSlotMask(0).empty());
+        assert(encode(live,gamepadFixture(0,0x0101)).size()==2); // announced again after the fallback
+
+        // sonySnapshotFromPad preserves non-inverted Y and swapCrossCircle; Select becomes Share.
         PS5_PadData pad{};pad.connected=1;
         pad.buttons=PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_TOUCH_PAD;
         pad.leftStick={128,0};pad.rightStick={128,255};
         opennow::classic::play::InputSettings settings;settings.swapCrossCircle=true;
         const auto snap=opennow::classic::play::sonySnapshotFromPad(pad,settings,5000);
-        assert(snap.connected&&snap.touchpadClick&&(snap.buttons&sony::btnCircle)&&!(snap.buttons&sony::btnCross));
+        assert(snap.connected&&!snap.touchpadClick&&(snap.buttons&sony::btnShare)&&(snap.buttons&sony::btnCircle)&&!(snap.buttons&sony::btnCross));
         assert(snap.leftStickY==-32767&&snap.rightStickY==32767);
+        assert(sony::Ds4ReportBuilder{}.build(snap)[6]==0x10); // Share, nothing else
+        // Every button and trigger lands on its own DS4 control.
+        struct Row{unsigned pad;std::uint8_t b5,b6;};
+        for(const auto& row:{Row{PS5_PAD_BUTTON_UP,0x00,0},Row{PS5_PAD_BUTTON_RIGHT,0x02,0},Row{PS5_PAD_BUTTON_DOWN,0x04,0},Row{PS5_PAD_BUTTON_LEFT,0x06,0},
+                             Row{PS5_PAD_BUTTON_SQUARE,0x18,0},Row{PS5_PAD_BUTTON_CROSS,0x28,0},Row{PS5_PAD_BUTTON_CIRCLE,0x48,0},Row{PS5_PAD_BUTTON_TRIANGLE,0x88,0},
+                             Row{PS5_PAD_BUTTON_L1,0x08,0x01},Row{PS5_PAD_BUTTON_R1,0x08,0x02},Row{PS5_PAD_BUTTON_OPTIONS,0x08,0x20},
+                             Row{PS5_PAD_BUTTON_L3,0x08,0x40},Row{PS5_PAD_BUTTON_R3,0x08,0x80}}) {
+            PS5_PadData one{};one.connected=1;one.buttons=row.pad;one.leftStick={128,128};one.rightStick={128,128};
+            const auto report=sony::Ds4ReportBuilder{}.build(opennow::classic::play::sonySnapshotFromPad(one,{},0));
+            assert(report[5]==row.b5&&report[6]==row.b6&&report[7]==0);
+        }
+        PS5_PadData triggers{};triggers.connected=1;triggers.analogButtons.l2=10;triggers.analogButtons.r2=200;
+        const auto pulled=opennow::classic::play::sonySnapshotFromPad(triggers,{},0);
+        assert(pulled.leftTrigger==10&&pulled.rightTrigger==200);
+        assert(!opennow::classic::play::sonySnapshotFromPad(PS5_PadData{},{},0).connected);
     }
     std::puts("classic input codec passed");
 }

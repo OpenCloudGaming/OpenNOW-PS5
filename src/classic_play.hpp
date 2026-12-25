@@ -18,38 +18,19 @@
 namespace opennow::classic::play {
 using Packets=std::vector<wire::Bytes>;
 struct InputSettings {int leftDeadzone=5,rightDeadzone=5,mouseSensitivity=100;bool swapCrossCircle=false;};
+// The pad is the published one: its touchpad bit is the Select action (touchpad click or Options +
+// Square), so it becomes Share. sony::btn* and the gamepad button bits have the same values.
 inline sony::Snapshot sonySnapshotFromPad(const PS5_PadData& pad,const InputSettings& s,std::uint64_t observedAtUs) noexcept {
+    const auto state=gamepadState(pad,s.leftDeadzone,s.rightDeadzone,s.swapCrossCircle);
     sony::Snapshot snap;
     snap.observedAtUs=observedAtUs;
-    if(!pad.connected)return snap;
-    snap.connected=true;
-    constexpr unsigned ps[]={PS5_PAD_BUTTON_UP,PS5_PAD_BUTTON_DOWN,PS5_PAD_BUTTON_LEFT,PS5_PAD_BUTTON_RIGHT,
-                             PS5_PAD_BUTTON_OPTIONS,PS5_PAD_BUTTON_L3,PS5_PAD_BUTTON_R3,
-                             PS5_PAD_BUTTON_L1,PS5_PAD_BUTTON_R1,PS5_PAD_BUTTON_CROSS,PS5_PAD_BUTTON_CIRCLE,
-                             PS5_PAD_BUTTON_SQUARE,PS5_PAD_BUTTON_TRIANGLE};
-    constexpr std::uint16_t ds4[]={sony::btnUp,sony::btnDown,sony::btnLeft,sony::btnRight,
-                                   sony::btnOptions,sony::btnL3,sony::btnR3,
-                                   sony::btnL1,sony::btnR1,sony::btnCross,sony::btnCircle,
-                                   sony::btnSquare,sony::btnTriangle};
-    for(unsigned i=0;i<13;++i)if(pad.buttons&ps[i])snap.buttons|=ds4[i];
-    if(s.swapCrossCircle&&((snap.buttons&sony::btnCross)!=0)!=((snap.buttons&sony::btnCircle)!=0))
-        snap.buttons^=sony::btnCross|sony::btnCircle;
-    snap.touchpadClick=(pad.buttons&PS5_PAD_BUTTON_TOUCH_PAD)!=0;
-    snap.leftTrigger=pad.analogButtons.l2;
-    snap.rightTrigger=pad.analogButtons.r2;
-    const auto stick=[](std::uint8_t x,std::uint8_t y,int percent) {
-        using Stick=std::pair<std::int16_t,std::int16_t>;
-        const auto normalize=[](std::uint8_t value){return (static_cast<int>(value)-128)/(value<128?128.0:127.0);};
-        const double nx=normalize(x),ny=normalize(y),magnitude=std::hypot(nx,ny),deadzone=percent/100.0;
-        if(magnitude<=deadzone)return Stick{};
-        const double factor=(magnitude-deadzone)/((1.0-deadzone)*magnitude);
-        // DS4 HID uses non-inverted Y (-32768 = up, +32767 = down).
-        return Stick{static_cast<std::int16_t>(std::round(std::clamp(nx*factor,-1.0,1.0)*32767.0)),
-                     static_cast<std::int16_t>(std::round(std::clamp(ny*factor,-1.0,1.0)*32767.0))};
-    };
-    const auto left=stick(pad.leftStick.x,pad.leftStick.y,s.leftDeadzone);
-    const auto right=stick(pad.rightStick.x,pad.rightStick.y,s.rightDeadzone);
-    snap.leftStickX=left.first;snap.leftStickY=left.second;snap.rightStickX=right.first;snap.rightStickY=right.second;
+    snap.connected=state.connected;
+    snap.buttons=state.buttons;
+    snap.leftTrigger=static_cast<std::uint8_t>(state.triggers);
+    snap.rightTrigger=static_cast<std::uint8_t>(state.triggers>>8);
+    // DS4 HID uses non-inverted Y (negative = up); gamepadState stays within +-32767.
+    snap.leftStickX=state.lx;snap.leftStickY=static_cast<std::int16_t>(-state.ly);
+    snap.rightStickX=state.rx;snap.rightStickY=static_cast<std::int16_t>(-state.ry);
     return snap;
 }
 class InputSource {

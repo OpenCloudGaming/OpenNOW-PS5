@@ -102,6 +102,14 @@ void Codec::topology(std::uint16_t previous,std::uint16_t filtered,std::uint64_t
     bitmap_=filtered;
     out.push_back({Route::controlReliable,control::deviceDescriptor(timestampUs,filtered),false,0});
 }
+std::vector<Encoded> Codec::setRichSlotMask(std::uint16_t mask,std::uint64_t timestampUs) {
+    richSlotMask_=mask;
+    std::vector<Encoded> out;
+    const auto announced=bitmap_.value_or(0);
+    const auto visible=static_cast<std::uint16_t>(announced&~mask);
+    if(visible!=announced)topology(announced,visible,timestampUs,out);
+    return out;
+}
 Error Codec::encode(const std::uint8_t* packet,std::size_t size,std::uint64_t fallbackUs,std::vector<Encoded>& result) {
     std::vector<Event> list;
     if(const auto e=events(packet,size,fallbackUs,list);e!=Error::none)return e;

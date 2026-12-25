@@ -478,6 +478,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
             }
         }
     };
+    // Neutral report, then removal. False when SCTP refused either: the DS4 is still on the seat.
+    auto removeSony=[&](std::uint64_t t) {
+        const auto release=sony::reportCommand(sony::ds4LowIdBase,ds4Builder.buildRelease());
+        const auto removal=sony::deviceChangeCommand(false,sony::ds4LowIdBase);
+        return release&&removal&&sendControl(sc::sidControlReliable,*release,t)&&sendControl(sc::sidControlReliable,*removal,t);
+    };
     auto inputSummary=[&]{
         std::string text;char t[40];
         for(const auto& [type,count]:inputSent){std::snprintf(t,sizeof(t),"%s%s:%llu",text.empty()?"":" ",in::typeName(type),count);text+=t;}
@@ -539,14 +545,16 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     }
                     at+=4+len;
                 }
-                if(message.sid==sc::sidControlReliable) {
+                if(c.play.control)c.play.control(c.play.context,data.data(),data.size());
+                if(message.sid==sc::sidControlReliable&&sonyAttached) {
                     sony::forEachSonyRumble(data.data(),data.size(),[&](std::uint8_t slot,std::uint16_t lowFreq,std::uint16_t highFreq) {
+                        if(slot)return; // only the first DS4 low ID is ever attached
                         ++out.rumble;
                         if(++sonyRumbleLogs<=8)
                             log("CLASSIC-STREAM sony-hid rumble #%llu slot=%u low=%u high=%u",out.rumble,slot,lowFreq,highFreq);
+                        if(c.play.sonyRumble)c.play.sonyRumble(c.play.context,lowFreq,highFreq);
                     });
                 }
-                if(c.play.control)c.play.control(c.play.context,data.data(),data.size());
             }
             if(message.sid==sc::sidControlReliable&&!inputVersion) {
                 if(const auto v=ctl::inputProtocolVersion(data.data(),data.size())){inputVersion=v;log("CLASSIC-PROBE stream control input version=%u after=%llums",*v,ms(armed));}
@@ -571,9 +579,12 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     if(c.play.collectSony(c.play.context,t-armed,false,snap)) {
                         if(snap.connected) {
                             if(!sonyAttached) {
-                                if(const auto attach=sony::deviceChangeCommand(true,sony::ds4LowIdBase);attach&&sendControl(sc::sidControlReliable,*attach,t)) {
+                                // Retire an XInput slot 0 announced earlier; retried in full until SCTP takes it all.
+                                auto masked=inputCodec;bool sent=true;
+                                for(const auto& e:masked.setRichSlotMask(0x0101u,t-armed))sent=sent&&sendControl(in::sid(e.route),e.bytes,t);
+                                if(const auto attach=sony::deviceChangeCommand(true,sony::ds4LowIdBase);sent&&attach&&sendControl(sc::sidControlReliable,*attach,t)) {
                                     sonyAttached=true;
-                                    inputCodec.setRichSlotMask(0x0101u);
+                                    inputCodec=masked;
                                     if(c.play.sonyMode)c.play.sonyMode(c.play.context,true);
                                     log("CLASSIC-STREAM sony-hid attached lowId=%u hidDeviceMask=0x%x",sony::ds4LowIdBase,hidDeviceMask);
                                 }
@@ -596,13 +607,14 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                                 }
                             }
                         } else if(sonyAttached) {
-                            const auto rel=ds4Builder.buildRelease();
-                            if(const auto cmd=sony::reportCommand(sony::ds4LowIdBase,rel))sendControl(sc::sidControlReliable,*cmd,t);
-                            if(const auto rem=sony::deviceChangeCommand(false,sony::ds4LowIdBase))sendControl(sc::sidControlReliable,*rem,t);
-                            sonyAttached=false;sonyTombstoned=true;lastSony.reset();
-                            inputCodec.setRichSlotMask(0);
-                            if(c.play.sonyMode)c.play.sonyMode(c.play.context,false);
-                            log("CLASSIC-STREAM sony-hid detached (pad disconnected; fallback to XInput)");
+                            // Refused: stay attached and retry next pass; a pad back by then resends its state.
+                            lastSony.reset();
+                            if(removeSony(t)) {
+                                sonyAttached=false;sonyTombstoned=true;
+                                inputCodec.setRichSlotMask(0);
+                                if(c.play.sonyMode)c.play.sonyMode(c.play.context,false);
+                                log("CLASSIC-STREAM sony-hid detached (pad disconnected; fallback to XInput)");
+                            }
                         }
                     }
                 }
@@ -1040,10 +1052,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
         // Release held keys, buttons and the pad, then give SCTP a moment to deliver them.
         inputClosed=true;
         if(sonyAttached) {
-            const auto t=now();
-            const auto rel=ds4Builder.buildRelease();
-            if(const auto cmd=sony::reportCommand(sony::ds4LowIdBase,rel))sendControl(sc::sidControlReliable,*cmd,t);
-            if(const auto rem=sony::deviceChangeCommand(false,sony::ds4LowIdBase))sendControl(sc::sidControlReliable,*rem,t);
+            removeSony(now());
             sonyAttached=false;lastSony.reset();inputCodec.setRichSlotMask(0);
             if(c.play.sonyMode)c.play.sonyMode(c.play.context,false);
         }

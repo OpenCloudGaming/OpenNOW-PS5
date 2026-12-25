@@ -40,8 +40,8 @@ inline constexpr std::uint32_t sonyDeviceChangeFlags=1u;
 inline constexpr std::uint8_t ds4OutputReportId=5u;
 inline constexpr std::uint8_t ds4OutputEnableBit=0x01u;
 inline constexpr std::size_t ds4OutputMinBytes=6;
-inline constexpr std::size_t ds4OutputLowByte=4;
-inline constexpr std::size_t ds4OutputHighByte=5;
+inline constexpr std::size_t ds4OutputHighByte=4; // right motor: small, high frequency
+inline constexpr std::size_t ds4OutputLowByte=5;  // left motor: large, low frequency
 
 inline constexpr std::uint16_t btnUp=0x0001u;
 inline constexpr std::uint16_t btnDown=0x0002u;

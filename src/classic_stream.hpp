@@ -78,6 +78,8 @@ struct Session {
     // Optional Sony DS4 HID synthesis over reliable control channel (activated only when DESCRIBE ri.hidDeviceMask has 0x5).
     void (*sonyMode)(void*,bool active)=nullptr;
     bool (*collectSony)(void*,std::uint64_t stampUs,bool final,sony::Snapshot& out)=nullptr;
+    // Motor strengths the seat sent to the attached DS4 (never called without one).
+    void (*sonyRumble)(void*,std::uint16_t lowFrequency,std::uint16_t highFrequency)=nullptr;
     bool active() const {return stopRequested||collectInput;}
 };
 struct Config {

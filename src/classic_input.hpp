@@ -31,7 +31,8 @@ public:
     Error encode(const std::uint8_t* packet,std::size_t size,std::uint64_t fallbackUs,std::vector<Encoded>& out);
     std::array<std::uint16_t,4> sequences{};
     std::optional<std::uint16_t> bitmap() const {return bitmap_;}
-    void setRichSlotMask(std::uint16_t mask) {richSlotMask_=mask;}
+    // Returns the commands that retire (neutral report + descriptor) announced pads the mask now hides.
+    std::vector<Encoded> setRichSlotMask(std::uint16_t mask,std::uint64_t timestampUs=0);
 private:
     void topology(std::uint16_t previous,std::uint16_t filtered,std::uint64_t timestampUs,std::vector<Encoded>& out);
     std::optional<std::uint16_t> bitmap_;
