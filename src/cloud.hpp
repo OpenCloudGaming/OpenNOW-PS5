@@ -141,6 +141,7 @@ public:
 private:
     void fail(const char*) noexcept;
     void failLaunch(const char*) noexcept;
+    void finishLibrarySync(LibrarySyncStage,const char*,unsigned page,const char* jwt,const char* device) noexcept;
     bool connect(const char* jwt,const char* device,CloudView& target,bool refresh=false) noexcept;
     bool allocationEndpoint(const char* jwt,const char* device,CloudView& target) noexcept;
     bool fetchPage(CatalogSource source,unsigned page,const char* jwt,const char* device) noexcept;
@@ -184,7 +185,7 @@ private:
     LibrarySyncView librarySyncView_{};
     SyncStore syncStores_[maxSyncStores]{};
     unsigned syncStoreCount_=0;
-    unsigned syncPage_=0;
+    unsigned syncPosted_=0; // stores whose sync request was sent
     std::uint64_t syncStarted_=0,syncNextPoll_=0,syncCooldownUntil_=0,syncBannerUntil_=0;
 };
 bool trustedCloudUrl(const char*) noexcept;

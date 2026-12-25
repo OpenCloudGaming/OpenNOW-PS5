@@ -167,7 +167,7 @@ constexpr unsigned long long touchpadNoticeUs=2500000;
 bool padConnected=false;
 char pendingSearch[128]{};
 char shownSearch[128]{};
-struct Request { int index=-1; int source=-1; int direction=1; bool hasSettings=false; opennow::StreamSettings settings{}; char region[opennow::regionNameSize]{}; unsigned regionRequest=0; char providerId[opennow::providerIdSize]{}; char providerName[opennow::providerNameSize]{}; };
+struct Request { int index=-1; int source=-1; int direction=1; bool hasSettings=false; opennow::StreamSettings settings{}; char region[opennow::regionNameSize]{}; unsigned regionRequest=0; char providerId[opennow::providerIdSize]{}; char providerName[opennow::providerNameSize]{}; char gameId[sizeof(opennow::Game::id)]{}; };
 Request pendingRequest;
 char pendingRegion[opennow::regionNameSize]{};
 bool regionPending=false;
@@ -1177,6 +1177,16 @@ void* worker(void*) {
                 const bool read=cloud.fetchSubscription(login.cloudToken(),id,login.userId(),subscription);
                 subscriptionDue=now/1000000+(read?600:60);
             }
+            if(action==5&&*request.gameId&&!*cloud.session().id) {
+                // A store sync can reload the list after the press: launch that game, not its old position.
+                const auto& list=request.source==1?cloud.library():cloud.view();
+                request.index=-1;
+                for(unsigned i=0;i<list.count;++i)if(!std::strcmp(list.games[i].id,request.gameId)){request.index=static_cast<int>(i);break;}
+                if(request.index<0) {
+                    streamFailure[0]=0;rejectedGame={};rejectedNotEntitled=false;
+                    std::snprintf(rejected,sizeof(rejected),"the game list changed. Choose the game again");
+                }
+            }
             const auto chosen=action==5?store.launch(request.hasSettings,request.settings,opennow::gpu::settingsAvailable):std::optional<opennow::StreamSettings>{};
             if(action==5&&!*cloud.session().id&&request.index>=0&&!chosen) {
                 streamFailure[0]=0;
@@ -1252,6 +1262,7 @@ void* worker(void*) {
                 const auto& entries=request.source==1?cloud.library():cloud.view();
                 const opennow::Game* game=classicResume?&cloud.view().current:static_cast<unsigned>(request.index)<entries.count?&entries.games[request.index]:nullptr;
                 if(game) {
+                    cloud.cancelLibrarySync();
                     rejectedGame=*game;
                     // Keep game settings: the same effective value as the WebRTC create request.
                     probeTarget.persistGameSettings=classicSettings->persist_game_settings&&rejectedGame.supportsPersistence;
@@ -1379,10 +1390,14 @@ void* worker(void*) {
                     cloud.launchEntry(request.source==1?CatalogSource::library:CatalogSource::browse,static_cast<unsigned>(request.index),
                                       login.cloudToken(),id,now/1000000,launchSettings,audioChannels);
                     streamAttempted=false;
+                    if(request.source==1&&cloud.library().state==CloudState::failed) {
+                        // launchEntry() starts nothing from a failed list, as a background refresh can leave it: say so.
+                        rejectedGame={};std::snprintf(rejected,sizeof(rejected),"the library refresh failed. Refresh the library and try again");
+                    }
             }
             if((action==6||action==7)&&idle){streamFailure[0]=0;cloud.loadPage(CatalogSource::browse,request.index>0?static_cast<unsigned>(request.index):0,login.cloudToken(),id,request.direction);}
             if(action==12&&idle)cloud.loadPage(CatalogSource::library,request.index>0?static_cast<unsigned>(request.index):0,login.cloudToken(),id,request.direction);
-            if(action==22&&idle) {
+            if(action==24&&idle) {
                 pthread_mutex_lock(&viewMutex);
                 publishedLibrarySync.stage=opennow::LibrarySyncStage::checking;
                 publishedLibrarySync.active=true;
@@ -1414,7 +1429,8 @@ void* worker(void*) {
             }
             if(const int pending=command.load();pending==2||pending==10||pending==11||pending==18)continue;
             cloud.tick(login.cloudToken(),id,now/1000000);
-            cloud.tickLibrarySync(login.cloudToken(),id,now/1000000);
+            // A waiting command goes first, and the requests above may have taken a while.
+            if(!command.load())cloud.tickLibrarySync(login.cloudToken(),id,sceKernelGetProcessTime()/1000000);
 #ifndef OPENNOW_HOST_PREVIEW
             {
                 static unsigned lastLoggedSyncRevision=0;
@@ -1577,7 +1593,8 @@ void syncBrowser(Section s,const opennow::CloudView& view) noexcept {
         else if(b.target==0&&*b.id)
             for(unsigned i=0;i<view.count;++i)if(!std::strcmp(view.games[i].id,b.id)){next=i;break;}
         b.focus=next;b.target=0;b.pending=-1;
-        if(detailOpen&&detailSection==s)detailOpen=false;
+        // A background refresh keeps the details of a game that is still listed.
+        if(detailOpen&&detailSection==s&&(b.focus>=view.count||std::strcmp(view.games[b.focus].id,b.id)))detailOpen=false;
     }
     if(view.count&&b.focus>=view.count)b.focus=view.count-1;
     if(view.count)std::snprintf(b.id,sizeof(b.id),"%s",view.games[b.focus].id);
@@ -1590,10 +1607,11 @@ void requestPage(Section s,unsigned page,int target,int direction=1) noexcept {
 void requestLibrarySync(unsigned page) noexcept {
     Browser& b=browserFor(Section::library);
     b.target=0;b.pending=static_cast<int>(page);
-    submit(22,{static_cast<int>(page),-1,1});
+    submit(24,{static_cast<int>(page),-1,1});
 }
-void launchFocused(Section s,const opennow::StreamSettings& settings) noexcept {
+void launchFocused(Section s,const opennow::Game& game,const opennow::StreamSettings& settings) noexcept {
     lastLaunch={static_cast<int>(browserFor(s).focus),s==Section::library?1:0,1,true,settings};
+    std::snprintf(lastLaunch.gameId,sizeof(lastLaunch.gameId),"%s",game.id);
     hasLastLaunch=true;
     submit(5,lastLaunch);
     detailOpen=false;
@@ -2046,7 +2064,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
                 if(b.focus!=before)rememberStore(view.games[b.focus]);
                 break;
             }
-            if(pressed&PS5_PAD_BUTTON_CROSS)launchFocused(detailSection,choices[detailChoice]);
+            if(pressed&PS5_PAD_BUTTON_CROSS)launchFocused(detailSection,view.games[b.focus],choices[detailChoice]);
             else if((pressed&PS5_PAD_BUTTON_TRIANGLE)&&detailAction&&!tileRunning.load())beginTile(detailSection,b.focus);
         } else if(topLevel) {
             if((pressed&(PS5_PAD_BUTTON_L1|PS5_PAD_BUTTON_R1))&&!settingsContent) {

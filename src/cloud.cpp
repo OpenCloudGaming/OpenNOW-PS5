@@ -536,7 +536,7 @@ void Cloud::reset() noexcept {
     const unsigned syncRevision=librarySyncView_.revision;
     librarySyncView_={};librarySyncView_.revision=syncRevision+1;
     for(auto& s:syncStores_)s={};
-    syncStoreCount_=0;syncPage_=0;
+    syncStoreCount_=syncPosted_=0;
     syncStarted_=syncNextPoll_=syncCooldownUntil_=syncBannerUntil_=0;
 }
 void Cloud::setProvider(const char* idpId) noexcept {
@@ -1329,8 +1329,9 @@ const SyncStoreSpec* lookupSyncStore(const char* raw) noexcept {
     for(const auto& spec:specs)if(!std::strcmp(norm,spec.alias))return &spec;
     return nullptr;
 }
-bool storeLinkExpired(const cJSON* linking,bool supportsLinking) noexcept {
-    if(!supportsLinking||!cJSON_IsObject(linking))return false;
+bool storeLinkInactive(const cJSON* linking,bool supportsLinking) noexcept {
+    if(!supportsLinking)return false;
+    if(!cJSON_IsObject(linking))return true;
     const auto* val=obj(linking,"expiresIn");
     if(!cJSON_IsString(val)||!*val->valuestring)return false;
     char* end=nullptr;
@@ -1412,51 +1413,48 @@ void Cloud::cancelLibrarySync() noexcept {
         librarySyncView_={};librarySyncView_.revision=rev+1;
     }
 }
+void Cloud::finishLibrarySync(LibrarySyncStage stage,const char* message,unsigned page,const char* jwt,const char* device) noexcept {
+    loadPage(CatalogSource::library,page,jwt,device);
+    const unsigned rev=librarySyncView_.revision;
+    librarySyncView_={};
+    librarySyncView_.total=librarySyncView_.failed=syncStoreCount_;
+    librarySyncView_.revision=rev+1;
+    const bool refreshed=library_.state!=CloudState::failed;
+    librarySyncView_.stage=refreshed?stage:LibrarySyncStage::failed;
+    copy(librarySyncView_.message,refreshed?message:"Library refresh failed");
+    syncStoreCount_=0;syncBannerUntil_=0;
+}
 void Cloud::syncLibrary(const char* jwt,const char* device,std::uint64_t now,unsigned page) noexcept {
     if(*session_.id||librarySyncView_.active)return;
-    const auto finishImmediate=[&](LibrarySyncStage stage,const char* message,unsigned total=0,unsigned completed=0,unsigned failed=0) {
-        loadPage(CatalogSource::library,page,jwt,device);
-        const unsigned rev=librarySyncView_.revision;
-        librarySyncView_={};
-        librarySyncView_.stage=stage;
-        librarySyncView_.total=total;
-        librarySyncView_.completed=completed;
-        librarySyncView_.failed=failed;
-        librarySyncView_.active=false;
-        librarySyncView_.revision=rev+1;
-        std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"%s",message);
-        syncStoreCount_=0;syncStarted_=syncNextPoll_=0;
-        syncBannerUntil_=now+librarySyncBannerSec;
-    };
-    if(!jwt||!*jwt){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+    if(!jwt||!*jwt){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
     if(now<syncCooldownUntil_) {
         const unsigned remaining=static_cast<unsigned>(syncCooldownUntil_-now);
         char msg[sizeof(LibrarySyncView::message)];
         std::snprintf(msg,sizeof(msg),"Library refreshed \xC2\xB7 Store sync on cooldown (%u sec)",remaining);
-        finishImmediate(LibrarySyncStage::cooldown,msg);
+        finishLibrarySync(LibrarySyncStage::cooldown,msg,page,jwt,device);
         return;
     }
     auto* root=cJSON_CreateObject();
-    if(!root){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+    if(!root){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
     cJSON_AddStringToObject(root,"query",userAccountQuery);
     char* queryBody=cJSON_PrintUnformatted(root);cJSON_Delete(root);
-    if(!queryBody){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+    if(!queryBody){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
     const auto accountResp=request_(context_,"POST","https://games.geforce.com/graphql",queryBody,jwt,device);
     cJSON_free(queryBody);
-    if(accountResp.error||accountResp.status!=200){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+    if(accountResp.error||accountResp.status!=200){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
     syncStoreCount_=0;
     for(auto& s:syncStores_)s={};
     {
         Json parsed(accountResp);
-        if(!parsed.p||cJSON_GetArraySize(obj(parsed.p,"errors"))){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+        if(!parsed.p||cJSON_GetArraySize(obj(parsed.p,"errors"))){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
         const auto* stores=userAccountStoresArray(parsed.p);
-        if(!stores){finishImmediate(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed");return;}
+        if(!stores){finishLibrarySync(LibrarySyncStage::failed,"Store sync unavailable \xC2\xB7 Library refreshed",page,jwt,device);return;}
         const cJSON* item;
         cJSON_ArrayForEach(item,stores) {
             const auto* spec=lookupSyncStore(str(item,"store"));
             if(!spec)continue;
             const auto* linking=obj(item,"accountLinkingData");
-            if(storeLinkExpired(linking,spec->supportsLinking))continue;
+            if(storeLinkInactive(linking,spec->supportsLinking))continue;
             bool duplicate=false;
             for(unsigned i=0;i<syncStoreCount_;++i)if(!std::strcmp(syncStores_[i].apiName,spec->apiName)){duplicate=true;break;}
             if(duplicate||syncStoreCount_>=maxSyncStores)continue;
@@ -1469,52 +1467,24 @@ void Cloud::syncLibrary(const char* jwt,const char* device,std::uint64_t now,uns
             dst.state=StoreSyncState::pending;
         }
     }
-    if(syncStoreCount_==0){finishImmediate(LibrarySyncStage::done,"Library refreshed");return;}
-    unsigned accepted=0,failedCount=0;
-    bool rateLimited=false;
-    for(unsigned i=0;i<syncStoreCount_;++i) {
-        char url[96];
-        std::snprintf(url,sizeof(url),"https://als.geforcenow.com/v1/sync/%s",syncStores_[i].apiName);
-        const auto r=request_(context_,"POST",url,"{}",jwt,device);
-        if(!r.error&&(r.status==202||r.status==200||r.status==204)) {
-            syncStores_[i].state=StoreSyncState::pending;
-            ++accepted;
-        } else if(!r.error&&r.status==429) {
-            rateLimited=true;
-            syncCooldownUntil_=now+librarySyncCooldownSec;
-            for(unsigned j=i;j<syncStoreCount_;++j){syncStores_[j].state=StoreSyncState::failed;++failedCount;}
-            break;
-        } else {
-            syncStores_[i].state=StoreSyncState::failed;
-            ++failedCount;
-        }
-    }
-    if(accepted==0) {
-        finishImmediate(LibrarySyncStage::failed,
-            rateLimited?"Store sync rate-limited \xC2\xB7 Library refreshed":"Store sync unavailable \xC2\xB7 Library refreshed",
-            syncStoreCount_,0,syncStoreCount_);
-        return;
-    }
-    syncCooldownUntil_=now+librarySyncCooldownSec;
-    syncStarted_=now;
-    syncNextPoll_=now+librarySyncPollSec;
-    syncBannerUntil_=0;
-    syncPage_=0;
+    if(syncStoreCount_==0){finishLibrarySync(LibrarySyncStage::done,"Library refreshed",page,jwt,device);return;}
+    syncPosted_=0;syncStarted_=syncBannerUntil_=0;
     char storesText[64]{};
     formatStoreList(syncStores_[0].label,syncStoreCount_>1?syncStores_[1].label:"",syncStoreCount_,storesText,sizeof(storesText));
     const unsigned rev=librarySyncView_.revision;
     librarySyncView_={};
     librarySyncView_.stage=LibrarySyncStage::syncing;
     librarySyncView_.total=syncStoreCount_;
-    librarySyncView_.completed=0;
-    librarySyncView_.failed=failedCount;
     librarySyncView_.active=true;
     librarySyncView_.revision=rev+1;
     formatSyncingMessage(librarySyncView_.message,sizeof(librarySyncView_.message),storesText,0,syncStoreCount_);
 }
 void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now) noexcept {
     if(!librarySyncView_.active) {
-        if(librarySyncView_.stage!=LibrarySyncStage::idle&&syncBannerUntil_&&now>=syncBannerUntil_) {
+        // The banner time starts here, after the blocking Library refresh that ended the sync.
+        if(librarySyncView_.stage==LibrarySyncStage::idle)return;
+        if(!syncBannerUntil_)syncBannerUntil_=now+librarySyncBannerSec;
+        else if(now>=syncBannerUntil_) {
             const unsigned rev=librarySyncView_.revision;
             librarySyncView_={};librarySyncView_.revision=rev+1;
             syncBannerUntil_=0;
@@ -1523,7 +1493,7 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
     }
     if(*session_.id){cancelLibrarySync();return;}
     if(librarySyncView_.stage==LibrarySyncStage::refreshing) {
-        loadPage(CatalogSource::library,syncPage_,jwt,device);
+        loadPage(CatalogSource::library,0,jwt,device);
         unsigned completed=0,failed=0;
         for(unsigned i=0;i<syncStoreCount_;++i) {
             if(syncStores_[i].state==StoreSyncState::done)++completed;
@@ -1539,7 +1509,10 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
         librarySyncView_.failed=failed;
         librarySyncView_.active=false;
         librarySyncView_.revision=rev+1;
-        if(completed==total&&failed==0) {
+        if(library_.state==CloudState::failed) {
+            librarySyncView_.stage=LibrarySyncStage::failed;
+            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %u of %u stores \xC2\xB7 Library refresh failed",completed,total);
+        } else if(completed==total&&failed==0) {
             librarySyncView_.stage=LibrarySyncStage::done;
             std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %s \xC2\xB7 Library updated",storesText);
         } else if(completed==0&&failed==total) {
@@ -1553,10 +1526,26 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
             std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %u of %u stores \xC2\xB7 Library refreshed",completed,total);
         }
         syncStoreCount_=0;syncStarted_=syncNextPoll_=0;
-        syncBannerUntil_=now+librarySyncBannerSec;
         return;
     }
     if(librarySyncView_.stage!=LibrarySyncStage::syncing)return;
+    if(syncPosted_<syncStoreCount_) {
+        // One request per tick: a launch can run, and cancel the rest, between two stores.
+        auto& store=syncStores_[syncPosted_++];
+        char url[96];
+        std::snprintf(url,sizeof(url),"https://als.geforcenow.com/v1/sync/%s",store.apiName);
+        const auto r=request_(context_,"POST",url,"{}",jwt,device);
+        const bool accepted=!r.error&&(r.status==202||r.status==200||r.status==204),rateLimited=!r.error&&r.status==429;
+        if(accepted||rateLimited)syncCooldownUntil_=now+librarySyncCooldownSec;
+        if(!accepted)store.state=StoreSyncState::failed;
+        if(rateLimited)while(syncPosted_<syncStoreCount_)syncStores_[syncPosted_++].state=StoreSyncState::failed;
+        if(syncPosted_<syncStoreCount_)return;
+        for(unsigned i=0;i<syncStoreCount_;++i)if(syncStores_[i].state!=StoreSyncState::failed)return;
+        finishLibrarySync(LibrarySyncStage::failed,rateLimited?"Store sync rate-limited \xC2\xB7 Library refreshed":"Store sync unavailable \xC2\xB7 Library refreshed",library_.page,jwt,device);
+        return;
+    }
+    // The polling window starts on the first tick after the requests, however long they took.
+    if(!syncStarted_){syncStarted_=now;syncNextPoll_=now+librarySyncPollSec;return;}
     if(now>=syncStarted_+librarySyncTimeoutSec) {
         librarySyncView_.stage=LibrarySyncStage::refreshing;
         librarySyncView_.active=true;
@@ -1589,7 +1578,7 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
                 if(spec&&!std::strcmp(spec->apiName,dst.apiName)){match=item;break;}
             }
             const auto* spec=lookupSyncStore(dst.apiName);
-            if(!match||storeLinkExpired(obj(match,"accountLinkingData"),spec&&spec->supportsLinking)) {
+            if(!match||storeLinkInactive(obj(match,"accountLinkingData"),spec&&spec->supportsLinking)) {
                 dst.state=StoreSyncState::failed;
             } else {
                 const auto* syncing=obj(obj(match,"accountLinkingData"),"accountSyncingData");
@@ -1597,7 +1586,9 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
                 const char* curDate=str(syncing,"syncDate");
                 const bool advanced=syncDateAdvanced(dst.baselineDate,curDate);
                 if(!std::strcmp(curState,"SYNC_SUCCESS")&&advanced)dst.state=StoreSyncState::done;
-                else if(*curState&&std::strcmp(curState,"SYNC_SUCCESS")&&(advanced||std::strcmp(curState,dst.baselineState)))dst.state=StoreSyncState::failed;
+                // NVIDIA documents no state list: a new state without a new date may only mean "running".
+                else if(std::strcmp(curState,"SYNC_SUCCESS")&&*curState&&(advanced||(std::strcmp(curState,dst.baselineState)&&
+                        (std::strstr(curState,"FAIL")||std::strstr(curState,"ERROR")))))dst.state=StoreSyncState::failed;
             }
         }
         if(dst.state==StoreSyncState::done)++completed;

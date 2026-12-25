@@ -20,6 +20,8 @@ unsigned launchStage=0,discoveries=0,expiryStage=0;
 std::string authorizeBody;
 bool manualRegionChecked=false;
 bool launchRecoveryScenario() {return scenario==11||scenario==12;}
+bool syncScenario() {return scenario>=17&&scenario<=19;} // during a sync refresh the game moves (17), leaves (18) or the refresh fails (19)
+unsigned storeSyncs=0;
 bool catalogLaunchScenario() {return launchRecoveryScenario()||scenario==15;}
 bool expiryScenario() {return scenario==14||scenario==15;} // 14: forwarded launch, 15: normal launcher
 bool onlyPartnerAOffered() {
@@ -156,7 +158,12 @@ int sceKernelUsleep(unsigned) {
         if(scenario==15)assert(publishedProviders.count==3&&onlyPartnerAOffered());
         expiryStage=2;command.store(10);
     }
-    if(scenario>=3&&scenario!=10&&!catalogLaunchScenario()&&catalogs==2)command.store(10);
+    if(syncScenario()&&catalogs==2&&launchStage==0){launchStage=1;submit(24,{0});}
+    if(scenario==17&&launches)command.store(10);
+    if((scenario==18||scenario==19)&&publishedCloud.launchError) {
+        assert(!launches&&std::strstr(publishedCloud.message,scenario==18?"the game list changed":"the library refresh failed"));command.store(10);
+    }
+    if(scenario>=3&&scenario!=10&&!catalogLaunchScenario()&&!syncScenario()&&catalogs==2)command.store(10);
     return 0;
 }
 }
@@ -202,6 +209,7 @@ Response Http::request(void*,const char* method,const char* url,const char* body
         }
         return reply(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
     }
+    if(std::strstr(url,"als.geforcenow.com")){++storeSyncs;return reply("{}",503);}
     assert(bearer&&!std::strcmp(bearer,"fixture-cloud")&&device&&std::strlen(device)==36);
     assert(std::strcmp(method,"PUT")&&"Forwarder escape must not resume another cloud game");
     if(std::strstr(url,"https://mes.geforcenow.com/v4/subscriptions?")) {
@@ -221,12 +229,21 @@ Response Http::request(void*,const char* method,const char* url,const char* body
             if(scenario==4)return reply(R"({"data":{"apps":{"items":[]}}})");
             return reply(R"({"data":{"apps":{"items":[{"title":"Fixture","gfn":{"playabilityState":"PLAYABLE"},"variants":[{"id":"42","appStore":"XBOX","gfn":{"status":"AVAILABLE","library":{"status":"MANUAL"}}}]}]}}})");
         }
-        ++catalogs;assert((escaped||scenario==6||scenario==10||catalogLaunchScenario())&&!forwardLaunchMode.load());
-        if(catalogLaunchScenario())return reply(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"title":"Game A","variants":[{"id":"42","appStore":"XBOX","gfn":{"library":{"status":"MANUAL"}}}]},{"title":"Game B","variants":[{"id":"43","appStore":"XBOX","gfn":{"library":{"status":"MANUAL"}}}]}]}}})");
+        if(std::strstr(body,"userAccount"))return reply(R"({"data":{"userAccount":{"storesData":[{"store":"STEAM"}]}}})");
+        ++catalogs;assert((escaped||syncScenario()||scenario==6||scenario==10||catalogLaunchScenario())&&!forwardLaunchMode.load());
+        if(syncScenario()&&catalogs==3) {
+            // Launch 42 while the refresh runs; the new list has it one place further down, or not at all.
+            struct ::Request launch{0,1};std::snprintf(launch.gameId,sizeof(launch.gameId),"42");submit(5,launch);
+            if(scenario==19)return reply("{}",503);
+            return reply(scenario==17?
+                R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"title":"New game","variants":[{"id":"41","appStore":"STEAM","gfn":{"library":{"status":"PLATFORM_SYNC"}}}]},{"title":"Game A","variants":[{"id":"42","appStore":"XBOX","gfn":{"library":{"status":"MANUAL"}}}]}]}}})":
+                R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"title":"New game","variants":[{"id":"41","appStore":"STEAM","gfn":{"library":{"status":"PLATFORM_SYNC"}}}]}]}}})");
+        }
+        if(catalogLaunchScenario()||syncScenario())return reply(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[{"title":"Game A","variants":[{"id":"42","appStore":"XBOX","gfn":{"library":{"status":"MANUAL"}}}]},{"title":"Game B","variants":[{"id":"43","appStore":"XBOX","gfn":{"library":{"status":"MANUAL"}}}]}]}}})");
         return reply(R"({"data":{"apps":{"pageInfo":{"hasNextPage":false,"endCursor":""},"items":[]}}})");
     }
     if(std::string(url)==std::string(allocationOrigin())+"v2/nettestsession") {
-        assert(!std::strcmp(method,"POST")&&!launches&&((catalogLaunchScenario()&&catalogs==2&&!lookups)||(lookups==1&&!catalogs)));
+        assert(!std::strcmp(method,"POST")&&!launches&&((catalogLaunchScenario()&&catalogs==2&&!lookups)||(scenario==17&&catalogs==3)||(lookups==1&&!catalogs)));
         ++networkTests;
         return reply(R"({"requestStatus":{"statusCode":1},"netTestSession":{"sessionId":"fixture-net"}})");
     }
@@ -245,7 +262,7 @@ Response Http::request(void*,const char* method,const char* url,const char* body
         return reply(response.c_str());
     }
     if(!std::strcmp(method,"POST")&&std::string(url)==std::string(allocationOrigin())+"v2/session?keyboardLayout=en-US_qwerty&languageCode=en_US") {
-        ++launches;assert((catalogLaunchScenario()&&catalogs==2&&!lookups)||(lookups==1&&!catalogs));
+        ++launches;assert((catalogLaunchScenario()&&catalogs==2&&!lookups)||(scenario==17&&catalogs==3)||(lookups==1&&!catalogs));
         auto* root=cJSON_Parse(body);assert(root);
         const auto* request=cJSON_GetObjectItemCaseSensitive(root,"sessionRequestData");
         assert(cJSON_GetObjectItemCaseSensitive(request,"appId")->valueint==42);
@@ -280,7 +297,7 @@ static void runScenario(unsigned value) {
     deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     const char* args[]={"--gfn-app-id","42","--store","XBOX"};
     launchArgs=opennow::forwarder::parseLaunchArgs(4,args);forwardLaunchMode.store(true);
-    if(scenario==6||scenario==10||scenario==13||catalogLaunchScenario()){launchArgs={};forwardLaunchMode.store(false);}
+    if(scenario==6||scenario==10||scenario==13||catalogLaunchScenario()||syncScenario()){launchArgs={};forwardLaunchMode.store(false);}
     worker(nullptr);assert(stopped);
     if(scenario<=2)assert(launches==1&&lookups==1&&networkTests==1&&!catalogs&&!sessionLists&&deletes==1&&publishedLaunch==settings);
     if(scenario==1)assert(refreshes==3);
@@ -298,6 +315,7 @@ static void runScenario(unsigned value) {
     if(scenario==10)assert(regionStage==2&&manualRegionChecked&&catalogs==2&&!lookups&&!launches&&!networkTests&&!sessionLists&&!deletes);
     if(scenario==11)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!deletes&&!publishedSession);
     if(scenario==12)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!sessionLists&&!deletes&&!publishedSession);
+    if(syncScenario())assert(storeSyncs==1&&catalogs==3&&launches==(scenario==17?1:0));
     if(expiryScenario())assert(expiryStage==2&&launches==1&&deletes==1);
     if(scenario==14)assert(lookups==1&&!catalogs&&!discoveries);
     if(scenario==15)assert(!lookups&&catalogs==2&&discoveries==1);
@@ -307,7 +325,7 @@ static void runScenario(unsigned value) {
     std::filesystem::remove_all(testRoot);
 }
 int main() {
-    for(unsigned scenario=0;scenario<17;++scenario) {
+    for(unsigned scenario=0;scenario<20;++scenario) {
         const pid_t child=fork();assert(child>=0);
         if(!child){runScenario(scenario);std::exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

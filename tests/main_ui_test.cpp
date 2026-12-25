@@ -287,7 +287,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     {
         Request request;
         press(PS5_PAD_BUTTON_SQUARE);
-        assert(take(request)==22&&request.index==0);
+        assert(take(request)==24&&request.index==0);
     }
     // While a library store sync is active, pressing Square on Library is ignored.
     publishedLibrarySync.stage=opennow::LibrarySyncStage::syncing;
@@ -306,6 +306,29 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     }
     publishedLibrarySync={};
     ++publishedLibrarySync.revision;
+    {   // A background refresh that inserts a game keeps the open details, and Cross names that game.
+        const auto before=publishedLibrary;
+        press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_CROSS);
+        assert(detailOpen&&browsers[0].focus==1);
+        for(unsigned i=before.count;i>0;--i)publishedLibrary.games[i]=before.games[i-1];
+        game(publishedLibrary,0,"Aardvark","GOG",true);std::snprintf(publishedLibrary.games[0].id,sizeof(publishedLibrary.games[0].id),"999");
+        ++publishedLibrary.count;++publishedLibrary.revision;
+        testButtons=0;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==2);
+        Request request;
+        press(PS5_PAD_BUTTON_CROSS);
+        assert(take(request)==5&&request.index==2&&!std::strcmp(request.gameId,before.games[1].id));
+        // Gone from the list: the details close.
+        press(PS5_PAD_BUTTON_CROSS);assert(detailOpen);
+        const unsigned revision=publishedLibrary.revision;
+        publishedLibrary=before;publishedLibrary.revision=revision+1;
+        std::snprintf(publishedLibrary.games[1].id,sizeof(publishedLibrary.games[1].id),"998");
+        testButtons=0;draw(canvas);assert(!detailOpen);
+        publishedLibrary=before;publishedLibrary.revision=revision+2;
+        testButtons=0;draw(canvas);
+        hasLastLaunch=false;browsers[0].focus=0;
+        testButtons=0;draw(canvas);
+    }
 
     press(PS5_PAD_BUTTON_R1);
     assert(section==Section::browse&&browsers[1].focus==0&&browsers[0].focus==0&&current()==Screen::grid);
