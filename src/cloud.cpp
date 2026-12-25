@@ -1329,9 +1329,9 @@ const SyncStoreSpec* lookupSyncStore(const char* raw) noexcept {
     for(const auto& spec:specs)if(!std::strcmp(norm,spec.alias))return &spec;
     return nullptr;
 }
-bool storeLinkInactive(const cJSON* linking,bool supportsLinking) noexcept {
-    if(!supportsLinking)return false;
-    if(!cJSON_IsObject(linking))return true;
+bool storeLinkExpired(const cJSON* linking,bool supportsLinking) noexcept {
+    // The storesData entry is the link itself: its linking data is optional, also for a connected store.
+    if(!supportsLinking||!cJSON_IsObject(linking))return false;
     const auto* val=obj(linking,"expiresIn");
     if(!cJSON_IsString(val)||!*val->valuestring)return false;
     char* end=nullptr;
@@ -1454,7 +1454,7 @@ void Cloud::syncLibrary(const char* jwt,const char* device,std::uint64_t now,uns
             const auto* spec=lookupSyncStore(str(item,"store"));
             if(!spec)continue;
             const auto* linking=obj(item,"accountLinkingData");
-            if(storeLinkInactive(linking,spec->supportsLinking))continue;
+            if(storeLinkExpired(linking,spec->supportsLinking))continue;
             bool duplicate=false;
             for(unsigned i=0;i<syncStoreCount_;++i)if(!std::strcmp(syncStores_[i].apiName,spec->apiName)){duplicate=true;break;}
             if(duplicate||syncStoreCount_>=maxSyncStores)continue;
@@ -1509,22 +1509,14 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
         librarySyncView_.failed=failed;
         librarySyncView_.active=false;
         librarySyncView_.revision=rev+1;
-        if(library_.state==CloudState::failed) {
-            librarySyncView_.stage=LibrarySyncStage::failed;
-            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %u of %u stores \xC2\xB7 Library refresh failed",completed,total);
-        } else if(completed==total&&failed==0) {
-            librarySyncView_.stage=LibrarySyncStage::done;
-            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %s \xC2\xB7 Library updated",storesText);
-        } else if(completed==0&&failed==total) {
-            librarySyncView_.stage=LibrarySyncStage::failed;
-            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Store sync failed \xC2\xB7 Library refreshed");
-        } else if(completed==0&&failed==0) {
-            librarySyncView_.stage=LibrarySyncStage::partial;
-            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Sync still running on NVIDIA \xC2\xB7 Library refreshed");
-        } else {
-            librarySyncView_.stage=LibrarySyncStage::partial;
-            std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"Synced %u of %u stores \xC2\xB7 Library refreshed",completed,total);
-        }
+        // What is known of the stores, then of the Library: neither result stands for the other.
+        const bool refreshed=library_.state!=CloudState::failed,allSynced=completed==total;
+        librarySyncView_.stage=!refreshed||failed==total?LibrarySyncStage::failed:allSynced?LibrarySyncStage::done:LibrarySyncStage::partial;
+        char stores[96];
+        if(allSynced)std::snprintf(stores,sizeof(stores),"Synced %s",storesText);
+        else if(completed)std::snprintf(stores,sizeof(stores),"Synced %u of %u stores",completed,total);
+        else copy(stores,failed==total?"Store sync failed":"Store sync not confirmed");
+        std::snprintf(librarySyncView_.message,sizeof(librarySyncView_.message),"%s \xC2\xB7 Library %s",stores,!refreshed?"refresh failed":allSynced?"updated":"refreshed");
         syncStoreCount_=0;syncStarted_=syncNextPoll_=0;
         return;
     }
@@ -1535,7 +1527,8 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
         char url[96];
         std::snprintf(url,sizeof(url),"https://als.geforcenow.com/v1/sync/%s",store.apiName);
         const auto r=request_(context_,"POST",url,"{}",jwt,device);
-        const bool accepted=!r.error&&(r.status==202||r.status==200||r.status==204),rateLimited=!r.error&&r.status==429;
+        // No answer is not a refusal: the sync may run, so polling decides and the cooldown applies.
+        const bool accepted=r.error||r.status==202||r.status==200||r.status==204,rateLimited=!r.error&&r.status==429;
         if(accepted||rateLimited)syncCooldownUntil_=now+librarySyncCooldownSec;
         if(!accepted)store.state=StoreSyncState::failed;
         if(rateLimited)while(syncPosted_<syncStoreCount_)syncStores_[syncPosted_++].state=StoreSyncState::failed;
@@ -1578,7 +1571,7 @@ void Cloud::tickLibrarySync(const char* jwt,const char* device,std::uint64_t now
                 if(spec&&!std::strcmp(spec->apiName,dst.apiName)){match=item;break;}
             }
             const auto* spec=lookupSyncStore(dst.apiName);
-            if(!match||storeLinkInactive(obj(match,"accountLinkingData"),spec&&spec->supportsLinking)) {
+            if(!match||storeLinkExpired(obj(match,"accountLinkingData"),spec&&spec->supportsLinking)) {
                 dst.state=StoreSyncState::failed;
             } else {
                 const auto* syncing=obj(obj(match,"accountLinkingData"),"accountSyncingData");

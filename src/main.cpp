@@ -2168,6 +2168,8 @@ bool draw(ps5::demo::Canvas& c) noexcept {
             }
         }
     }
+    // Save the ID of an entry focused in this frame: the next one may already bring another list.
+    syncBrowser(Section::library,lv);syncBrowser(Section::browse,cv);
     screen=keyboard.open?Screen::keyboard:screenNow();
     if(confirmSignOut&&screen!=Screen::settings)confirmSignOut=false;
     // The touchpad notice is drawn by the overlay for a moment after Options + L3.

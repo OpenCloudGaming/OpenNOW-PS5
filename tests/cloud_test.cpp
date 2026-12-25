@@ -1314,6 +1314,7 @@ int main(){
    const char* userAccountError=nullptr;
    std::vector<std::string> alsUrls,alsBodies;
    std::map<std::string,long> alsStatuses;
+   const char* alsError=nullptr;
    unsigned accountQueries=0,libraryQueries=0,sessionCalls=0;
    long libraryStatus=200;
    std::string lastCatalogBody;
@@ -1324,7 +1325,7 @@ int main(){
     if(std::strstr(url,"als.geforcenow.com/v1/sync/")) {
      m.alsUrls.emplace_back(url);m.alsBodies.emplace_back(body?body:"");
      long status=202;if(auto it=m.alsStatuses.find(url);it!=m.alsStatuses.end())status=it->second;
-     auto r=response("{}");r.status=status;return r;
+     auto r=response("{}");r.status=status;r.error=m.alsError;return r;
     }
     if(std::strstr(url,"graphql")) {
      if(body&&std::strstr(body,"userAccount")) {
@@ -1404,7 +1405,7 @@ int main(){
   assert(client.librarySync().stage==LibrarySyncStage::refreshing);
   client.tickLibrarySync("fixture-jwt","fixture-device",231);
   assert(client.librarySync().stage==LibrarySyncStage::partial&&!client.librarySync().active);
-  assert(!std::strcmp(client.librarySync().message,"Sync still running on NVIDIA \xC2\xB7 Library refreshed"));
+  assert(!std::strcmp(client.librarySync().message,"Store sync not confirmed \xC2\xB7 Library refreshed"));
   // HTTP 429 rate-limit stops further POSTs, sets cooldown, refreshes library.
   sm.userAccount=R"({"data":{"userAccount":{"storesData":[
    {"store":"STEAM","accountLinkingData":{"expiresIn":"-1","accountSyncingData":{"syncState":"SYNC_SUCCESS","syncDate":"2026-12-20T10:00:01.000Z"}}},
@@ -1455,7 +1456,7 @@ int main(){
   // The refresh fails: the result says so, and stays 6 s from the first tick after that slow request.
   sm.libraryStatus=503;tick(767);
   assert(client.librarySync().stage==LibrarySyncStage::failed&&!client.librarySync().active&&client.librarySync().total==2);
-  assert(!std::strcmp(client.librarySync().message,"Synced 0 of 2 stores \xC2\xB7 Library refresh failed"));
+  assert(!std::strcmp(client.librarySync().message,"Store sync not confirmed \xC2\xB7 Library refresh failed"));
   tick(787);tick(792);assert(client.librarySync().stage==LibrarySyncStage::failed);
   tick(793);assert(client.librarySync().stage==LibrarySyncStage::idle);
   // The same when nothing can be synced, or during the cooldown.
@@ -1477,9 +1478,25 @@ int main(){
   tick(1002);assert(client.librarySync().stage==LibrarySyncStage::syncing&&!client.librarySync().failed);
   sm.userAccount=std::string(R"({"data":{"userAccount":{"storesData":[)")+linked("STEAM","SYNC_FAILED","2026-12-20T10:00:00Z")+"]}}}";
   tick(1004);assert(client.librarySync().stage==LibrarySyncStage::refreshing&&client.librarySync().failed==1);
-  // A store without a link is not asked to sync.
-  fresh((steam+R"(,{"store":"XBOX","accountLinkingData":null},{"store":"GOG"})").c_str());sync(1100);
-  assert(sm.alsUrls.size()==1&&sm.alsUrls[0].ends_with("/STEAM")&&client.librarySync().total==1);
+  // The entry is the link: missing link data or expiry does not exclude a store, an expired link does, except on Steam.
+  fresh(R"({"store":"STEAM","accountLinkingData":{"expiresIn":"-120"}},{"store":"XBOX","accountLinkingData":null},{"store":"GOG","accountLinkingData":{"expiresIn":null}},{"store":"UPLAY","accountLinkingData":{"expiresIn":"-2"}})");
+  sync(1100);
+  assert(sm.alsUrls.size()==3&&sm.alsUrls[0].ends_with("/STEAM")&&sm.alsUrls[1].ends_with("/XBOX")&&sm.alsUrls[2].ends_with("/GOG"));
+  // Lost answers: polling still finds a sync that ran, and the cooldown stops a second request.
+  fresh(steam.c_str());sm.alsError="Timeout was reached";sync(1200);
+  assert(client.librarySync().active&&!client.librarySync().failed);
+  sm.userAccount=std::string(R"({"data":{"userAccount":{"storesData":[)")+linked("STEAM","SYNC_SUCCESS","2026-12-20T10:00:05Z")+"]}}}";
+  tick(1202);tick(1203);
+  assert(client.librarySync().stage==LibrarySyncStage::done);
+  sync(1210);assert(sm.alsUrls.size()==1&&client.librarySync().stage==LibrarySyncStage::cooldown);
+  // An accepted sync that no poll could observe is not called running, done or failed.
+  fresh(steam.c_str());sm.alsError=nullptr;sync(1300);
+  sm.userAccountStatus=500;tick(1302);tick(1330);tick(1331);sm.userAccountStatus=200;
+  assert(client.librarySync().stage==LibrarySyncStage::partial&&!std::strcmp(client.librarySync().message,"Store sync not confirmed \xC2\xB7 Library refreshed"));
+  // A refusal is an answer: failed at once, and another press may try again.
+  fresh(steam.c_str());sm.alsStatuses["https://als.geforcenow.com/v1/sync/STEAM"]=503;sync(1400);
+  assert(client.librarySync().stage==LibrarySyncStage::failed&&!std::strcmp(client.librarySync().message,"Store sync unavailable \xC2\xB7 Library refreshed"));
+  sm.alsStatuses.clear();sync(1401);assert(sm.alsUrls.size()==2&&client.librarySync().active);
  }
  puts("Catalog and cloud lifecycle regressions passed");
 }

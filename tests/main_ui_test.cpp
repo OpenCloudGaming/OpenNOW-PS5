@@ -326,6 +326,24 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
         testButtons=0;draw(canvas);assert(!detailOpen);
         publishedLibrary=before;publishedLibrary.revision=revision+2;
         testButtons=0;draw(canvas);
+        // Dungeons II is on Xbox (2) and Steam (7): a refresh in the very next frame keeps the store just chosen.
+        const auto refresh=[&]{++publishedLibrary.revision;testButtons=0;draw(canvas);};
+        const auto savedChoices=storeChoices;storeChoices={};
+        browsers[0].focus=2;testButtons=0;draw(canvas);
+        testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==2);
+        testButtons=PS5_PAD_BUTTON_RIGHT;draw(canvas);
+        assert(browsers[0].focus==7);
+        refresh();assert(detailOpen&&browsers[0].focus==7);
+        press(PS5_PAD_BUTTON_CROSS);
+        assert(take(request)==5&&!std::strcmp(request.gameId,before.games[7].id));
+        // The same when opening the details picks the remembered store (Steam) from the Xbox entry.
+        browsers[0].focus=2;testButtons=0;draw(canvas);
+        testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==7);
+        refresh();assert(detailOpen&&browsers[0].focus==7);
+        press(PS5_PAD_BUTTON_CIRCLE);assert(!detailOpen);
+        storeChoices=savedChoices;
         hasLastLaunch=false;browsers[0].focus=0;
         testButtons=0;draw(canvas);
     }
