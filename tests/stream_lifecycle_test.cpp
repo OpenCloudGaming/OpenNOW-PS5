@@ -48,6 +48,7 @@ void* dataContext = nullptr;
 void (*localIce)(char*, void*) = nullptr;
 void* localIceContext = nullptr;
 WebSocketClient* websocket = nullptr;
+bool holdWrites = false;
 constexpr const char* answer =
     "v=0\r\na=group:BUNDLE video audio datachannel\r\n"
     "a=ice-ufrag:test\r\na=ice-pwd:test-password\r\n"
@@ -112,11 +113,14 @@ bool WebSocketClient::connect() {
     connected_ = socketStarts; last_error_ = "mock connect failure"; return connected_;
 }
 void WebSocketClient::disconnect() { connected_ = false; }
-void WebSocketClient::send_message(const std::string& message) { outbound.push_back(message); }
+void WebSocketClient::send_message(const std::string& message) { outbound.push_back(message); tx_queue_.enqueue({0}); }
 void WebSocketClient::poll() {
     inPoll = true;
     if (dropSocket) { connected_ = false; last_error_ = "mock socket loss"; dropSocket = false; }
     if (!incoming.empty()) { auto message = std::move(incoming); incoming.clear(); on_message_(message); }
+    if (connected_ && !holdWrites)
+        tx_queue_.drain([](const uint8_t*, size_t size) { return opennow::websocket::WriteQueue::WriteResult{opennow::websocket::WriteQueue::WriteStatus::Progress, size}; },
+            [] { return opennow::websocket::WriteQueue::Clock::now(); });
     inPoll = false;
 }
 
@@ -273,6 +277,41 @@ void peerRemovedRecovery() {
     incoming = peerRemoved;
     stream.tick(1000000);
     assert(!stream.failed());
+    stream.stop();
+    clean();
+}
+
+// An answer that never left the queue is not an answer: losing signaling then ends the stream as one that never started.
+void unwrittenAnswer() {
+    opennow::Media media;
+    opennow::Stream stream(media);
+    for (bool removed : {false, true}) {
+        assert(stream.start(session(), "test"));
+        diagnostics.clear();
+        holdWrites = true;
+        queuePayload("sdp", answer);
+        stream.tick(1000000);
+        assert(!stream.failed() && !stream.answered());
+        if (removed) incoming = peerRemoved;
+        else dropSocket = true;
+        stream.tick(1100000);
+        assert(stream.failed() && !stream.active() && !stream.answered());
+        assert(!std::strcmp(stream.status(), removed ? "Signaling: peerRemoved" : "Signaling: mock socket loss"));
+        assert(std::none_of(diagnostics.begin(), diagnostics.end(), [](const auto& note) { return note.rfind("SIGNALING ", 0) == 0; }));
+        clean();
+        holdWrites = false;
+    }
+    // Written late, it counts: the media goes on without signaling.
+    assert(stream.start(session(), "test"));
+    holdWrites = true;
+    queuePayload("sdp", answer);
+    stream.tick(1000000);
+    holdWrites = false;
+    stream.tick(1100000);
+    assert(stream.answered());
+    dropSocket = true;
+    stream.tick(1200000);
+    assert(!stream.failed() && stream.active() && stream.answered());
     stream.stop();
     clean();
 }
@@ -569,6 +608,7 @@ int main() {
     assert(stream.failed());
     clean();
     peerRemovedRecovery();
+    unwrittenAnswer();
     inputHeartbeatBackpressure();
     closeDiagnostics();
 

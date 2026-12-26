@@ -31,8 +31,8 @@ public:
  void stop();
  bool active() const {return pc_||ws_||runtimeReady_;}
  bool failed() const {return failed_;}
- // The offer was answered. Kept after a failure, until stop(): a stream that fails without it never started.
- bool answered() const {return answerSent_;}
+ // The answer was written to the signaling socket. Kept after a failure, until stop(): a stream that fails without it never started.
+ bool answered() const {return answerWritten_;}
  bool inputReady() const {return inputReady_&&pc_;}
  const char* status() const {return status_;}
  const SessionTimer& sessionTimer() const {return sessionTimer_;}
@@ -55,7 +55,9 @@ private:
  static void dataOpen(void*);static void dataClose(void*);
  Media& media_;PeerConnection* pc_=nullptr;WebSocketClient* ws_=nullptr;
  StreamSettings settings_{};Session session_{};char status_[192]{};std::string name_;int peerId_=0,remoteId_=1,ack_=0,protocol_=2;
- bool failed_=false,runtimeReady_=false,answerSent_=false,inputReady_=false;std::vector<std::string> candidates_,remoteCandidates_;
+ bool failed_=false,runtimeReady_=false,answerSent_=false,answerWritten_=false,inputReady_=false;std::vector<std::string> candidates_,remoteCandidates_;
+ // answerSent_: queued, which orders the negotiation. answerWritten_: frame answerFrame_ left the queue.
+ std::uint64_t answerFrame_=0;
  std::string candidateMid_;int candidateMLine_=0;unsigned localCandidates_=0,remoteCandidateCount_=0;
  std::uint64_t nextHeartbeat_=0,started_=0,lastInput_=0,nextChannelAttempt_=0;
  unsigned channelRequests_=0;

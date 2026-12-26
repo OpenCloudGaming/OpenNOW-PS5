@@ -30,6 +30,9 @@ public:
     void set_max_incoming_message(size_t bytes) { max_incoming_ = bytes; }
     void set_custom_headers(const std::vector<std::string>& headers) { custom_headers_ = headers; }
     bool is_connected() const { return connected_; }
+    // Outgoing frames written to the socket, and those plus the ones still queued. Kept after a loss.
+    uint64_t frames_written() const { return tx_queue_.written(); }
+    uint64_t frames_queued() const { return tx_queue_.queued(); }
     std::string get_last_error() const { return last_error_; }
 
 private:
