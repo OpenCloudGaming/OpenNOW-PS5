@@ -611,6 +611,44 @@ bool Cloud::fetchProviders(ProviderView& out) noexcept {
     out.error[0]=0;
     return true;
 }
+bool parseGameLanguages(const Response& r,GameLanguageView& out) noexcept {
+    if(r.error||r.status!=200)return false;
+    Json j(r);
+    if(!j.p)return false;
+    if(const auto* errors=obj(j.p,"errors");cJSON_IsArray(errors)&&cJSON_GetArraySize(errors)>0)return false;
+    const cJSON* items=obj(obj(j.p,"data"),"overallGfnSupportedLanguages");
+    if(!cJSON_IsArray(items))return false;
+    const int size=cJSON_GetArraySize(items);
+    if(size<=0||size>static_cast<int>(maxGameLanguages))return false;
+    GameLanguageView parsed;
+    const cJSON* entry;
+    cJSON_ArrayForEach(entry,items) {
+        const cJSON* value=obj(entry,"language");
+        if(!cJSON_IsString(value)||!validGameLanguage(value->valuestring))return false;
+        bool duplicate=false;
+        for(unsigned i=0;i<parsed.count;++i)if(!std::strcmp(parsed.items[i],value->valuestring)){duplicate=true;break;}
+        if(duplicate)continue;
+        if(parsed.count>=maxGameLanguages)return false;
+        copy(parsed.items[parsed.count++],value->valuestring);
+    }
+    if(!parsed.count)return false;
+    parsed.loaded=true;
+    parsed.loading=false;
+    out=parsed;
+    return true;
+}
+bool Cloud::fetchGameLanguages(GameLanguageView& out) noexcept {
+    static constexpr const char* query="{\"query\":\"{ overallGfnSupportedLanguages { language } }\"}";
+    auto r=request_(context_,"POST",publicGraphqlUrl,query,nullptr,nullptr);
+    GameLanguageView parsed;
+    if(r.error||!parseGameLanguages(r,parsed)) {
+        out.loading=false;
+        copy(out.error,r.error&&*r.error?r.error:"Unable to load supported languages");
+        return false;
+    }
+    out=parsed;
+    return true;
+}
 bool Cloud::selectRegion(const char* name) noexcept {
     if(!validRegionName(name)||*session_.id||view_.state==CloudState::starting||view_.state==CloudState::queued||view_.state==CloudState::ready)return false;
     if(std::strcmp(name,network_.preferred)) {
@@ -890,7 +928,7 @@ void Cloud::start(const Game& game,const char* jwt,const char* device,std::uint6
      cJSON_AddNumberToObject(display,"desiredContentMaxLuminance",1000);cJSON_AddNumberToObject(display,"desiredContentMinLuminance",0);cJSON_AddNumberToObject(display,"desiredContentMaxFrameAverageLuminance",400);
     }else cJSON_AddNullToObject(monitor,"displayData");cJSON_AddNullToObject(monitor,"hdr10PlusGamingData");
     char* body=cJSON_PrintUnformatted(root);cJSON_Delete(root);if(!body){failLaunch("Out of memory");return;}
-    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=en_US",allocationBase_,keyboardLayout_);
+    char url[768];std::snprintf(url,sizeof(url),"%sv2/session?keyboardLayout=%s&languageCode=%s",allocationBase_,keyboardLayout_,effectiveGameLanguage(settings.game_language));
     view_.state=CloudState::starting;
     auto r=request_(context_,"POST",url,body,jwt,device);cJSON_free(body);parseSession(r);nextPoll_=now+3;
     if(!*session_.id&&(r.error||(r.status>=200&&r.status<300)||r.status==408||r.status==425||r.status==429||r.status>=500))recoveryBlocked_=true;
@@ -1048,7 +1086,7 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
         const char* keys[]={"wssignaling","SubSessionId","surroundAudioInfo","GSStreamerType"};const char* values[]={"1",subSession,count.c_str(),"WebRTC"};
         for(unsigned i=0;i<4;++i){auto* entry=cJSON_CreateObject();cJSON_AddStringToObject(entry,"key",keys[i]);cJSON_AddStringToObject(entry,"value",values[i]);cJSON_AddItemToArray(entries,entry);}
         char* encoded=cJSON_PrintUnformatted(body);cJSON_Delete(body);if(!encoded)return failed("Out of memory resuming the existing session");
-        std::snprintf(url,sizeof(url),"%sv2/session/%s?keyboardLayout=%s&languageCode=en_US",controlBase_,session_.id,keyboardLayout_);
+        std::snprintf(url,sizeof(url),"%sv2/session/%s?keyboardLayout=%s&languageCode=%s",controlBase_,session_.id,keyboardLayout_,effectiveGameLanguage(*settings.game_language?settings.game_language:gameLanguage_));
         auto resumed=request_(context_,"PUT",url,encoded,jwt,device);cJSON_free(encoded);Json result(resumed);const auto* statusData=obj(result.p,"requestStatus");
         const bool notPaused=number(statusData,"statusCode")==34||containsInsensitive(str(statusData,"statusDescription"),"SESSION_NOT_PAUSED");
         if(resumed.error||resumed.status==401||resumed.status==403||(!notPaused&&(resumed.status<200||resumed.status>=300||number(statusData,"statusCode")!=1)))return failed("Cloud session resume failed. The existing session is retained");

@@ -10,6 +10,7 @@
 #include "classic_stream.hpp"
 #include "cloud.hpp"
 #include "gfn.hpp"
+#include "language.hpp"
 #include "stream/stream_settings.hpp"
 #include <cstddef>
 #include <string>
@@ -34,6 +35,7 @@ struct ProbeTarget {
     // enablePersistingInGameSettings: as the WebRTC request, the user's "keep game settings"
     // combined with the title's support (the launcher sets it; probes keep upstream's true).
     bool persistGameSettings=true;
+    char gameLanguage[gameLanguageSize]{};
 };
 // Parses the optional marker-file text: "3840x2160@120", optionally followed by
 // any of "sdr" (no HDR, 10-bit kept), "8bit" (no HDR, 8-bit), "hdr", "hevc" (codec hint),

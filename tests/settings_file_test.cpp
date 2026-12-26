@@ -132,6 +132,29 @@ Bytes current(const settingsFile::Saved& saved) {
     return bytes;
 }
 
+Bytes version10(const settingsFile::Saved& saved) {
+    auto bytes=current(saved);
+    bytes.resize(440);set32(bytes,4,10);
+    std::fill(bytes.begin()+212,bytes.end(),0);
+    std::memcpy(bytes.data()+212,saved.regionProvider,std::strlen(saved.regionProvider));
+    std::memcpy(bytes.data()+308,saved.partnerRegion,std::strlen(saved.partnerRegion));
+    sign(bytes);
+    return bytes;
+}
+
+Bytes version11(const settingsFile::Saved& saved) {
+    auto bytes=current(saved);
+    bytes.resize(504);set32(bytes,4,11);
+    std::fill(bytes.begin()+212,bytes.end(),0);
+    if(*saved.regionProvider&&!isDefaultProvider(saved.regionProvider)&&*saved.partnerRegion) {
+        std::memcpy(bytes.data()+212,saved.regionProvider,std::strlen(saved.regionProvider));
+        std::memcpy(bytes.data()+308,saved.partnerRegion,std::strlen(saved.partnerRegion));
+    }
+    std::memcpy(bytes.data()+436,saved.settings.game_language,std::strlen(saved.settings.game_language));
+    sign(bytes);
+    return bytes;
+}
+
 void assertDefault(const settingsFile::Saved& saved) {
     assert(!saved.hasSettings&&saved.settings==StreamSettings{}&&saved.artworkCache&&!*saved.region&&saved.confirmClose);
 }
@@ -240,6 +263,29 @@ int main() {
         // With no partner region the record is a plain v9 again.
         partner.partnerRegion[0]=0;
         assert(settingsFile::save(path.c_str(),partner)==0&&readRaw(path)==current(global));
+        // Non-default game_language writes v11; v9 and v10 load as en_US (empty).
+        auto ru=global;setGameLanguage(ru.settings.game_language,"ru_RU");
+        const auto v11Plain=version11(ru);
+        assert(settingsFile::save(path.c_str(),ru)==0&&readRaw(path)==v11Plain);
+        assert(settingsFile::load(path.c_str(),reloaded)==settingsFile::Status::loaded&&!std::strcmp(reloaded.settings.game_language,"ru_RU")&&!*reloaded.regionProvider);
+        auto ruPartner=global;
+        std::snprintf(ruPartner.partnerRegion,sizeof(ruPartner.partnerRegion),"Caucasus South");
+        std::snprintf(ruPartner.regionProvider,sizeof(ruPartner.regionProvider),"partner_A");
+        setGameLanguage(ruPartner.settings.game_language,"ru_RU");
+        const auto v11Partner=version11(ruPartner);
+        assert(settingsFile::save(path.c_str(),ruPartner)==0&&readRaw(path)==v11Partner);
+        assert(settingsFile::load(path.c_str(),reloaded)==settingsFile::Status::loaded&&!std::strcmp(reloaded.settings.game_language,"ru_RU")&&!std::strcmp(reloaded.partnerRegion,"Caucasus South"));
+        // Corrupt v11 cases.
+        auto badLang=v11Partner;std::fill(badLang.begin()+436,badLang.begin()+500,0);std::memcpy(badLang.data()+436,"auto",4);sign(badLang);assertCorrupt(path,badLang);
+        badLang=v11Partner;std::fill(badLang.begin()+436,badLang.begin()+500,0);std::memcpy(badLang.data()+436,"en/US",5);sign(badLang);assertCorrupt(path,badLang);
+        auto noTerm=v11Partner;std::fill(noTerm.begin()+436,noTerm.begin()+500,'a');sign(noTerm);assertCorrupt(path,noTerm);
+        auto orphan=v11Partner;std::fill(orphan.begin()+212,orphan.begin()+308,0);sign(orphan);assertCorrupt(path,orphan);
+        // Reverting to en_US writes v10 (with partner region) or v9 (without).
+        setGameLanguage(ruPartner.settings.game_language,"en_US");
+        assert(settingsFile::save(path.c_str(),ruPartner)==0&&readRaw(path)==version10(ruPartner));
+        assert(settingsFile::load(path.c_str(),reloaded)==settingsFile::Status::loaded&&!*reloaded.settings.game_language);
+        setGameLanguage(ru.settings.game_language,"en_US");
+        assert(settingsFile::save(path.c_str(),ru)==0&&readRaw(path)==current(global));
     }
     assertRoundtrip(path,{true,{}});
     for(auto mode:{VideoMode::h264Software,VideoMode::h264Hardware,VideoMode::hevcMain10SdrHardware,VideoMode::hevcMain10HdrHardware})
@@ -472,6 +518,8 @@ int main() {
     settings={};settings.vibration_intensity=101;invalid.push_back(settings);
     settings={};settings.mouse_sensitivity=9;invalid.push_back(settings);
     settings={};settings.mouse_sensitivity=301;invalid.push_back(settings);
+    settings={};std::snprintf(settings.game_language,sizeof(settings.game_language),"auto");invalid.push_back(settings);
+    settings={};std::snprintf(settings.game_language,sizeof(settings.game_language),"en/US");invalid.push_back(settings);
     for(const auto& bad:invalid)
         for(bool hasSettings:{false,true}) {
             assert(settingsFile::save(path.c_str(),{hasSettings,bad,false})==EINVAL);

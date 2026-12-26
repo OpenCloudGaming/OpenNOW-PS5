@@ -1421,7 +1421,7 @@ void controllerPane(Canvas& c, const Model& m) {
     constexpr const char* descriptions[]={"Ignore small movements from stick drift. Default: 5%.","Ignore small movements from stick drift. Default: 5%.",
         "How strongly game rumble plays on the controller. 0% turns it off. Default: 100%.","Pointer speed when the controller moves the mouse. Default: 100%."};
     float y=rowsTop;
-    const float h=84, rx=rowsX+rowsW-22;
+    const float h=74, rx=rowsX+rowsW-22;
     for(unsigned i=0;i<4;++i,y+=h+4) {
         const auto row=static_cast<ControllerRow>(i);
         const int value=*controllerValue(draft,row);
@@ -1434,6 +1434,20 @@ void controllerPane(Canvas& c, const Model& m) {
     rowText(c,rowsX,y,h,"Persistent in-game settings","Keep in-game graphics settings between sessions. Only affects games that support it; applies to new sessions.",
         muted,draft.persist_game_settings!=saved.persist_game_settings,face,1000);
     toggle(c,m,1,rx,y+h/2,draft.persist_game_settings);
+    y+=h+4;
+    const unsigned langRow=static_cast<unsigned>(ControllerRow::inGameLanguage);
+    static const GameLanguageView emptyLangs;
+    const auto& langs=m.languages?*m.languages:emptyLangs;
+    char langLabel[96];
+    gameLanguageLabel(effectiveGameLanguage(draft.game_language),langLabel,sizeof(langLabel));
+    const bool langFailed=!langs.loaded&&!langs.loading&&*langs.error;
+    const char* langDesc=langs.loading?"Loading supported languages from GeForce NOW\xE2\x80\xA6 Applies to new sessions.":
+        langFailed?"Couldn\xE2\x80\x99t load language list \xC2\xB7 press Cross to retry. Applies to new sessions.":
+        gameLanguageHint;
+    const bool langDirty=std::strcmp(effectiveGameLanguage(draft.game_language),effectiveGameLanguage(saved.game_language))!=0;
+    rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==langRow);
+    rowText(c,rowsX,y,h,"Game language",langDesc,langFailed?yellow:muted,langDirty,face,gameLanguageTextWidth);
+    valuePill(c,rx,y+h/2,langLabel,false);
     y+=h+4;
     const unsigned swapRow=static_cast<unsigned>(ControllerRow::swapCrossCircle);
     rowFrame(c,m,rowsX,y,rowsW,h,m.settingsContent&&m.settingsRow==swapRow);
@@ -1701,9 +1715,13 @@ void settings(Canvas& c, const Model& m) {
         right[r++]={Glyph::options,"Save",Glyph::none,nullptr,canSave?mint:muted};
         if(m.pane==SettingsPane::display)
             right[r++]=m.settingsRow==0?Hint{Glyph::dpad,"Change"}:Hint{Glyph::cross,m.speakerTestActive?"Stop":"Test"};
-        else if(m.pane==SettingsPane::controller)
-            right[r++]=m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings)?Hint{Glyph::dpad,"Adjust"}:
-                       m.settingsRow==static_cast<unsigned>(ControllerRow::testVibration)?Hint{Glyph::cross,"Test"}:Hint{Glyph::cross,"Toggle"};
+        else if(m.pane==SettingsPane::controller) {
+            if(m.settingsRow<static_cast<unsigned>(ControllerRow::persistGameSettings))right[r++]=Hint{Glyph::dpad,"Adjust"};
+            else if(m.settingsRow==static_cast<unsigned>(ControllerRow::inGameLanguage))
+                right[r++]=(m.languages&&!m.languages->loaded&&!m.languages->loading&&*m.languages->error)?Hint{Glyph::cross,"Refresh"}:Hint{Glyph::dpad,"Change"};
+            else if(m.settingsRow==static_cast<unsigned>(ControllerRow::testVibration))right[r++]=Hint{Glyph::cross,"Test"};
+            else right[r++]=Hint{Glyph::cross,"Toggle"};
+        }
         else {
             const auto row=static_cast<StreamRow>(m.settingsRow);
             if(row==StreamRow::resolution||row==StreamRow::fps||row==StreamRow::bitrate||row==StreamRow::reset)

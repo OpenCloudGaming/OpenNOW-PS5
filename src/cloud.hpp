@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdio>
 #include "gfn.hpp"
+#include "language.hpp"
 #include "provider.hpp"
 #include "region.hpp"
 #include "subscription.hpp"
@@ -114,6 +115,9 @@ public:
     void setProvider(const char* idpId) noexcept;
     const char* providerId() const noexcept {return *providerId_?providerId_:defaultProviderId;}
     bool fetchProviders(ProviderView& out) noexcept;
+    bool fetchGameLanguages(GameLanguageView& out) noexcept;
+    void setGameLanguage(const char* lang) noexcept {::opennow::setGameLanguage(gameLanguage_,lang);}
+    const char* gameLanguage() const noexcept {return effectiveGameLanguage(gameLanguage_);}
     bool selectRegion(const char* name) noexcept;
     bool refreshRegions(const char* jwt,const char* device) noexcept;
     // Times one HTTPS request to each discovered region (bounded to about 12 s in total). Returns the number measured.
@@ -165,6 +169,7 @@ private:
     char controlBase_[512]{};
     char allocationError_[192]{};
     char keyboardLayout_[32]="en-US_qwerty";
+    char gameLanguage_[gameLanguageSize]{};
     RemoteSeat remote_{};
     char remoteIds_[32][128]{};
     unsigned remoteCount_=0,pollFailures_=0,resumePolls_=0,unusableReadyPolls_=0;
@@ -190,6 +195,7 @@ private:
 };
 bool trustedCloudUrl(const char*) noexcept;
 bool parseProviders(const Response&,ProviderView&) noexcept;
+bool parseGameLanguages(const Response&,GameLanguageView&) noexcept;
 bool parseCatalog(const Response&,CloudView&,char*,std::size_t,bool ownedOnly=false) noexcept;
 bool ownedLibraryStatus(const char* status) noexcept;
 bool artworkUrl(const char* url) noexcept;

@@ -27,10 +27,11 @@ struct StreamStore {
         info.savedUnavailable=saved.hasSettings&&!available(saved.settings);
         defaults=saved.hasSettings&&!info.savedUnavailable?saved.settings:best;
         // The button swap does not depend on the video profile: keep it when the saved profile falls back.
-        // Same for the touchpad click and the streaming engine.
+        // Same for the touchpad click, the streaming engine, and the in-game language.
         if(info.savedUnavailable) {
             defaults.swap_cross_circle=saved.settings.swap_cross_circle;defaults.touchpad_select=saved.settings.touchpad_select;
             defaults.engine=saved.settings.engine;
+            setGameLanguage(defaults.game_language,saved.settings.game_language);
         }
         artworkSaved=saved.artworkCache;confirmCloseSaved=saved.confirmClose;
         artworkRetry=closeRetry={};

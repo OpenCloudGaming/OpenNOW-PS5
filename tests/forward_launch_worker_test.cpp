@@ -15,7 +15,7 @@ namespace {
 std::string testRoot;
 unsigned scenario=0,lookups=0,catalogs=0,launches=0,networkTests=0,sessionLists=0,deletes=0,subscriptions=0;
 unsigned removalAttempts=0,signOutStage=0,recoveryInfos=0;
-unsigned regionStage=0;
+unsigned regionStage=0,languageFetches=0;
 unsigned launchStage=0,discoveries=0,expiryStage=0;
 std::string authorizeBody;
 bool manualRegionChecked=false;
@@ -160,6 +160,8 @@ int sceKernelUsleep(unsigned) {
     }
     if(syncScenario()&&catalogs==2&&launchStage==0){launchStage=1;submit(24,{0});}
     if(scenario==17&&launches)command.store(10);
+    // Refreshing the language list is its own command: it neither syncs the stores nor reloads the library.
+    if(scenario==6&&catalogs==2&&languageFetches==1){submit(25,{});return 0;}
     if((scenario==18||scenario==19)&&publishedCloud.launchError) {
         assert(!launches&&std::strstr(publishedCloud.message,scenario==18?"the game list changed":"the library refresh failed"));command.store(10);
     }
@@ -208,6 +210,11 @@ Response Http::request(void*,const char* method,const char* url,const char* body
             return reply(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"partner_A","streamingServiceUrl":"https://test.geforcenow.com/"},{"idpId":"partner_B","streamingServiceUrl":"https://partner-b.geforcenow.com/"}]}})");
         }
         return reply(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
+    }
+    if(!std::strcmp(url,publicGraphqlUrl)) {
+        // Anonymous, and only from the signed-in launcher: it must not delay Sign in or a forwarded launch.
+        assert(!std::strcmp(method,"POST")&&!bearer&&!device&&published.state==State::authenticated&&!forwardLaunchMode.load());
+        ++languageFetches;return reply(R"({"data":{"overallGfnSupportedLanguages":[{"language":"en_US"},{"language":"ru_RU"}]}})");
     }
     if(std::strstr(url,"als.geforcenow.com")){++storeSyncs;return reply("{}",503);}
     assert(bearer&&!std::strcmp(bearer,"fixture-cloud")&&device&&std::strlen(device)==36);
@@ -306,7 +313,8 @@ static void runScenario(unsigned value) {
     if(scenario==3||scenario==4)assert(!sessionLists&&!networkTests&&!deletes);
     if(scenario==5)assert(lookups==1&&launches==1&&networkTests==1&&catalogs==2&&!publishedSession&&!sessionLists&&!deletes);
     if(scenario==6)assert(!lookups&&!launches&&!networkTests&&catalogs==2&&!sessionLists&&!deletes);
-    if(scenario<=2)assert(!subscriptions);
+    if(scenario<=2)assert(!subscriptions&&!languageFetches);
+    if(scenario==6)assert(languageFetches==2&&!storeSyncs&&publishedLanguages.loaded&&!publishedLanguages.loading&&publishedLanguages.count==2);
     if(scenario==6)assert(subscriptions==1&&publishedSubscription.loaded&&!std::strcmp(publishedSubscription.tier,"ULTIMATE"));
     if(scenario==7)assert(launches==1&&lookups==1&&networkTests==1&&deletes==1&&!publishedSession);
     if(scenario==8)assert(signOutStage==6&&deletes==1&&removalAttempts==4);
@@ -315,7 +323,7 @@ static void runScenario(unsigned value) {
     if(scenario==10)assert(regionStage==2&&manualRegionChecked&&catalogs==2&&!lookups&&!launches&&!networkTests&&!sessionLists&&!deletes);
     if(scenario==11)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!deletes&&!publishedSession);
     if(scenario==12)assert(launchStage==3&&launches==1&&catalogs==2&&!lookups&&!sessionLists&&!deletes&&!publishedSession);
-    if(syncScenario())assert(storeSyncs==1&&catalogs==3&&launches==(scenario==17?1:0));
+    if(syncScenario())assert(languageFetches==1&&storeSyncs==1&&catalogs==3&&launches==(scenario==17?1:0));
     if(expiryScenario())assert(expiryStage==2&&launches==1&&deletes==1);
     if(scenario==14)assert(lookups==1&&!catalogs&&!discoveries);
     if(scenario==15)assert(!lookups&&catalogs==2&&discoveries==1);

@@ -1308,6 +1308,66 @@ int main(){
   cJSON_Delete(root);
  }
  {
+  // Game language validation (matching OpenNOW language.rs) and anonymous overallGfnSupportedLanguages fetch.
+  for(const char* valid:{"en_US","ru_RU","es_419","zh_Hant_TW","sr-Latn-RS","future_001","EN-us"})
+   assert(validGameLanguage(valid));
+  for(const char* invalid:{"","auto","AUTO","system","SYSTEM","en US","en\nUS","en__US","en/US","1en","en_","_en"})
+   assert(!validGameLanguage(invalid));
+  // 63 bytes fit char[64]; a valid 64-byte code would be stored and sent truncated.
+  const std::string longest="aaaaaaa_bbbbbbb_ccccccc_ddddddd_eeeeeee_fffffff_ggggggg_hhhhhhh";
+  char stored[gameLanguageSize];setGameLanguage(stored,longest.c_str());
+  assert(longest.size()==63&&validGameLanguage(longest.c_str())&&longest==stored);
+  assert(!validGameLanguage(("a"+longest).c_str()));
+  struct LangMock {
+   std::string url,body;bool sawAuth=false,sawDevice=false;long status=200;
+   const char* reply=R"({"data":{"overallGfnSupportedLanguages":[{"language":"en_US"},{"language":"ru_RU"},{"language":"zh_TW"},{"language":"en_US"}]}})";
+   const char* error=nullptr;
+  } lm;
+  const auto langReq=[](void* p,const char* method,const char* url,const char* body,const char* bearer,const char* device)->Response {
+   auto& m=*static_cast<LangMock*>(p);
+   assert(!std::strcmp(method,"POST"));
+   m.url=url;m.body=body?body:"";m.sawAuth=bearer!=nullptr;m.sawDevice=device!=nullptr;
+   return {m.status,const_cast<char*>(m.reply),std::strlen(m.reply),m.error};
+  };
+  Cloud langClient(langReq,&lm);
+  GameLanguageView view;
+  assert(langClient.fetchGameLanguages(view));
+  assert(lm.url==publicGraphqlUrl&&!lm.sawAuth&&!lm.sawDevice);
+  assert(lm.body==R"({"query":"{ overallGfnSupportedLanguages { language } }"})");
+  assert(view.loaded&&!view.loading&&!*view.error&&view.count==3);
+  assert(!std::strcmp(view.items[0],"en_US")&&!std::strcmp(view.items[1],"ru_RU")&&!std::strcmp(view.items[2],"zh_TW"));
+  // Failure preserves the previous list and records an error.
+  lm.status=500;lm.reply=R"({"data":{"overallGfnSupportedLanguages":[]},"errors":[{"message":"fail"}]})";
+  assert(!langClient.fetchGameLanguages(view));
+  assert(view.count==3&&view.loaded&&*view.error);
+  // Invalid payloads are rejected.
+  GameLanguageView empty;
+  for(const char* bad:{R"({"data":{"overallGfnSupportedLanguages":[]}})",R"({"data":{"overallGfnSupportedLanguages":[{"language":"auto"}]}})",R"({"data":{"overallGfnSupportedLanguages":[{"language":"en/US"}]}})",R"({"errors":[{"message":"Forbidden"}],"data":{"overallGfnSupportedLanguages":null}})"}) {
+   assert(!parseGameLanguages(response(bad),empty));
+   assert(!empty.count&&!empty.loaded);
+  }
+  assert(!std::strcmp(stepGameLanguage(view,"en_US",1),"ru_RU"));
+  assert(!std::strcmp(stepGameLanguage(view,"en_US",-1),"zh_TW"));
+  assert(!std::strcmp(stepGameLanguage(view,"de_DE",1),"en_US")); // unlisted saved code kept at index 0
+  char label[96];
+  assert(!std::strcmp(gameLanguageLabel("ru_RU",label,sizeof(label)),"Russian (ru_RU)"));
+  assert(!std::strcmp(gameLanguageLabel("xx_YY",label,sizeof(label)),"xx_YY"));
+  // WebRTC create and resume URLs carry languageCode from StreamSettings / Cloud::gameLanguage.
+  Mock mock;Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");
+  StreamSettings ru;setGameLanguage(ru.game_language,"ru_RU");
+  client.launch("fixture-jwt","fixture-device",1,ru);
+  bool sawCreateRu=false;for(const auto& u:mock.urls)if(u.find("/v2/session?")!=std::string::npos&&u.find("languageCode=ru_RU")!=std::string::npos)sawCreateRu=true;
+  assert(sawCreateRu);
+  assert(client.stop("fixture-jwt","fixture-device"));
+  mock.urls.clear();
+  client.setGameLanguage("ru_RU");
+  auto seat=existingSeat();auto listed=remoteList(seat),lookup=envelope(seat);
+  mock.remote=listed.c_str();mock.lookup=lookup.c_str();
+  assert(client.recover("fixture-jwt","fixture-device",2,ru)==RecoveryResult::pending);
+  bool sawResumeRu=false;for(const auto& u:mock.urls)if(u.find("/v2/session/fixture-id?")!=std::string::npos&&u.find("languageCode=ru_RU")!=std::string::npos)sawResumeRu=true;
+  assert(sawResumeRu);
+ }
+ {
   struct SyncMock {
    std::string userAccount;
    long userAccountStatus=200;
