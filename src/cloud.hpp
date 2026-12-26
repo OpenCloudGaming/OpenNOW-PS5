@@ -58,6 +58,9 @@ struct CloudView {
     bool queuePaused=false;
     Game current{};
     char message[192]{};
+    char storageError[192]{}; // CloudMatch's own error behind a storageUnavailable message
+    // What a problem report carries: the message shown, or the error that storageUnavailable stands for.
+    const char* reportMessage() const noexcept {return std::strcmp(message,storageUnavailable)?message:storageError;}
 };
 struct Session {
     char id[128]{}, signaling[1024]{}, mediaIp[128]{};

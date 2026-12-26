@@ -323,11 +323,14 @@ int main() {
     }
     // NVIDIA cloud storage unavailable (live: 500 code 89, with or without a session): the reason says so, whole
     // in the shortest launcher text (70 characters), instead of "did not become ready".
-    for(const char* body:{R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011"},"session":{"sessionId":"seat-secret-id","status":1}})",
-                          R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011"}})"}) {
+    for(const char* body:{R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011","unifiedErrorCode":-896782319},"session":{"sessionId":"seat-secret-id","status":1,"errorCode":1}})",
+                          R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011","unifiedErrorCode":-896782319}})"}) {
         Mock m;m.createStatus=500;m.created=body;
         const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
         assert(!result.seatHeld()&&!std::strcmp(result.reason,"NVIDIA cloud storage is temporarily unavailable (code 89)")&&std::strlen(result.reason)<=70);
+        // classic-stream.log keeps CloudMatch's own error for a report.
+        assert(logged(m,"create http=500 statusCode=89 statusDescription=USER_STORAGE_NOT_AVAILABLE CA8C3011 unifiedErrorCode=-896782319"));
+        assert(logged(m,"session status=1")==(std::strstr(body,"\"session\"")!=nullptr)&&logged(m,"errorCode=1")==logged(m,"session status=1"));
     }
     // Resume an existing classic seat: no create, paused then ready on the control origin, the same release.
     {

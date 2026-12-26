@@ -1368,7 +1368,7 @@ void* worker(void*) {
                             opennow_classic_note(line);
                             probeTarget.hdr=false;
                             // The first seat is released: its record must not outlive it if the retry records nothing.
-                            if(seatRecord.saved){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);seatRecord.saved=false;}
+                            if(seatRecord.saved)seatRecord.saved=opennow::sessionFile::remove(OPENNOW_SESSION_PATH)!=0; // failed: the final cleanup tries again
                             // session.bin then records the SDR 10-bit profile that this retry streams (a resume has no SDR retry).
                             if(seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");
@@ -1964,7 +1964,7 @@ bool draw(ps5::demo::Canvas& c) noexcept {
     if(reportable&&!confirmClose&&(pressed&PS5_PAD_BUTTON_TRIANGLE)&&!report.busy&&(report.stage==ReportStage::idle||report.stage==ReportStage::failed)) {
         ReportJob job;
         job.kind=screen==Screen::streamEnded?opennow::report::Kind::streamEnded:screen==Screen::cleanupFailed?opennow::report::Kind::cleanupFailed:opennow::report::Kind::launchFailed;
-        std::snprintf(job.message,sizeof(job.message),"%s",cv.message);
+        std::snprintf(job.message,sizeof(job.message),"%s",cv.reportMessage());
         std::snprintf(job.plan,sizeof(job.plan),"%s",opennow::ui::plan.tier);
         std::snprintf(job.provider,sizeof(job.provider),"%s",v.providerName);
         job.settings=launch;job.failure=failureGeneration;

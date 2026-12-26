@@ -104,6 +104,11 @@ static void conflictTests() {
   Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);
   assert(client.view().launchError&&!client.view().notEntitled&&!std::strcmp(client.view().message,"NVIDIA cloud storage is temporarily unavailable (code 89)"));
   assert(!*client.session().id&&client.recoveryRequired());
+  // A report keeps CloudMatch's own error, and only while that message is the one shown.
+  assert(!std::strcmp(client.view().reportMessage(),"HTTP 500 code 89 / USER_STORAGE_NOT_AVAILABLE CA8C3011 / unified -896782319 / session 1"));
+  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::none);
+  mock.created=R"({"requestStatus":{"statusCode":4,"statusDescription":"INTERNAL_ERROR_STATUS"}})";client.launch("fixture-jwt","fixture-device",3);
+  assert(std::strstr(client.view().message,"INTERNAL_ERROR_STATUS")&&!std::strcmp(client.view().reportMessage(),client.view().message));
  }
  {
   // NVIDIA's entitlement refusal (statusCode 18) is flagged so the UI can explain it; the raw code stays in the message.
