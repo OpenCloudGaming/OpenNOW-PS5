@@ -61,16 +61,14 @@ public:
     {
         for (size_t writes = 0; writes < MaximumWritesPerPoll && !frames_.empty(); ++writes) {
             Frame& frame = frames_.front();
-            // The clock starts at the first write attempt: time spent queued while the caller is busy
-            // or behind another frame says nothing about the socket.
+            // The clock starts at the first write attempt, and only a refused write can time out: time
+            // the caller spends elsewhere says nothing about the socket.
             if (!frame.deadline)
                 frame.deadline = now() + SendTimeout;
-            else if (now() >= *frame.deadline)
-                return DrainResult::TimedOut;
             const size_t length = std::min(MaximumWriteBytes, frame.bytes.size() - frame.offset);
             const WriteResult result = writer(frame.bytes.data() + frame.offset, length);
             if (result.status == WriteStatus::Again)
-                return DrainResult::Pending;
+                return now() >= *frame.deadline ? DrainResult::TimedOut : DrainResult::Pending;
             if (result.status == WriteStatus::Error || result.bytes > length)
                 return DrainResult::WriteError;
             if (result.bytes == 0)

@@ -320,8 +320,8 @@ bool WebSocketClient::send_frame(uint8_t opcode, const uint8_t* payload, size_t 
     return tx_queue_.enqueue(std::move(frame));
 }
 
-void WebSocketClient::send_message(const std::string& msg) {
-    send_frame(0x81, (const uint8_t*)msg.data(), msg.length());
+bool WebSocketClient::send_message(const std::string& msg) {
+    return send_frame(0x81, (const uint8_t*)msg.data(), msg.length());
 }
 
 bool WebSocketClient::send_ping(const uint8_t* payload, size_t length) {

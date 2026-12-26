@@ -104,9 +104,8 @@ int main()
         writer.results = {{Status::Progress, 1}, {Status::Again, 0}};
         assert(queue.drain(writer, now) == Result::Pending);
         time += std::chrono::milliseconds(1);
-        const auto calls = writer.calls;
+        writer.results = {{Status::Again, 0}};
         assert(queue.drain(writer, now) == Result::TimedOut);
-        assert(writer.calls == calls);
         assert((writer.output == std::vector<uint8_t>{1, 2}));
         queue.reset();
         writer = {};
@@ -134,13 +133,31 @@ int main()
         writer.results = {{Status::Again, 0}};
         assert(queue.drain(writer, now) == Result::Pending);
         time += std::chrono::milliseconds(1);
-        const auto calls = writer.calls;
+        writer.results = {{Status::Again, 0}};
         assert(queue.drain(writer, now) == Result::TimedOut);
-        assert(writer.calls == calls);
         assert((writer.output == std::vector<uint8_t>{1}));
         // Dropping the queue does not count the lost frame as written.
         queue.reset();
         assert(queue.written() == 1 && queue.queued() == 1);
+    }
+
+    {
+        // The caller was away past the deadline: a socket that takes the rest is not stalled.
+        Queue queue;
+        FakeWriter writer;
+        assert(queue.enqueue({1, 2, 3}));
+        writer.results = {{Status::Again, 0}};
+        assert(queue.drain(writer, now) == Result::Pending);
+        time += 2 * Queue::SendTimeout;
+        assert(queue.drain(writer, now) == Result::Complete);
+        assert((writer.output == std::vector<uint8_t>{1, 2, 3}));
+        // Partial progress past the deadline does not buy another second.
+        assert(queue.enqueue({4, 5}));
+        writer.results = {{Status::Again, 0}};
+        assert(queue.drain(writer, now) == Result::Pending);
+        time += 2 * Queue::SendTimeout;
+        writer.results = {{Status::Progress, 1}, {Status::Again, 0}};
+        assert(queue.drain(writer, now) == Result::TimedOut);
     }
 
     for (const auto status : {Status::Error, Status::Progress}) {

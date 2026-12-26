@@ -40,12 +40,12 @@ public:
  bool takeRumble(Rumble&);
 private:
  void fail(const char*);void release();void noteIce(const char* event);void noteClosed(const char* state);void trackRtp(const PeerVideoRtpStats&);
- bool connectSignaling(bool reconnect);void recoverSignaling(std::uint64_t now);
+ bool connectSignaling(bool reconnect);void recoverSignaling(std::uint64_t now);void dropSignaling(std::uint64_t now);void noteAnswerWritten();
  bool sendInput(const wire::Bytes&,bool partial=false,bool meaningful=true);bool releaseKey(std::uint64_t now);
  std::uint64_t inputTime(std::uint64_t now) const {return now>=handshakeAt_?now-handshakeAt_:0;}
  void openChannels();void updateInputReady();
  void remoteCandidate(std::string,bool replay=false);void noteRemoteCandidate(const char* source,const std::string& candidate);void checkVideoProgress(std::uint64_t now);
- void message(const std::string&);void payload(cJSON*);void send(cJSON*);
+ void message(const std::string&);bool payload(cJSON*);bool send(cJSON*);
  void sendCandidates();
  void recoverVideoLoss();
  void peerInfo();void data(const char*,std::size_t,std::uint16_t);

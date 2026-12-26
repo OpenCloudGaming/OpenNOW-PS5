@@ -19,7 +19,8 @@ public:
     bool connect();
     void disconnect();
     void poll();
-    void send_message(const std::string& msg);
+    // False if not queued.
+    bool send_message(const std::string& msg);
     // Control-frame ping (the classic NVST RTSP channel's 2 s keepalive). False if not queued.
     bool send_ping(const uint8_t* payload, size_t length);
 
