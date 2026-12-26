@@ -9,6 +9,7 @@
 #include "classic_input.hpp"
 #include "classic_media.hpp"
 #include "classic_sctp.hpp"
+#include "classic_sony_hid.hpp"
 #include "random.hpp"
 #include <algorithm>
 #include <limits>
@@ -155,9 +156,13 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     if(m::attribute(describe,"general.nativeRtcOnBundlePort").value_or("")!="1")STOP("seat needs the retired multi-socket NVST transport (nativeRtcOnBundlePort!=1)");
     const bool describedRtcpOnSctp=m::attribute(describe,"general.rtcpOnSctp").value_or("")=="1";
     const bool describedUnified=m::attribute(describe,"general.enableUnifiedSocket").value_or("")=="1";
+    const auto hidDeviceMask=m::attribute(describe,"ri.hidDeviceMask").has_value()?sony::parseHidDeviceMask(*m::attribute(describe,"ri.hidDeviceMask")):0u;
+    const bool sonyPermitted=sony::admitsDs4(hidDeviceMask)&&c.play.collectSony!=nullptr;
     const auto qos=m::qosOffers(describe);
-    log("CLASSIC-PROBE stream describe control=%s ping=%d remoteUfrag=%d remotePassword=%d remoteFingerprint=%d disablePlay=%d rtcpOnSctp=%d unified=%d qos=%d/%d/%d",
-        control.c_str(),describedPing,remoteUfrag?1:0,remotePassword?1:0,remoteFingerprint?1:0,disablePlay,describedRtcpOnSctp,describedUnified,qos.feedback,qos.timings,qos.blobStats);
+    log("CLASSIC-PROBE stream describe control=%s ping=%d remoteUfrag=%d remotePassword=%d remoteFingerprint=%d disablePlay=%d rtcpOnSctp=%d unified=%d hidDeviceMask=0x%x (ds4=%d ds5=%d game=%d) sonyDs4=%d qos=%d/%d/%d",
+        control.c_str(),describedPing,remoteUfrag?1:0,remotePassword?1:0,remoteFingerprint?1:0,disablePlay,describedRtcpOnSctp,describedUnified,hidDeviceMask,
+        sony::serverSupportsDs4(hidDeviceMask)?1:0,sony::serverSupportsDs5(hidDeviceMask)?1:0,sony::serverPermitsGame(hidDeviceMask)?1:0,
+        sonyPermitted?1:0,qos.feedback,qos.timings,qos.blobStats);
 
     Sockets sockets(c.udp,log);
     if(!sockets.reserve())STOP("could not reserve the UDP video/bundle pair");
@@ -356,6 +361,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     unsigned long long audioDecryptFailed=0,audioPreKeys=0,audioOther=0,bundleRtcp=0,audioLogs=0;std::uint32_t audioSsrc=0;
     const bool interactive=c.play.active();bool quit=false,inputReadyNotified=false,inputClosed=false;
     in::Codec inputCodec;std::map<std::uint32_t,unsigned long long> inputSent;unsigned long long inputErrors=0,inputLogs=0,rumbleLogs=0,code010aLogs=0;
+    bool sonyAttached=false,sonyTombstoned=false;
+    sony::Ds4ReportBuilder ds4Builder;
+    std::optional<sony::Snapshot> lastSony;
+    std::uint64_t lastSonyAt=0;
+    unsigned long long sonyReportsSent=0,sonyRumbleLogs=0;
     std::uint64_t lastInputStats=0;
     const char* stopReason="time limit reached";
     const bool useDtls=dtlsReady&&!unified;
@@ -455,18 +465,31 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                        static_cast<unsigned>(-endpoint.lastError()),endpoint.lastError()==dtls::errorPeerFingerprint?" (seat certificate does not match DESCRIBE)":"",endpoint.records());
         }
     };
+    // False when SCTP refused any command; a refused descriptor is announced again later.
+    auto sendEncoded=[&](const std::vector<in::Encoded>& encoded,std::uint64_t t) {
+        bool all=true;
+        for(const auto& e:encoded) {
+            const auto sid=in::sid(e.route);
+            const bool ok=sendControl(sid,e.bytes,t);
+            if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
+            else {all=false;if(!e.type)inputCodec.descriptorRefused();}
+            if(++inputLogs<=8)trace("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
+        }
+        return all;
+    };
     auto sendInput=[&](const std::vector<std::vector<std::uint8_t>>& packets,std::uint64_t t) {
         for(const auto& packet:packets) {
             std::vector<in::Encoded> encoded;
             const auto error=inputCodec.encode(packet.data(),packet.size(),t-armed,encoded);
             if(error!=in::Error::none){if(++inputErrors<=4)log("CLASSIC-STREAM input packet rejected bytes=%zu error=%d",packet.size(),static_cast<int>(error));continue;}
-            for(const auto& e:encoded) {
-                const auto sid=in::sid(e.route);
-                const bool ok=sendControl(sid,e.bytes,t);
-                if(ok){++inputSent[e.type];++out.inputPackets;if(e.meaningful&&idleWarnedAt){idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by input");}}
-                if(++inputLogs<=8)trace("CLASSIC-STREAM input #%llu type=%s sid=%u bytes=%zu sent=%d",inputLogs,in::typeName(e.type),sid,e.bytes.size(),ok);
-            }
+            sendEncoded(encoded,t);
         }
+    };
+    // Neutral report, then removal. False when SCTP refused either: the DS4 is still on the seat.
+    auto removeSony=[&](std::uint64_t t) {
+        const auto release=sony::reportCommand(sony::ds4LowIdBase,ds4Builder.buildRelease());
+        const auto removal=sony::deviceChangeCommand(false,sony::ds4LowIdBase);
+        return release&&removal&&sendControl(sc::sidControlReliable,*release,t)&&sendControl(sc::sidControlReliable,*removal,t);
     };
     auto inputSummary=[&]{
         std::string text;char t[40];
@@ -530,6 +553,15 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                     at+=4+len;
                 }
                 if(c.play.control)c.play.control(c.play.context,data.data(),data.size());
+                if(message.sid==sc::sidControlReliable&&sonyAttached) {
+                    sony::forEachSonyRumble(data.data(),data.size(),[&](std::uint8_t slot,std::uint16_t lowFreq,std::uint16_t highFreq) {
+                        if(slot)return; // only the first DS4 low ID is ever attached
+                        ++out.rumble;
+                        if(++sonyRumbleLogs<=8)
+                            log("CLASSIC-STREAM sony-hid rumble #%llu slot=%u low=%u high=%u",out.rumble,slot,lowFreq,highFreq);
+                        if(c.play.sonyRumble)c.play.sonyRumble(c.play.context,lowFreq,highFreq);
+                    });
+                }
             }
             if(message.sid==sc::sidControlReliable&&!inputVersion) {
                 if(const auto v=ctl::inputProtocolVersion(data.data(),data.size())){inputVersion=v;log("CLASSIC-PROBE stream control input version=%u after=%llums",*v,ms(armed));}
@@ -548,6 +580,48 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 if(!inputReadyNotified) {
                     inputReadyNotified=true;if(c.play.inputReady)c.play.inputReady(c.play.context,true);
                     log("CLASSIC-PROBE stream input ready after=%llums (version %d)",ms(armed),inputVersion?static_cast<int>(*inputVersion):-1);
+                }
+                if(sonyPermitted&&!sonyTombstoned) {
+                    sony::Snapshot snap;
+                    if(c.play.collectSony(c.play.context,t-armed,false,snap)) {
+                        if(snap.connected) {
+                            if(!sonyAttached) {
+                                // Retire an XInput slot 0 announced earlier, then attach.
+                                const bool retired=sendEncoded(inputCodec.setRichSlotMask(0x0101u,t-armed),t);
+                                if(const auto attach=sony::deviceChangeCommand(true,sony::ds4LowIdBase);retired&&attach&&sendControl(sc::sidControlReliable,*attach,t)) {
+                                    sonyAttached=true;
+                                    if(c.play.sonyMode)c.play.sonyMode(c.play.context,true);
+                                    log("CLASSIC-STREAM sony-hid attached lowId=%u hidDeviceMask=0x%x",sony::ds4LowIdBase,hidDeviceMask);
+                                } else inputCodec.setRichSlotMask(0); // XInput goes on, announced again if it was retired
+                            }
+                            if(sonyAttached) {
+                                const bool immediate=!lastSony||snap.buttons!=lastSony->buttons||snap.leftTrigger!=lastSony->leftTrigger||
+                                    snap.rightTrigger!=lastSony->rightTrigger||snap.touchpadClick!=lastSony->touchpadClick||
+                                    (snap.neutral()&~lastSony->neutral())!=0||t-lastSonyAt>=100000;
+                                const bool stickMoved=lastSony&&(snap.leftStickX!=lastSony->leftStickX||snap.leftStickY!=lastSony->leftStickY||
+                                    snap.rightStickX!=lastSony->rightStickX||snap.rightStickY!=lastSony->rightStickY)&&t-lastSonyAt>=16000;
+                                if(immediate||stickMoved) {
+                                    const auto report=ds4Builder.build(snap);
+                                    if(const auto cmd=sony::reportCommand(sony::ds4LowIdBase,report);cmd&&sendControl(sc::sidControlReliable,*cmd,t)) {
+                                        ++sonyReportsSent;++out.inputPackets;lastSony=snap;lastSonyAt=t;
+                                        if(idleWarnedAt&&(snap.buttons||snap.leftTrigger||snap.rightTrigger||snap.touchpadClick||
+                                           snap.leftStickX||snap.leftStickY||snap.rightStickX||snap.rightStickY)) {
+                                            idleWarnedAt=0;log("CLASSIC-STREAM idle warning cleared by sony-hid input");
+                                        }
+                                    }
+                                }
+                            }
+                        } else if(sonyAttached) {
+                            // Refused: stay attached and retry next pass; a pad back by then resends its state.
+                            lastSony.reset();
+                            if(removeSony(t)) {
+                                sonyAttached=false;sonyTombstoned=true;
+                                inputCodec.setRichSlotMask(0);
+                                if(c.play.sonyMode)c.play.sonyMode(c.play.context,false);
+                                log("CLASSIC-STREAM sony-hid detached (pad disconnected; fallback to XInput)");
+                            }
+                        }
+                    }
                 }
                 std::vector<std::vector<std::uint8_t>> packets;c.play.collectInput(c.play.context,t-armed,false,packets);
                 sendInput(packets,t);
@@ -900,7 +974,7 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
                 sink.audioPackets,sink.audioErrors,sink.audioSamples,sink.audioConcealed,sink.audioUnderruns,sink.audioQueue,sink.audioChannels);
             if(interactive&&t2-lastInputStats>=10000000) {
                 lastInputStats=t2;
-                log("CLASSIC-STREAM input t=%llus ready=%d sent=%llu [%s] rejected=%llu rumble=%llu",(unsigned long long)((t2-armed)/1000000),inputReadyNotified,out.inputPackets,inputSummary().c_str(),inputErrors,out.rumble);
+                log("CLASSIC-STREAM input t=%llus ready=%d sent=%llu sony=%llu [%s] rejected=%llu rumble=%llu",(unsigned long long)((t2-armed)/1000000),inputReadyNotified,out.inputPackets,sonyReportsSent,inputSummary().c_str(),inputErrors,out.rumble);
             }
             statsFrames=out.frames;lastStats=t2;
         }
@@ -982,6 +1056,11 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     if(inputReadyNotified) {
         // Release held keys, buttons and the pad, then give SCTP a moment to deliver them.
         inputClosed=true;
+        if(sonyAttached) {
+            removeSony(now());
+            sonyAttached=false;lastSony.reset();inputCodec.setRichSlotMask(0);
+            if(c.play.sonyMode)c.play.sonyMode(c.play.context,false);
+        }
         std::vector<std::vector<std::uint8_t>> packets;c.play.collectInput(c.play.context,now()-armed,true,packets);
         sendInput(packets,now());flushSctp();
         const auto until=now()+150000;
@@ -1018,8 +1097,8 @@ Outcome run(const Context& c,const std::string& describe,const Config& config) {
     log("CLASSIC-PROBE stream audio packets=%llu decryptFailed=%llu authFailed=%llu preKeys=%llu other=%llu rtcp=%llu started=%d decoderPackets=%u errors=%u samples=%u concealed=%u underruns=%u",
         out.audioPackets,audioDecryptFailed,audioReceiver?audioReceiver->authFailed:0ULL,audioPreKeys,audioOther,bundleRtcp,audioStarted,
         out.sink.audioPackets,out.sink.audioErrors,out.sink.audioSamples,out.sink.audioConcealed,out.sink.audioUnderruns);
-    if(interactive)log("CLASSIC-PROBE stream input ready=%d sent=%llu [%s] rejected=%llu rumble=%llu userQuit=%d serverEnded=%d",
-        inputReadyNotified,out.inputPackets,inputSummary().c_str(),inputErrors,out.rumble,out.userQuit,out.serverEnded);
+    if(interactive)log("CLASSIC-PROBE stream input ready=%d sent=%llu sony=%llu [%s] rejected=%llu rumble=%llu userQuit=%d serverEnded=%d",
+        inputReadyNotified,out.inputPackets,sonyReportsSent,inputSummary().c_str(),inputErrors,out.rumble,out.userQuit,out.serverEnded);
     std::snprintf(out.reason,sizeof(out.reason),"%s",stopReason);
     std::snprintf(out.message,sizeof(out.message),"%s: %llu frames (%llu key) %.1f fps, decoded %u presented %u %dx%d",stopReason,out.frames,out.keyframes,out.fps,
                   out.sink.decoded,out.sink.presented,out.sink.width,out.sink.height);

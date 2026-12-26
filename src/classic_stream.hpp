@@ -15,6 +15,7 @@
 // unless told to keep the server's value.
 #pragma once
 #include "classic_rtsp.hpp"
+#include "classic_sony_hid.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -74,6 +75,11 @@ struct Session {
     // Server control records from control_channel_reliable / _partially_reliable (rumble 0x010b, ...).
     void (*control)(void*,const std::uint8_t*,std::size_t)=nullptr;
     void (*stats)(void*,const LiveStats&)=nullptr;
+    // Optional Sony DS4 HID synthesis over reliable control channel (activated only when DESCRIBE ri.hidDeviceMask has 0x5).
+    void (*sonyMode)(void*,bool active)=nullptr;
+    bool (*collectSony)(void*,std::uint64_t stampUs,bool final,sony::Snapshot& out)=nullptr;
+    // Motor strengths the seat sent to the attached DS4 (never called without one).
+    void (*sonyRumble)(void*,std::uint16_t lowFrequency,std::uint16_t highFrequency)=nullptr;
     bool active() const {return stopRequested||collectInput;}
 };
 struct Config {

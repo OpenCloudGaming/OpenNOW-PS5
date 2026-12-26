@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "http.hpp"
 #include "cloud_endpoint.hpp"
+#include "language.hpp"
 #include <cassert>
 #include <cstdarg>
 #include <cstring>
@@ -20,7 +21,9 @@ void reset(){strings.clear();headers.clear();requestHeaders=nullptr;bodyLength=-
 namespace opennow {
 bool trustedCloudUrl(const char* url) noexcept {
     return std::strncmp(url,"https://test.geforcenow.com/",26)==0||
+           std::strncmp(url,"https://als.geforcenow.com/",27)==0||
            std::strncmp(url,"https://games.geforce.com/",25)==0||
+           std::strcmp(url,publicGraphqlUrl)==0||
            std::strcmp(url,providerDiscoveryUrl)==0;
 }
 void secureErase(void* data,std::size_t size) noexcept {volatile auto* p=static_cast<unsigned char*>(data);while(size--)*p++=0;}
@@ -88,6 +91,16 @@ int main() {
     assert(!result.error&&headers["Content-Type"]=="application/json");
     assert(headers["nv-client-type"]=="NATIVE"&&headers["nv-client-streamer"]=="NVIDIA-CLASSIC"&&headers["nv-client-version"]=="2.0.87.131");
     assert(!headers.count("nv-browser-type")&&headers["x-nv-client-identity"]==ua&&strings[CURLOPT_USERAGENT]==ua);
+    // NVIDIA ALS expects Bearer auth and plain browser-style headers without nv-client-* / x-device-id.
+    reset();result=opennow::Http::request(&http,"POST","https://als.geforcenow.com/v1/sync/STEAM","{}","synthetic-token","synthetic-device");
+    assert(!result.error&&headers["Content-Type"]=="application/json"&&headers["Authorization"]=="Bearer synthetic-token");
+    assert(headers["Origin"]=="https://play.geforcenow.com"&&headers["Referer"]=="https://play.geforcenow.com/");
+    assert(headers["Accept"]=="application/json, text/plain, */*"&&strings[CURLOPT_USERAGENT]==ua);
+    assert(!headers.count("nv-client-id")&&!headers.count("nv-client-type")&&!headers.count("x-device-id")&&!headers.count("x-nv-client-identity"));
+    assert(strings[CURLOPT_POSTFIELDS]=="{}"&&bodyLength==2&&timeout==10);
+    // The game language list is anonymous and short: neither the ALS nor the general cloud timeout.
+    reset();result=opennow::Http::request(&http,"POST",opennow::publicGraphqlUrl,"{}",nullptr,nullptr);
+    assert(!result.error&&headers["Content-Type"]=="application/json"&&!headers.count("Authorization")&&!headers.count("x-device-id")&&timeout==5);
     // Opt-in classic probe: CloudMatch gets upstream's native Windows identity, without browser Origin/Referer.
     reset();result=opennow::Http::requestNative(&http,"POST","https://test.geforcenow.com/v2/session?keyboardLayout=en-US","{}","synthetic-token","synthetic-device");
     assert(!result.error&&headers["Content-Type"]=="text/plain"&&headers["Authorization"]=="GFNJWT synthetic-token");

@@ -73,7 +73,8 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
         if (next) headers=next; else headersOk=false;
     };
     const auto* path=std::strchr(url+8,'/');
-    const bool cloudmatch=cloud&&path&&std::strncmp(path,"/v2/",4)==0;
+    const bool als=cloud&&std::strncmp(url,"https://als.geforcenow.com/",27)==0;
+    const bool cloudmatch=cloud&&!als&&path&&std::strncmp(path,"/v2/",4)==0;
     // Upstream's native client (reqwest) sends neither Origin nor Referer to CloudMatch.
     const bool native=cloudmatch&&self.nativeIdentity_;
     if(!native){append("Origin: https://play.geforcenow.com");append("Referer: https://play.geforcenow.com/");}
@@ -81,10 +82,10 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     const bool nettest=cloudmatch&&std::strncmp(path,"/v2/nettestsession",18)==0;
     append(cloudmatch&&!nettest?"Content-Type: text/plain":cloud?"Content-Type: application/json":"Content-Type: application/x-www-form-urlencoded; charset=UTF-8");
     char authorization[16512]{};
-    if (bearer) { std::snprintf(authorization,sizeof(authorization),"Authorization: %s %s",cloud ? "GFNJWT" : "Bearer",bearer); append(authorization); }
+    if (bearer) { std::snprintf(authorization,sizeof(authorization),"Authorization: %s %s",(cloud&&!als) ? "GFNJWT" : "Bearer",bearer); append(authorization); }
     constexpr const char* nativeAgent="GFN-PC/30.0 (Windows NT 10.0) BifrostClientSDK/4.9 (38495286)";
     constexpr const char* browserAgent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
-    if (cloud) {
+    if (cloud && !als) {
         // Since 2026-10-27 CloudMatch only assigns a WebRTC streamer (and sends an SDP offer) to a browser identity.
         append("nv-client-id: ec7e38d4-03af-4b58-b131-cfb0495903ab");
         if(cloudmatch&&!native){append("nv-client-type: BROWSER");append("nv-client-streamer: WEBRTC");append("nv-client-version: 2.0.89.154");append("nv-browser-type: CHROME");}
@@ -110,7 +111,7 @@ Response Http::request(void* ptr,const char* method,const char* url,const char* 
     curl_easy_setopt(easy,CURLOPT_CONNECTTIMEOUT,10L);
     const bool discovery=cloudmatch&&!std::strcmp(method,"GET")&&
         (!std::strncmp(path,"/v2/serverInfo",14)||!std::strcmp(path,"/v2/session"));
-    curl_easy_setopt(easy,CURLOPT_TIMEOUT,!cloud||!std::strcmp(url,providerDiscoveryUrl)||!std::strcmp(url,publicGraphqlUrl)?5L:nettest||!std::strcmp(method,"DELETE")?8L:discovery?3L:20L);
+    curl_easy_setopt(easy,CURLOPT_TIMEOUT,!cloud||!std::strcmp(url,providerDiscoveryUrl)||!std::strcmp(url,publicGraphqlUrl)?5L:als?10L:nettest||!std::strcmp(method,"DELETE")?8L:discovery?3L:20L);
     curl_easy_setopt(easy,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(easy,CURLOPT_WRITEFUNCTION,&Http::write);
     curl_easy_setopt(easy,CURLOPT_WRITEDATA,&self);

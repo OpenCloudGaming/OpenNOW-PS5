@@ -589,7 +589,10 @@ Message catalogMessage(const Model& m, char* buffer, std::size_t size) {
         std::snprintf(buffer,size,"OpenNOW looked through catalog page %u without finding a game you own. More pages remain, so your library may continue further on.",v.page+1);
         return {"No owned games found yet",buffer,{Glyph::cross,"Keep looking",true},{Glyph::square,"Refresh"}};
     }
-    if(library)return {"Nothing in your library yet","Games you add to your GeForce NOW library on your NVIDIA account show up here. The Store has the full catalog.",{Glyph::cross,"Open Store",true},{Glyph::square,"Refresh"}};
+    if(library) {
+        const bool syncing=m.librarySync&&m.librarySync->active;
+        return {"Nothing in your library yet","Games you add to your GeForce NOW library on your NVIDIA account show up here. The Store has the full catalog.",{Glyph::cross,"Open Store",true},{Glyph::square,syncing?"Syncing\xE2\x80\xA6":"Refresh"}};
+    }
     if(*m.searchText)std::snprintf(buffer,size,"Nothing matched \xE2\x80\x9C%.100s\xE2\x80\x9D. Try a shorter title.",m.searchText);
     else std::snprintf(buffer,size,"%s",v.message);
     return {"No games found",buffer,{Glyph::triangle,"Search",true},{Glyph::square,"Refresh"}};
@@ -640,11 +643,37 @@ void gamePanel(Canvas& c, const Model& m, const CloudView& v, unsigned focus, bo
 }
 
 const Hint closeAppHint{Glyph::circle,"Close app"};
+void librarySyncPill(Canvas& c, const Model& m, float x, float cy, float maxW) {
+    if(!m.librarySync||m.librarySync->stage==LibrarySyncStage::idle||!*m.librarySync->message||maxW<180.0f)return;
+    Color tone=accent;
+    switch(m.librarySync->stage) {
+    case LibrarySyncStage::done: tone=mint;break;
+    case LibrarySyncStage::partial: case LibrarySyncStage::cooldown: tone=yellow;break;
+    case LibrarySyncStage::failed: tone=coral;break;
+    default: tone=accent;break;
+    }
+    const bool active=m.librarySync->active;
+    const float lead=20.0f+(active?15.0f:9.0f)+10.0f;
+    const float w=std::min(maxW,lead+textWidth(Face::semibold,16,m.librarySync->message)+20.0f);
+    const float h=44.0f, y=cy-h/2.0f;
+    c.roundRect(x,y,w,h,22.0f,tone,26);
+    c.roundRectStroke(x,y,w,h,22.0f,1.2f,tone,140);
+    if(active) {
+        const float cx=x+20.0f+7.5f;
+        c.ring(cx,cy,7.5f,2.0f,tone,60);
+        if(!m.streaming)c.arc(cx,cy,7.5f,2.0f,loopPhase(m,1.1f)*6.2831853f,2.1f,tone);
+    } else dot(c,x+20.0f+4.5f,cy,tone);
+    fitted(c,Face::semibold,16,x+lead,cy,m.librarySync->message,w-lead-20.0f,face);
+}
 void catalogChrome(Canvas& c, const Model& m, const char* title, const CloudView& v, bool hasGames, const Message& msg) {
     const Hint left[]={{Glyph::triangle,"Search"},closeAppHint};
     Hint right[2]{};
     unsigned n=0;
-    if(m.screen!=Screen::catalogLoading)right[n++]={Glyph::square,"Refresh"};
+    const bool syncing=m.section==Section::library&&m.librarySync&&m.librarySync->active;
+    if(m.screen!=Screen::catalogLoading) {
+        if(syncing)right[n++]={Glyph::square,"Syncing\xE2\x80\xA6",Glyph::none,nullptr,muted};
+        else right[n++]={Glyph::square,"Refresh"};
+    }
     if(hasGames)right[n++]={Glyph::cross,v.state==CloudState::failed?"Try again":"Details"};
     else if(msg.primary.glyph==Glyph::cross)right[n++]={Glyph::cross,msg.primary.text};
     chrome(c,m,title,true,left,2,right,n);
@@ -658,14 +687,16 @@ void libraryScreen(Canvas& c, const Model& m) {
     char text[160],body[256];
     const Message msg=hasGames?Message{}:catalogMessage(m,body,sizeof(body));
     searchField(c,96,126,440,storeCatalogText(m,text,sizeof(text)),false);
+    float counterW=0;
     if(hasGames||v.count) {
         unsigned entries[maxGames];
         const unsigned games=gameSlots(v,entries,maxGames);
         if(v.page||v.hasNext)std::snprintf(text,sizeof(text),"%u games in your library \xC2\xB7 page %u",games,v.page+1);
         else std::snprintf(text,sizeof(text),"%u game%s in your library",games,games==1?"":"s");
         upper(text);
-        labelRight(c,Face::mono,15,1824,156,text,muted,0.09f);
+        counterW=labelRight(c,Face::mono,15,1824,156,text,muted,0.09f);
     }
+    librarySyncPill(c,m,556.0f,156.0f,(counterW>0?1824.0f-counterW-24.0f:1824.0f)-556.0f);
     if(hasGames) {
         posterGrid(c,m,v,focus,{99,232,172,269,916,gridColumns(Section::library)});
         if(v.state==CloudState::failed) {

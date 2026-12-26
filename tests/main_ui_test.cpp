@@ -289,7 +289,65 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
     {
         Request request;
         press(PS5_PAD_BUTTON_SQUARE);
-        assert(take(request)==12&&request.index==0);
+        assert(take(request)==24&&request.index==0);
+    }
+    // While a library store sync is active, pressing Square on Library is ignored.
+    publishedLibrarySync.stage=opennow::LibrarySyncStage::syncing;
+    publishedLibrarySync.active=true;
+    std::snprintf(publishedLibrarySync.message,sizeof(publishedLibrarySync.message),"Syncing Steam & Xbox (1/2)\xE2\x80\xA6");
+    testButtons=0;draw(canvas);
+    press(PS5_PAD_BUTTON_SQUARE);
+    assert(command.load()==0);
+    // Exercise non-active sync pill tones across grid and empty states.
+    publishedLibrarySync.active=false;
+    for(const auto stage:{opennow::LibrarySyncStage::done,opennow::LibrarySyncStage::partial,opennow::LibrarySyncStage::cooldown,opennow::LibrarySyncStage::failed}) {
+        publishedLibrarySync.stage=stage;
+        ++publishedLibrarySync.revision;
+        std::snprintf(publishedLibrarySync.message,sizeof(publishedLibrarySync.message),"Library refreshed \xC2\xB7 Store sync on cooldown (42 sec)");
+        testButtons=0;draw(canvas);
+    }
+    publishedLibrarySync={};
+    ++publishedLibrarySync.revision;
+    {   // A background refresh that inserts a game keeps the open details, and Cross names that game.
+        const auto before=publishedLibrary;
+        press(PS5_PAD_BUTTON_RIGHT);press(PS5_PAD_BUTTON_CROSS);
+        assert(detailOpen&&browsers[0].focus==1);
+        for(unsigned i=before.count;i>0;--i)publishedLibrary.games[i]=before.games[i-1];
+        game(publishedLibrary,0,"Aardvark","GOG",true);std::snprintf(publishedLibrary.games[0].id,sizeof(publishedLibrary.games[0].id),"999");
+        ++publishedLibrary.count;++publishedLibrary.revision;
+        testButtons=0;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==2);
+        Request request;
+        press(PS5_PAD_BUTTON_CROSS);
+        assert(take(request)==5&&request.index==2&&!std::strcmp(request.gameId,before.games[1].id));
+        // Gone from the list: the details close.
+        press(PS5_PAD_BUTTON_CROSS);assert(detailOpen);
+        const unsigned revision=publishedLibrary.revision;
+        publishedLibrary=before;publishedLibrary.revision=revision+1;
+        std::snprintf(publishedLibrary.games[1].id,sizeof(publishedLibrary.games[1].id),"998");
+        testButtons=0;draw(canvas);assert(!detailOpen);
+        publishedLibrary=before;publishedLibrary.revision=revision+2;
+        testButtons=0;draw(canvas);
+        // Dungeons II is on Xbox (2) and Steam (7): a refresh in the very next frame keeps the store just chosen.
+        const auto refresh=[&]{++publishedLibrary.revision;testButtons=0;draw(canvas);};
+        const auto savedChoices=storeChoices;storeChoices={};
+        browsers[0].focus=2;testButtons=0;draw(canvas);
+        testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==2);
+        testButtons=PS5_PAD_BUTTON_RIGHT;draw(canvas);
+        assert(browsers[0].focus==7);
+        refresh();assert(detailOpen&&browsers[0].focus==7);
+        press(PS5_PAD_BUTTON_CROSS);
+        assert(take(request)==5&&!std::strcmp(request.gameId,before.games[7].id));
+        // The same when opening the details picks the remembered store (Steam) from the Xbox entry.
+        browsers[0].focus=2;testButtons=0;draw(canvas);
+        testButtons=PS5_PAD_BUTTON_CROSS;draw(canvas);
+        assert(detailOpen&&browsers[0].focus==7);
+        refresh();assert(detailOpen&&browsers[0].focus==7);
+        press(PS5_PAD_BUTTON_CIRCLE);assert(!detailOpen);
+        storeChoices=savedChoices;
+        hasLastLaunch=false;browsers[0].focus=0;
+        testButtons=0;draw(canvas);
     }
 
     press(PS5_PAD_BUTTON_R1);
@@ -530,7 +588,7 @@ bool scenarios(ps5::demo::Canvas& canvas) noexcept {
             press(PS5_PAD_BUTTON_L1);assert(!std::strcmp(draft.game_language,"de_DE")); // (0 - 10) mod 3 == 2
             press(PS5_PAD_BUTTON_RIGHT);assert(!*draft.game_language);
             assert(!(opennow::ui::changedRows(draft,publishedDefaults)&opennow::ui::gameLanguageBit));
-            press(PS5_PAD_BUTTON_CROSS);assert(take()==24);
+            press(PS5_PAD_BUTTON_CROSS);assert(take()==25);
             // Without the list only en_US and the saved code are offered: a jump of 10 lands back on the saved code.
             publishedLanguages={};
             opennow::setGameLanguage(draft.game_language,"ru_RU");

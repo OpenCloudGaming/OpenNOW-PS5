@@ -147,6 +147,8 @@ struct Model {
     const ProviderView* providers=nullptr;
     // Failure screens: the cloud session is still held, so it can be ended (and resumed after a stream failure).
     bool sessionOwned=false;
+    // Library: optional store-account resync status pill shown between search and counter.
+    const LibrarySyncView* librarySync=nullptr;
     // Supported GFN game languages (from public.games.geforce.com/graphql).
     const GameLanguageView* languages=nullptr;
 };

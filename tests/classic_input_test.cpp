@@ -2,6 +2,8 @@
 // classic_input against upstream nvst_input.rs byte-exact vectors, then the PS5 input wire
 // encoders (stream/input_wire.hpp, protocol 3) through the codec.
 #include "classic_input.hpp"
+#include "classic_play.hpp"
+#include "classic_sony_hid.hpp"
 #include "stream/input_wire.hpp"
 #include <cassert>
 #include <cstdio>
@@ -98,6 +100,136 @@ int main() {
         assert(encode(codec,heartbeat).empty());
         assert(encode(codec,in::Bytes{0x23,0,0,0,0,0,0,0,1,0x99},in::Error::malformed).empty());
         assert(encode(codec,in::Bytes{0x63,0,0,0},in::Error::unsupported).empty());
+    }
+    {   // Sony DS4 HID synthesis: mask parsing, proved DS4 vectors, wire framing, rumble & fallback.
+        namespace sony=opennow::classic::sony;
+        assert(sony::parseHidDeviceMask("5")==5u);
+        assert(sony::parseHidDeviceMask("0x5")==5u);
+        assert(sony::parseHidDeviceMask(" 0X0f ")==0x0fu);
+        assert(sony::parseHidDeviceMask("a")==0xau);
+        assert(sony::parseHidDeviceMask("")==0u);
+        assert(sony::parseHidDeviceMask("0x")==0u);
+        assert(sony::parseHidDeviceMask("xyz")==0u);
+        assert(sony::admitsDs4(0x5u)&&sony::admitsDs4(0x7u));
+        assert(!sony::admitsDs4(0x4u)&&!sony::admitsDs4(0x1u)&&!sony::admitsDs4(0x0u)&&!sony::admitsDs4(0x2u));
+        for(std::uint32_t mask=0;mask<=0x7u;++mask) {
+            assert(sony::serverSupportsDs4(mask)==((mask&0x4u)!=0));
+            assert(sony::serverSupportsDs5(mask)==((mask&0x2u)!=0));
+            assert(sony::serverPermitsGame(mask)==((mask&0x1u)!=0));
+            assert(sony::admitsDs4(mask)==((mask&0x5u)==0x5u));
+        }
+
+        // Proved contact encoding vectors from OpenNOW ds4.rs.
+        assert(sony::detail::encodeContact(1,{true,-32768,-32768})==(std::array<std::uint8_t,4>{0x01,0x00,0x00,0x00}));
+        assert(sony::detail::encodeContact(1,{false,0,0})==(std::array<std::uint8_t,4>{0x81,0xbf,0x73,0x1d}));
+        assert(sony::detail::encodeContact(1,{true,0,1})==(std::array<std::uint8_t,4>{0x01,0xbf,0x73,0x1d}));
+        assert(sony::detail::encodeContact(1,{true,16384,-16384})==(std::array<std::uint8_t,4>{0x01,0x9f,0xb5,0x0e}));
+        assert(sony::detail::encodeContact(1,{true,32767,32767})==(std::array<std::uint8_t,4>{0x01,0x7f,0xe7,0x3a}));
+
+        sony::Ds4ReportBuilder builder;
+        sony::Snapshot neutral;neutral.connected=true;neutral.observedAtUs=0;
+        const auto nr=builder.build(neutral);
+        assert(nr[0]==0x01&&nr[1]==0x80&&nr[2]==0x80&&nr[3]==0x80&&nr[4]==0x80&&nr[5]==0x08&&nr[6]==0x00&&nr[7]==0x00);
+        assert(nr[30]==0x1b&&nr[33]==1&&builder.trackingId(0)==0);
+
+        sony::Snapshot active;
+        active.connected=true;active.observedAtUs=16000;
+        active.buttons=sony::btnSquare|sony::btnCross|sony::btnCircle|sony::btnTriangle|
+                       sony::btnL1|sony::btnR1|sony::btnShare|sony::btnOptions|sony::btnL3|sony::btnR3|sony::btnUp;
+        active.leftTrigger=200;active.rightTrigger=255;
+        active.leftStickX=-32768;active.leftStickY=-32768; // up = 0x00 (non-inverted)
+        active.rightStickX=32767;active.rightStickY=32767;  // down = 0xff
+        active.touchpadClick=true;
+        active.contacts[0]={true,0,0};
+        const auto ar=builder.build(active);
+        assert(ar[1]==0x00&&ar[2]==0x00&&ar[3]==0xff&&ar[4]==0xff);
+        assert(ar[5]==0xf0&&ar[6]==0xff&&ar[7]==0x02&&ar[8]==200&&ar[9]==255);
+        assert(ar[10]==0xb8&&ar[11]==0x0b); // (16000*3)>>4 == 3000 == 0x0bb8
+        assert(ar[34]==16&&builder.trackingId(0)==1&&ar[35]==0x01);
+
+        const auto rel=builder.buildRelease();
+        assert(rel[1]==0x80&&rel[2]==0x80&&rel[5]==0x08&&rel[6]==0x00&&rel[7]==0x00&&rel[35]==0x81);
+
+        // Attach / removal wire envelopes (26 bytes exact).
+        const auto attach=sony::deviceChangeCommand(true,6);
+        assert(attach.has_value()&&*attach==hex("0602160000000012120000000601000000010000000000000000"));
+        const auto removal=sony::deviceChangeCommand(false,9);
+        assert(removal.has_value()&&*removal==hex("0602160000000012120000000903000000010000000000000000"));
+        for(std::uint8_t bad:{std::uint8_t(0),std::uint8_t(5),std::uint8_t(10),std::uint8_t(255)}) {
+            assert(!sony::deviceChangeCommand(true,bad).has_value());
+            assert(!sony::reportCommand(bad,nr).has_value());
+        }
+
+        // Report wire envelope (76 bytes exact).
+        const auto repCmd=sony::reportCommand(7,nr);
+        assert(repCmd.has_value()&&repCmd->size()==76);
+        assert(in::Bytes(repCmd->begin(),repCmd->begin()+12)==hex("0d0248002211000000070400"));
+        assert(std::equal(nr.begin(),nr.end(),repCmd->begin()+12));
+
+        // Rumble output parser (0x0206 + 0x11 + lowId 6..9 + reportId 5 + enable 0x01).
+        const auto rumblePkt=hex("06020d0011000000080400050100004080");
+        unsigned seen=0;
+        sony::forEachSonyRumble(rumblePkt.data(),rumblePkt.size(),[&](std::uint8_t slot,std::uint16_t lo,std::uint16_t hi) {
+            assert(slot==2&&lo==0x8000u&&hi==0x4000u);++seen;
+            const auto motors=opennow::rumbleMotors({0,lo,hi},100);
+            assert(motors.large_motor==0x80&&motors.small_motor==0x40); // byte 5 left/large, byte 4 right/small
+        });
+        assert(seen==1);
+        for(const char* badHex:{
+            "06020c00110000000604000501000040",       // too short
+            "06020d0012000000060400050100004080",     // wrong RI type
+            "06020d0011000000050400050100004080",     // lowId 5
+            "06020d00110000000a0400050100004080",     // lowId 10
+            "06020d0011000000060400050000004080"}) {  // enable bit off
+            const auto bad=hex(badHex);
+            unsigned badSeen=0;
+            sony::forEachSonyRumble(bad.data(),bad.size(),[&](std::uint8_t,std::uint16_t,std::uint16_t){++badSeen;});
+            assert(badSeen==0);
+        }
+
+        // Rich slot mask suppresses XInput slot 0 cleanly.
+        in::Codec masked;masked.setRichSlotMask(0x0101u);
+        assert(encode(masked,gamepadFixture(0,0x0101)).size()==1); // empty descriptor only, no gamepad state
+
+        // Masking a pad already announced retires it once: neutral report, then the empty descriptor.
+        in::Codec live;encode(live,gamepadFixture(0,0x0101));
+        const auto retired=live.setRichSlotMask(0x0101u,5000);
+        assert(retired.size()==2&&retired[0].type==in::typeGamepad&&retired[1].type==0&&live.bitmap()==0);
+        assert(retired[0].route==in::Route::controlReliable&&retired[1].route==in::Route::controlReliable);
+        assert(in::Bytes(retired[0].bytes.begin()+44,retired[0].bytes.begin()+52)==hex("0000000000001388")); // big endian, as in the wrapper
+        assert(live.setRichSlotMask(0x0101u,6000).empty()&&live.setRichSlotMask(0).empty());
+        assert(encode(live,gamepadFixture(0,0x0101)).size()==2); // announced again after the fallback
+
+        // A refused descriptor is repeated by the next packet, for a new pad and for a retired one.
+        in::Codec refused;
+        assert(encode(refused,gamepadFixture(0,0x0101)).size()==2);refused.descriptorRefused();assert(!refused.bitmap());
+        assert(encode(refused,gamepadFixture(0,0x0101)).size()==2&&encode(refused,gamepadFixture(0,0x0101)).size()==1);
+        assert(refused.setRichSlotMask(0x0101u).size()==2);refused.descriptorRefused();
+        assert(refused.bitmap()==0x0101&&refused.setRichSlotMask(0x0101u).size()==2);
+
+        // sonySnapshotFromPad preserves non-inverted Y and swapCrossCircle; Select becomes Share.
+        PS5_PadData pad{};pad.connected=1;
+        pad.buttons=PS5_PAD_BUTTON_CROSS|PS5_PAD_BUTTON_TOUCH_PAD;
+        pad.leftStick={128,0};pad.rightStick={128,255};
+        opennow::classic::play::InputSettings settings;settings.swapCrossCircle=true;
+        const auto snap=opennow::classic::play::sonySnapshotFromPad(pad,settings,5000);
+        assert(snap.connected&&!snap.touchpadClick&&(snap.buttons&sony::btnShare)&&(snap.buttons&sony::btnCircle)&&!(snap.buttons&sony::btnCross));
+        assert(snap.leftStickY==-32767&&snap.rightStickY==32767);
+        assert(sony::Ds4ReportBuilder{}.build(snap)[6]==0x10); // Share, nothing else
+        // Every button and trigger lands on its own DS4 control.
+        struct Row{unsigned pad;std::uint8_t b5,b6;};
+        for(const auto& row:{Row{PS5_PAD_BUTTON_UP,0x00,0},Row{PS5_PAD_BUTTON_RIGHT,0x02,0},Row{PS5_PAD_BUTTON_DOWN,0x04,0},Row{PS5_PAD_BUTTON_LEFT,0x06,0},
+                             Row{PS5_PAD_BUTTON_SQUARE,0x18,0},Row{PS5_PAD_BUTTON_CROSS,0x28,0},Row{PS5_PAD_BUTTON_CIRCLE,0x48,0},Row{PS5_PAD_BUTTON_TRIANGLE,0x88,0},
+                             Row{PS5_PAD_BUTTON_L1,0x08,0x01},Row{PS5_PAD_BUTTON_R1,0x08,0x02},Row{PS5_PAD_BUTTON_OPTIONS,0x08,0x20},
+                             Row{PS5_PAD_BUTTON_L3,0x08,0x40},Row{PS5_PAD_BUTTON_R3,0x08,0x80}}) {
+            PS5_PadData one{};one.connected=1;one.buttons=row.pad;one.leftStick={128,128};one.rightStick={128,128};
+            const auto report=sony::Ds4ReportBuilder{}.build(opennow::classic::play::sonySnapshotFromPad(one,{},0));
+            assert(report[5]==row.b5&&report[6]==row.b6&&report[7]==0);
+        }
+        PS5_PadData triggers{};triggers.connected=1;triggers.analogButtons.l2=10;triggers.analogButtons.r2=200;
+        const auto pulled=opennow::classic::play::sonySnapshotFromPad(triggers,{},0);
+        assert(pulled.leftTrigger==10&&pulled.rightTrigger==200);
+        assert(!opennow::classic::play::sonySnapshotFromPad(PS5_PadData{},{},0).connected);
     }
     std::puts("classic input codec passed");
 }
