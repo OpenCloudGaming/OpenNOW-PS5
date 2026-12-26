@@ -195,7 +195,7 @@ int main() {
         const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
         assert(result.ready&&result.released&&stages.size()==5);
         using classic::Stage;
-        assert(stages[0].stage==Stage::waiting&&stages[0].queuePosition==12&&stages[0].setupStep==1);
+        assert(stages[0].stage==classic::Stage::waiting&&stages[0].queuePosition==12&&stages[0].setupStep==1);
         assert(stages[1].stage==Stage::waiting&&stages[1].queuePosition==-1&&stages[1].setupStep==1);
         assert(stages[2].stage==Stage::setup&&stages[2].queuePosition==-1&&stages[2].setupStep==3);
         assert(stages[3].stage==Stage::setup&&stages[3].queuePosition==-1&&stages[3].setupStep==-1);
@@ -297,21 +297,46 @@ int main() {
         assert(logged(m,"CLASSIC-HDR echo ready shape=capabilities")&&result.hdrEcho==1);
         for(const auto& line:m.notes)assert(line.find("seat-secret-id")==std::string::npos);
     }
-    // Seat recorded for resume once ready, before RTSP; never when the seat never got ready.
+    // Seat recorded for resume as soon as the create is accepted, before any poll, and again once ready.
     {
-        Mock m;m.polls={readySeat};auto env=environment(m);std::vector<std::string> recorded;
-        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
+        struct Records {Mock& m;std::vector<std::string> ids;std::vector<std::size_t> callsBefore;};
+        const auto record=[](void* p,const char* id){auto& r=*static_cast<Records*>(p);r.ids.emplace_back(id);r.callsBefore.push_back(r.m.calls.size());};
+        Mock m;m.polls={readySeat};auto env=environment(m);Records ready{m,{},{}};env.seatRecord=record;env.seatContext=&ready;
         assert(classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).released);
-        assert(recorded.size()==1&&recorded[0]=="seat-secret-id");
-        Mock never;never.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1}})"};env=environment(never);recorded.clear();
-        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
-        assert(!classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).ready&&recorded.empty());
+        assert((ready.ids==std::vector<std::string>{"seat-secret-id","seat-secret-id"})&&(ready.callsBefore==std::vector<std::size_t>{1,2}));
+        // Quit while queued: recorded, then reported released, or still held when the DELETE fails.
+        for(long status:{200L,503L}) {
+            Mock quit;quit.deleteStatus=status;env=environment(quit);Records queued{quit,{},{}};env.seatRecord=record;env.seatContext=&queued;env.cancelled=[](void*){return true;};
+            const auto result=classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+            assert(result.userQuit&&!result.ready&&queued.ids.size()==1&&result.seatHeld()==(status==503));
+        }
+        // A refused create records nothing, even when it names a session.
+        const std::pair<long,const char*> refusals[]={
+            {500,R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011"},"session":{"sessionId":"seat-secret-id","status":1}})"},
+            {403,R"({"requestStatus":{"statusCode":18,"statusDescription":"ENTITLEMENT_FAILURE_STATUS"},"session":{"sessionId":"seat-secret-id","status":0}})"},
+            {403,R"({"requestStatus":{"statusCode":11},"session":{"sessionId":"other-seat","status":2}})"},
+            {200,R"({"requestStatus":{"statusCode":1},"session":{"status":1}})"}};
+        for(const auto& [status,body]:refusals) {
+            Mock refused;refused.createStatus=status;refused.created=body;env=environment(refused);Records none{refused,{},{}};env.seatRecord=record;env.seatContext=&none;
+            assert(!classic::run(env,"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{}).ready&&none.ids.empty());
+        }
+    }
+    // NVIDIA cloud storage unavailable (live: 500 code 89, with or without a session): the reason says so, whole
+    // in the shortest launcher text (70 characters), instead of "did not become ready".
+    for(const char* body:{R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011","unifiedErrorCode":-896782319},"session":{"sessionId":"seat-secret-id","status":1,"errorCode":1}})",
+                          R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011","unifiedErrorCode":-896782319}})"}) {
+        Mock m;m.createStatus=500;m.created=body;
+        const auto result=classic::run(environment(m),"https://alloc.example/","en-US","jwt","device",fixtureGame(),classic::ProbeTarget{});
+        assert(!result.seatHeld()&&!std::strcmp(result.reason,"NVIDIA cloud storage is temporarily unavailable (code 89)")&&std::strlen(result.reason)<=70);
+        // classic-stream.log keeps CloudMatch's own error for a report.
+        assert(logged(m,"create http=500 statusCode=89 statusDescription=USER_STORAGE_NOT_AVAILABLE CA8C3011 unifiedErrorCode=-896782319"));
+        assert(logged(m,"session status=1")==(std::strstr(body,"\"session\"")!=nullptr)&&logged(m,"errorCode=1")==logged(m,"session status=1"));
     }
     // Resume an existing classic seat: no create, paused then ready on the control origin, the same release.
     {
         Mock m;m.polls={R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":4}})",readySeat};
         auto env=environment(m);std::vector<std::string> recorded;
-        env.seatReady=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
+        env.seatRecord=[](void* p,const char* id){static_cast<std::vector<std::string>*>(p)->emplace_back(id);};env.seatContext=&recorded;
         classic::ProbeTarget target;target.hdr=false;
         const auto result=classic::resume(env,"https://203.0.113.50/","jwt","device","seat-secret-id",target);
         assert(result.allocated&&result.ready&&result.released&&!result.seatHeld()&&!result.conflict&&m.createIndex==0);
@@ -373,6 +398,15 @@ int main() {
         Mock never;never.polls={signalingOnly};
         const auto stuck=classic::resume(environment(never),"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
         assert(stuck.ready&&!*stuck.rtsps&&stuck.released&&never.pollIndex<=23);
+        // Still queued (1) or being set up (6): no RESUME, it waits on the queue until the seat is ready, then streams and releases.
+        for(const char* pending:{R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":1,"queuePosition":4}})",
+                                 R"({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-secret-id","status":6,"queuePosition":4}})"}) {
+            Mock queued;queued.polls={pending,pending,pending,readySeat};queued.putStatus=500; // a RESUME would be refused
+            Stages stages;auto env=environment(queued);env.stage=stage;env.progressContext=&stages;
+            const auto resumed=classic::resume(env,"https://203.0.113.50/","fr-FR","jwt","device","seat-secret-id",fixtureGame(),target);
+            assert(resumed.ready&&*resumed.rtsps&&resumed.released&&queued.putUrl.empty()&&queued.createIndex==0);
+            assert(stages.size()==3&&stages[0].stage==classic::Stage::waiting&&stages[0].queuePosition==4&&stages[2].stage==classic::Stage::connecting);
+        }
         // A failed RESUME keeps the seat: no poll, no DELETE, reported held so session.bin stays.
         for(long status:{500L,200L}) {
             Mock refused;refused.polls={signalingOnly};refused.putStatus=status;

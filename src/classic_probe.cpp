@@ -559,6 +559,7 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
             result.notEntitled=true;
             std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused this store version (code %d, %.40s)",field(status,"statusCode"),str(status,"statusDescription"));
         }
+        if(field(status,"statusCode")==89)std::snprintf(result.reason,sizeof(result.reason),"%s",storageUnavailable);
         if(root.p&&conflict(root.p)){result.conflict=true;std::snprintf(result.reason,sizeof(result.reason),"another cloud session is active");FINISH("another cloud session is active; stop it first (nothing allocated)");}
         if(cJSON_IsObject(session)&&safeId(str(session,"sessionId")))std::snprintf(sessionId,sizeof(sessionId),"%s",str(session,"sessionId"));
         if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
@@ -568,9 +569,11 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
         if(*sessionId&&controlBase(session,learned,sizeof(learned))&&(!env.trust||env.trust(env.context,learned)))std::snprintf(control,sizeof(control),"%s",learned);
         if(!*sessionId){
             if(r.error)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA could not be reached");
-            else if(!result.notEntitled)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
+            else if(!*result.reason)std::snprintf(result.reason,sizeof(result.reason),"NVIDIA refused the classic session (code %d)",field(status,"statusCode"));
             FINISH("CloudMatch refused the native classic identity (http %ld code %d)",r.status,field(status,"statusCode"));
         }
+        // A refused create can still name a session (codes 18 and 89): only an accepted one is recorded.
+        if(r.status>=200&&r.status<300&&field(status,"statusCode")==1&&env.seatRecord)env.seatRecord(env.seatContext,sessionId);
     }
     result.hdrShape=sent.hdrRequest;
     result.allocated=true;
@@ -611,7 +614,8 @@ Result resume(const Environment& env,const char* controlBase,const char* keyboar
         note(env,"CLASSIC-PROBE resume before http=%ld status=%d%s",r.status,field(session,"status"),r.error?" transport-error":"");
         if(cJSON_IsObject(session)){describeTo(session,env.note,env.noteContext);capture(session,result);}
     }
-    {
+    // Still queued or being set up: nothing to resume yet (as Cloud::recover), attach() waits for it as run() does.
+    if(result.status!=1&&result.status!=6) {
         // RESUME (action 2) with the full native create body: a thin body turned the seat's
         // connectionInfo into WebRTC signaling (usage 14 / protocol 5, /nvst/) with no RTSPS.
         // A RESUME that cannot be sent or fails keeps the seat (allocated, not released): the launcher
@@ -696,9 +700,9 @@ Result attach(const Environment& env,const char* control,const char* allocationB
         if(*result.rtsps||poll%5==4){note(env,"CLASSIC-PROBE endpoint poll %u status=%d rtsps=%d",poll,result.status,*result.rtsps?1:0);describeTo(session,env.note,env.noteContext);}
     }
     result.ready=!cancelled&&(result.status==2||result.status==3);
-    // An entitlement refusal can still name a session (live: 403 code 18 with a sessionId, then poll 404): keep its reason.
-    if(!result.ready&&!cancelled&&!result.notEntitled)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
-    if(result.ready&&env.seatReady)env.seatReady(env.seatContext,sessionId);
+    // A refusal can still name a session (live: 403 code 18 or 500 code 89 with a sessionId, then poll 404): keep its reason.
+    if(!result.ready&&!cancelled&&!*result.reason)std::snprintf(result.reason,sizeof(result.reason),"the cloud seat did not become ready (status %d)",result.status);
+    if(result.ready&&env.seatRecord)env.seatRecord(env.seatContext,sessionId);
     if(result.ready&&env.stage){SeatProgress connecting;connecting.stage=Stage::connecting;env.stage(env.progressContext,connecting);}
     if(result.ready&&env.rtsp.open&&env.rtsp.send&&env.rtsp.receive&&env.rtsp.close)probeRtsp(env,sessionId,target,result);
     // Always release the seat, on the learned control origin first, then the allocation origin.

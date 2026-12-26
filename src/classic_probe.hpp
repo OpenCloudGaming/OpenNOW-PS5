@@ -124,9 +124,10 @@ struct Environment {
     // Optional, same context as progress: the launch stage, on each seat poll that is not ready
     // and once when the seat is ready (connecting: RTSP, ICE, DTLS, PLAY until the first picture).
     void (*stage)(void*,const SeatProgress&)=nullptr;
-    // Optional: once the seat is ready, before RTSP (the launcher records it in session.bin, so a
-    // crash or kill leaves a resumable seat). The session ID is never logged.
-    void (*seatReady)(void*,const char* sessionId)=nullptr;void* seatContext=nullptr;
+    // Optional: as soon as CloudMatch accepts the create, and again once the seat is ready, before RTSP
+    // (the launcher records it in session.bin, so a crash or kill leaves a resumable seat, queued or
+    // not). Never for a refused create. The session ID is never logged.
+    void (*seatRecord)(void*,const char* sessionId)=nullptr;void* seatContext=nullptr;
     // Optional: the streaming server ("host:port" of the RTSPS endpoint) once the seat offers it (UI only).
     void (*server)(void*,const char* address)=nullptr;void* serverContext=nullptr;
     // Debug builds (OPENNOW_CLASSIC_DEBUG): the DESCRIBE attribute dump and per-packet traces.
@@ -142,7 +143,8 @@ Result run(const Environment& env,const char* allocationBase,const char* keyboar
 Result resume(const Environment& env,const char* controlBase,const char* jwt,const char* device,
               const char* sessionId,const ProbeTarget& target);
 // Production resume after a restart: logs the seat before, sends RESUME (action 2) with the full
-// native create body, then polls until ready with an RTSPS endpoint (bounded) and streams as run().
+// native create body (not to a seat still queued or being set up), then polls until ready with an
+// RTSPS endpoint (bounded) and streams as run().
 Result resume(const Environment& env,const char* controlBase,const char* keyboardLayout,const char* jwt,const char* device,
               const char* sessionId,const Game& game,const ProbeTarget& target);
 }

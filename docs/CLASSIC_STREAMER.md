@@ -658,8 +658,9 @@ same seat; RTSP OPTIONS/DESCRIBE/ANNOUNCE/PLAY answered 200, HDR10 was on screen
 * **Record**: `session.bin` is now record version 2 (1228 bytes: the version 1 layout, a classic
   flag at offset 1220, the FNV-1a checksum at 1224). Version 1 records (1224 bytes) still load,
   as WebRTC sessions; WebRTC sessions are written as version 2 with the flag 0.
-* **When**: a playable classic launch writes the record once the seat is ready, before RTSP
-  (`CLASSIC-STREAM seat recorded for resume (error 0)`). When the run ends and the seat was
+* **When**: a playable classic launch writes the record as soon as CloudMatch accepts the create,
+  so a queued seat is covered, and again once the seat is ready, before RTSP
+  (`CLASSIC-STREAM seat recorded for resume (error 0)`). A refused create records nothing. When the run ends and the seat was
   released (DELETE answered), the record is removed. A crash or kill therefore leaves the seat
   and its record; a seat whose DELETE failed also keeps its record.
 * **Recovery**: on the next start (or the next launch that meets the seat), `Cloud::recover`
@@ -675,6 +676,8 @@ same seat; RTSP OPTIONS/DESCRIBE/ANNOUNCE/PLAY answered 200, HDR10 was on screen
   appLevelProtocol 5 entry (WebRTC signaling, `/nvst/` on 443) and no RTSPS endpoint, so the stream
   could not start. With the full body the seat keeps its appLevelProtocol 6 `rtsps://…:322` entries.
   If a ready seat still lists no RTSPS endpoint, up to 20 more polls wait for one.
+  A seat still queued or being set up (status 1 or 6) gets no RESUME: it is polled until ready, as
+  after a create.
 * **Stream**: `Cloud::tick` never polls the classic seat; the launcher hands it to
   `classic::resume` (no create; RESUME, polls the control origin until status 2/3, then the same
   RTSP/stream path and release as `classic::run`). The engine is forced to Classic for it: no SDR
