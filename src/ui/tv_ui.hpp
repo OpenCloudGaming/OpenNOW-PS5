@@ -143,6 +143,8 @@ struct Model {
     const ProviderView* providers=nullptr;
     // Failure screens: the cloud session is still held, so it can be ended (and resumed after a stream failure).
     bool sessionOwned=false;
+    // Library: optional store-account resync status pill shown between search and counter.
+    const LibrarySyncView* librarySync=nullptr;
 };
 void render(ps5::demo::Canvas& canvas, const Model& model) noexcept;
 struct Overlay { const StreamKeyboard& keyboard; bool launcher; unsigned speed; bool inputReady; const char* server=""; const char* stats="";

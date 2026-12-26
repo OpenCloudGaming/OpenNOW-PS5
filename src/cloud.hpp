@@ -16,6 +16,14 @@ struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{};
     // HDR with its value (1 on, 0 off, -1 no such key). Not part of the forwarder entry.
     unsigned char catalogFeatures=0; signed char catalogHdr=-1; char catalogHdrKey[40]{}; };
 enum class CloudState { idle, loading, catalog, starting, queued, ready, failed };
+enum class LibrarySyncStage { idle, checking, syncing, refreshing, done, partial, failed, cooldown };
+struct LibrarySyncView {
+    LibrarySyncStage stage=LibrarySyncStage::idle;
+    unsigned total=0, completed=0, failed=0;
+    unsigned revision=0;
+    bool active=false;
+    char message[160]{};
+};
 enum class CatalogSource { browse, library };
 enum class RecoveryResult { none, pending, conflict, failed };
 constexpr unsigned catalogPageSize=24;
@@ -126,9 +134,14 @@ public:
     const char* keyboardLayout() const noexcept {return keyboardLayout_;}
     // Reads the account's membership from MES. False keeps out as it was.
     bool fetchSubscription(const char* jwt,const char* device,const char* userId,Subscription& out) noexcept;
+    const LibrarySyncView& librarySync() const noexcept {return librarySyncView_;}
+    void syncLibrary(const char* jwt,const char* device,std::uint64_t now,unsigned page=0) noexcept;
+    void tickLibrarySync(const char* jwt,const char* device,std::uint64_t now) noexcept;
+    void cancelLibrarySync() noexcept;
 private:
     void fail(const char*) noexcept;
     void failLaunch(const char*) noexcept;
+    void finishLibrarySync(LibrarySyncStage,const char*,unsigned page,const char* jwt,const char* device) noexcept;
     bool connect(const char* jwt,const char* device,CloudView& target,bool refresh=false) noexcept;
     bool allocationEndpoint(const char* jwt,const char* device,CloudView& target) noexcept;
     bool fetchPage(CatalogSource source,unsigned page,const char* jwt,const char* device) noexcept;
@@ -160,6 +173,20 @@ private:
     std::uint64_t conflictUntil_=0,resumeDeadline_=0,currentNow_=0;
     char browseCursors_[catalogMaxPages][128]{},libraryCursors_[catalogMaxPages][128]{};
     std::uint64_t nextPoll_=0;
+    static constexpr unsigned maxSyncStores=8;
+    enum class StoreSyncState { pending, done, failed };
+    struct SyncStore {
+        char apiName[16]{};
+        char label[24]{};
+        char baselineDate[48]{};
+        char baselineState[32]{};
+        StoreSyncState state=StoreSyncState::pending;
+    };
+    LibrarySyncView librarySyncView_{};
+    SyncStore syncStores_[maxSyncStores]{};
+    unsigned syncStoreCount_=0;
+    unsigned syncPosted_=0; // stores whose sync request was sent
+    std::uint64_t syncStarted_=0,syncNextPoll_=0,syncCooldownUntil_=0,syncBannerUntil_=0;
 };
 bool trustedCloudUrl(const char*) noexcept;
 bool parseProviders(const Response&,ProviderView&) noexcept;
