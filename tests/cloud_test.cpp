@@ -99,6 +99,13 @@ static void conflictTests() {
   Mock mock;mock.createStatus=401;mock.created=R"({"requestStatus":{"statusCode":11}})";Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);assert(!client.view().sessionConflict&&client.view().launchError&&!client.view().notEntitled&&!*client.session().id);
  }
  {
+  // Cloud storage unavailable (live: 500 code 89): said plainly, nothing held, and the next launch checks for a session first.
+  Mock mock;mock.createStatus=500;mock.created=R"({"requestStatus":{"statusCode":89,"statusDescription":"USER_STORAGE_NOT_AVAILABLE CA8C3011","unifiedErrorCode":-896782319},"session":{"sessionId":"refused-seat","status":1,"errorCode":1}})";
+  Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);
+  assert(client.view().launchError&&!client.view().notEntitled&&!std::strcmp(client.view().message,"NVIDIA cloud storage is temporarily unavailable (code 89)"));
+  assert(!*client.session().id&&client.recoveryRequired());
+ }
+ {
   // NVIDIA's entitlement refusal (statusCode 18) is flagged so the UI can explain it; the raw code stays in the message.
   Mock mock;mock.createStatus=403;mock.created=R"({"requestStatus":{"statusCode":18,"statusDescription":"ENTITLEMENT_FAILURE_STATUS 8A910006","unifiedErrorCode":-1970208762},"session":{"sessionId":"","status":0,"errorCode":0}})";
   Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",0);

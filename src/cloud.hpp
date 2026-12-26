@@ -16,6 +16,8 @@ struct Game { char id[96]{}, title[160]{}, store[48]{}, art[160]{}, hero[160]{};
     // Catalog variant features (diagnostics, classic HDR log): how many, and the first key naming
     // HDR with its value (1 on, 0 off, -1 no such key). Not part of the forwarder entry.
     unsigned char catalogFeatures=0; signed char catalogHdr=-1; char catalogHdrKey[40]{}; };
+// Shown when CloudMatch refuses a create with USER_STORAGE_NOT_AVAILABLE (statusCode 89), on either engine.
+inline constexpr const char* storageUnavailable="NVIDIA cloud storage is temporarily unavailable (code 89)";
 enum class CloudState { idle, loading, catalog, starting, queued, ready, failed };
 enum class LibrarySyncStage { idle, checking, syncing, refreshing, done, partial, failed, cooldown };
 struct LibrarySyncView {

@@ -655,11 +655,11 @@ void classicStageReset(const char* message) {
     std::snprintf(publishedCloud.message,sizeof(publishedCloud.message),"%s",message);
     pthread_mutex_unlock(&viewMutex);
 }
-// Worker thread, inside classic::run/resume once the seat is ready: a classic session.bin record
+// Worker thread, inside classic::run/resume once the seat is created, then ready: a classic session.bin record
 // (version 2), so a crash or kill leaves a seat the next start resumes on the classic engine.
 // The launcher removes it once the run released the seat. The session ID is never logged.
 struct ClassicSeatRecord {const char* owner=nullptr;opennow::StreamSettings settings{};unsigned audioChannels=2;bool saved=false;};
-void classicSeatReady(void* p,const char* sessionId) {
+void classicSeatRecord(void* p,const char* sessionId) {
     auto& record=*static_cast<ClassicSeatRecord*>(p);
     opennow::Session seat;std::snprintf(seat.id,sizeof(seat.id),"%s",sessionId);
     seat.settings=record.settings;seat.audioChannels=record.audioChannels;seat.classic=true;
@@ -1316,7 +1316,7 @@ void* worker(void*) {
                     }
                     char origin[512]{};
                     opennow::classic::Result result;bool ran=false;
-                    // session.bin: written by classicSeatReady once a playable seat is ready.
+                    // session.bin: written by classicSeatRecord as soon as a playable seat is created.
                     ClassicSeatRecord seatRecord{login.userId(),*classicSettings,probeTarget.audioChannels,false};
                     classicAudioChannels=probeTarget.audioChannels;
                     pthread_mutex_lock(&viewMutex);publishedAudio={audioCapacity,probeTarget.audioChannels,0,false};pthread_mutex_unlock(&viewMutex);
@@ -1350,7 +1350,7 @@ void* worker(void*) {
                             env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats,classicSonyMode,classicCollectSony,classicSonyRumble};
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
-                            env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
+                            env.seatRecord=classicSeatRecord;env.seatContext=&seatRecord;
                             env.server=classicServer;
                             pthread_mutex_lock(&viewMutex);publishedLaunch=*classicSettings;pthread_mutex_unlock(&viewMutex);
                         }
@@ -1367,6 +1367,8 @@ void* worker(void*) {
                             char line[200];std::snprintf(line,sizeof(line),"CLASSIC-HDR attempt ended before the first frame (%.120s): retrying classic in SDR 10-bit",*result.reason?result.reason:result.message);
                             opennow_classic_note(line);
                             probeTarget.hdr=false;
+                            // The first seat is released: its record must not outlive it if the retry records nothing.
+                            if(seatRecord.saved){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);seatRecord.saved=false;}
                             // session.bin then records the SDR 10-bit profile that this retry streams (a resume has no SDR retry).
                             if(seatRecord.settings.mode==opennow::VideoMode::hevcMain10HdrHardware)seatRecord.settings.mode=opennow::VideoMode::hevcMain10SdrHardware;
                             classicStageReset("Classic stream: HDR unavailable, asking for SDR...");

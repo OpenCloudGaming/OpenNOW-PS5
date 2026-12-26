@@ -1231,7 +1231,7 @@ bool Cloud::parseSession(const Response& r) noexcept {
             r.status,num(status,"statusCode",-1),str(status,"statusDescription"),
             str(status,"unifiedErrorCode"),num(sess,"errorCode",-1));
         if(cJSON_IsNumber(obj(status,"unifiedErrorCode")))std::snprintf(text,sizeof(text),"HTTP %ld code %d / %.64s / unified %d / session %d",r.status,num(status,"statusCode",-1),str(status,"statusDescription"),num(status,"unifiedErrorCode"),num(sess,"errorCode",-1));
-        failLaunch(text);
+        failLaunch(number(status,"statusCode")==89?storageUnavailable:text);
         view_.notEntitled=number(status,"statusCode")==18||containsInsensitive(str(status,"statusDescription"),"ENTITLEMENT_FAILURE");
         return false;}
     if(!cJSON_IsObject(sess)&&!patching){failLaunch("Cloud session response missing session");return false;}
