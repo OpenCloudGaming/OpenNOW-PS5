@@ -550,6 +550,16 @@ void classicCollectInput(void* p,std::uint64_t stamp,bool final,std::vector<std:
     PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
     play.source.collect(pad,inputQueue,play.settings,sceKernelGetProcessTime(),stamp,packets);
 }
+void classicSonyMode(void* p,bool active) {
+    static_cast<ClassicPlay*>(p)->source.setSonyHid(active);
+}
+bool classicCollectSony(void* p,std::uint64_t stamp,bool final,opennow::classic::sony::Snapshot& out) {
+    if(final)return false;
+    auto& play=*static_cast<ClassicPlay*>(p);
+    PS5_PadData pad{};pthread_mutex_lock(&viewMutex);pad=publishedPad;pthread_mutex_unlock(&viewMutex);
+    out=opennow::classic::play::sonySnapshotFromPad(pad,play.settings,stamp);
+    return true;
+}
 std::atomic<unsigned> classicRumbleLogs{0};
 void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     const auto rumble=opennow::wire::decodeRumble(data,size);
@@ -567,6 +577,14 @@ void classicControl(void*,const std::uint8_t* data,std::size_t size) {
     // Every command counts, even one a later command for the same pad overrides below.
     opennow::wire::forEachRumble(data,size,[](const opennow::Rumble& r,bool first){rumbleStats.command(r,first);});
     if(rumble[0])publishedRumble={*rumble[0],now,publishedRumble.revision+1,publishedStreamGeneration};
+    pthread_mutex_unlock(&viewMutex);
+}
+void classicSonyRumble(void*,std::uint16_t low,std::uint16_t high) {
+    const opennow::Rumble rumble{0,low,high,1000};
+    const auto now=sceKernelGetProcessTime();
+    pthread_mutex_lock(&viewMutex);
+    rumbleStats.command(rumble,true);
+    publishedRumble={rumble,now,publishedRumble.revision+1,publishedStreamGeneration};
     pthread_mutex_unlock(&viewMutex);
 }
 void classicStats(void*,const opennow::classic::stream::LiveStats& s) {
@@ -1304,7 +1322,7 @@ void* worker(void*) {
                             env.level=4;env.streamMs=0;env.stallMs=15000;env.maxPolls=900;
                             env.sink={nullptr,classicSinkStart,classicSinkFrame,classicSinkStats,classicSinkStop,classicSinkAudioStart,classicSinkAudio};
                             classicPlay.settings={classicSettings->controller_left_deadzone,classicSettings->controller_right_deadzone,classicSettings->mouse_sensitivity,store.defaults.swap_cross_circle};
-                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats};
+                            env.session={&classicPlay,classicQuitRequested,classicInputReady,classicCollectInput,classicControl,classicStats,classicSonyMode,classicCollectSony,classicSonyRumble};
                             pthread_mutex_lock(&viewMutex);publishedStats[0]=0;publishedLevels[0]=0;pthread_mutex_unlock(&viewMutex);
                             env.cancelled=classicQuitRequested;env.progress=classicProgress;env.stage=classicStage;
                             env.seatReady=classicSeatReady;env.seatContext=&seatRecord;
