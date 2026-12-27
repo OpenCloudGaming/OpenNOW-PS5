@@ -103,10 +103,12 @@ bool Stream::connectSignaling(bool reconnect){
  return ws_->connect();
 }
 void Stream::noteAnswerWritten(){if(answerSent_&&ws_->frames_written()>=answerFrame_)answerWritten_=true;}
-// Closing still writes what the socket accepts, and that can be the answer.
-void Stream::dropSignaling(std::uint64_t now){
- ws_->disconnect();noteAnswerWritten();delete ws_;ws_=nullptr;if(!signalingLostAt_)signalingLostAt_=now;
+// Closing still writes what the socket accepts, and that can be the answer: check it after the last write.
+void Stream::closeSignaling(){
+ if(!ws_)return;
+ ws_->disconnect();ws_->close();noteAnswerWritten();delete ws_;ws_=nullptr;
 }
+void Stream::dropSignaling(std::uint64_t now){closeSignaling();if(!signalingLostAt_)signalingLostAt_=now;}
 // The server dropped this peer from signaling. After the answer the media goes on without it, as for a
 // lost socket; before it, register again as a reconnect a bounded number of times. An answer lost in the
 // queue ends the stream: this peer connection cannot take a second offer.
@@ -134,7 +136,7 @@ void Stream::release() {
   const auto at=std::max<std::uint64_t>(lastInput_,sceKernelGetProcessTime())+20000;
   if(inputReady_){releaseKey(at);for(unsigned i=physicalHeld_;i--;)sendInput(wire::key(false,physicalKeys_[i].vk,physicalKeys_[i].scan,0,protocol_,inputTime(at)));physicalHeld_=0;for(std::uint8_t b=1;b<=5;++b)if(mouseHeld_&(1U<<b))sendInput(wire::mouseButton(false,b,protocol_,inputTime(at)));}
   mouseHeld_=0;if(inputReady_)sendInput(wire::gamepad({},protocol_,inputTime(at)),false,false);peer_connection_close(pc_);peer_connection_destroy(pc_);pc_=nullptr;}
- if(ws_){ws_->disconnect();delete ws_;ws_=nullptr;}
+ closeSignaling();
  if(runtimeReady_){peer_deinit();runtimeReady_=false;}
  media_.stop();secureErase(&session_,sizeof(session_));session_={};inputReady_=false;candidates_.clear();remoteCandidates_.clear();candidateMid_.clear();candidateMLine_=0;previousInput_={};
  handshakeReceived_=false;handshakeAt_=0;channelRequests_=0;rumble_.reset();sessionTimer_.active=false;inputSeen_=false;

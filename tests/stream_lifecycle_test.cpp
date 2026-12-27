@@ -48,7 +48,8 @@ void* dataContext = nullptr;
 void (*localIce)(char*, void*) = nullptr;
 void* localIceContext = nullptr;
 WebSocketClient* websocket = nullptr;
-bool holdWrites = false, writeOnClose = false, refuseMessage = false;
+bool holdWrites = false, refuseMessage = false;
+unsigned writeOnPass = 0; // The disconnect() call that finds the socket writable; 0: none does.
 void writeAll(opennow::websocket::WriteQueue& queue) {
     using Queue = opennow::websocket::WriteQueue;
     queue.drain([](const uint8_t*, size_t size) { return Queue::WriteResult{Queue::WriteStatus::Progress, size}; }, [] { return Queue::Clock::now(); });
@@ -109,14 +110,22 @@ struct PeerConnection {
 };
 
 WebSocketClient::WebSocketClient(const std::string& url): url_(url) { ++sockets; websocket = this; }
-WebSocketClient::~WebSocketClient() { assert(!inPoll); --sockets; websocket = nullptr; }
+WebSocketClient::~WebSocketClient() {
+    assert(!inPoll);
+    // The stream has read the count: nothing may be written any more.
+    const auto written = frames_written();
+    close();
+    assert(frames_written() == written);
+    --sockets; websocket = nullptr;
+}
 bool WebSocketClient::connect() {
     connectedUrl = url_;
     assert(std::find(custom_headers_.begin(), custom_headers_.end(),
         "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36") != custom_headers_.end());
     connected_ = socketStarts; last_error_ = "mock connect failure"; return connected_;
 }
-void WebSocketClient::disconnect() { if (writeOnClose) writeAll(tx_queue_); connected_ = false; }
+void WebSocketClient::disconnect() { if (writeOnPass && !--writeOnPass) writeAll(tx_queue_); connected_ = false; }
+void WebSocketClient::close() { disconnect(); tx_queue_.reset(); }
 bool WebSocketClient::send_message(const std::string& message) {
     if (refuseMessage) { refuseMessage = false; last_error_ = "mock queue refusal"; return false; }
     outbound.push_back(message);
@@ -308,21 +317,42 @@ void unwrittenAnswer() {
         holdWrites = false;
     }
     // Closing the socket writes the waiting answer: it counts, and the media goes on without signaling.
-    for (bool removed : {false, true}) {
+    // A socket writable only after the last pass comes too late: the answer is dropped, not written unseen.
+    for (bool removed : {false, true}) for (unsigned pass : {1u, 2u, 3u}) {
         assert(stream.start(session(), "test"));
         diagnostics.clear();
-        holdWrites = writeOnClose = true;
+        holdWrites = true;
         queuePayload("sdp", answer);
         stream.tick(1000000);
         assert(!stream.failed() && !stream.answered());
         if (removed) incoming = peerRemoved;
         else dropSocket = true;
+        writeOnPass = pass;
         stream.tick(1100000);
-        assert(!stream.failed() && stream.active() && stream.answered() && sockets == 0);
-        assert(noted(removed ? "SIGNALING lost after answer: peerRemoved" : "SIGNALING lost after answer: mock socket loss"));
-        holdWrites = writeOnClose = false;
+        const bool written = pass < 3;
+        assert(stream.failed() != written && stream.active() == written && stream.answered() == written && sockets == 0);
+        assert(noted(removed ? "SIGNALING lost after answer: peerRemoved" : "SIGNALING lost after answer: mock socket loss") == written);
+        writeOnPass = 0;
+        holdWrites = false;
         stream.stop();
         clean();
+    }
+    // The cleanup of a failed stream can write it too: answered() tells so until stop().
+    for (unsigned pass : {1u, 2u, 3u}) {
+        assert(stream.start(session(), "test"));
+        holdWrites = true;
+        queuePayload("sdp", answer);
+        stream.tick(1000000);
+        assert(!stream.failed() && !stream.answered());
+        incoming = R"({"peer_msg":{"from":1,"msg":"BYE"}})";
+        writeOnPass = pass;
+        stream.tick(1100000);
+        assert(stream.failed() && !stream.active() && stream.answered() == (pass < 3));
+        writeOnPass = 0;
+        holdWrites = false;
+        clean();
+        stream.stop();
+        assert(!stream.answered());
     }
     // An answer the queue refuses ends the stream: no later frame can pass for it.
     assert(stream.start(session(), "test"));

@@ -18,6 +18,8 @@ public:
 
     bool connect();
     void disconnect();
+    // Last disconnect() pass, then the socket closes: nothing is written afterwards.
+    void close();
     void poll();
     // False if not queued.
     bool send_message(const std::string& msg);

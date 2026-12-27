@@ -62,6 +62,10 @@ bool starts_with(const std::string& value, const char* prefix)
 WebSocketClient::WebSocketClient(const std::string& url) : url_(url) {}
 
 WebSocketClient::~WebSocketClient() {
+    close();
+}
+
+void WebSocketClient::close() {
     disconnect();
     close_transport();
 }

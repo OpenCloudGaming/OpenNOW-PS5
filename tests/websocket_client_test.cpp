@@ -63,6 +63,7 @@ int main(int argc, char** argv) {
     assert(client.send_message("{\"last\":1}"));
     const auto last = client.frames_queued();
     client.disconnect();
+    client.close();
     assert(client.frames_written() >= last);
     assert(!client.send_message("{}"));
 }
