@@ -10,7 +10,7 @@
 
 namespace {
 int peers = 0, sockets = 0, runtimes = 0;
-bool inPoll = false, inLoop = false, dropSocket = false, dropAssociation = false;
+bool inPoll = false, inLoop = false, dropSocket = false, peerCloses = false, dropAssociation = false;
 bool mediaStarts = true, peerStarts = true, socketStarts = true, entropyWorks = true;
 bool assemblerReady = true, nullAnswer = false;
 bool mediaRunning = false;
@@ -133,7 +133,9 @@ bool WebSocketClient::send_message(const std::string& message) {
 }
 void WebSocketClient::poll() {
     inPoll = true;
-    if (dropSocket) { connected_ = false; last_error_ = "mock socket loss"; dropSocket = false; }
+    // A lost socket takes the queue with it; after a close frame from the peer, disconnect() can still write it.
+    if (dropSocket) { connected_ = false; tx_queue_.reset(); last_error_ = "mock socket loss"; dropSocket = false; }
+    if (peerCloses) { connected_ = false; last_error_ = "mock peer close"; peerCloses = false; }
     if (!incoming.empty()) { auto message = std::move(incoming); incoming.clear(); on_message_(message); }
     if (connected_ && !holdWrites) writeAll(tx_queue_);
     inPoll = false;
@@ -308,7 +310,7 @@ void unwrittenAnswer() {
         stream.tick(1000000);
         assert(!stream.failed() && !stream.answered());
         if (removed) incoming = peerRemoved;
-        else dropSocket = true;
+        else { dropSocket = true; writeOnPass = 1; }
         stream.tick(1100000);
         assert(stream.failed() && !stream.active() && !stream.answered());
         assert(!std::strcmp(stream.status(), removed ? "Signaling: peerRemoved" : "Signaling: mock socket loss"));
@@ -326,12 +328,12 @@ void unwrittenAnswer() {
         stream.tick(1000000);
         assert(!stream.failed() && !stream.answered());
         if (removed) incoming = peerRemoved;
-        else dropSocket = true;
+        else peerCloses = true;
         writeOnPass = pass;
         stream.tick(1100000);
         const bool written = pass < 3;
         assert(stream.failed() != written && stream.active() == written && stream.answered() == written && sockets == 0);
-        assert(noted(removed ? "SIGNALING lost after answer: peerRemoved" : "SIGNALING lost after answer: mock socket loss") == written);
+        assert(noted(removed ? "SIGNALING lost after answer: peerRemoved" : "SIGNALING lost after answer: mock peer close") == written);
         writeOnPass = 0;
         holdWrites = false;
         stream.stop();
