@@ -12,6 +12,9 @@
 #include <optional>
 #include <pthread.h>
 #include <utility>
+#ifdef OPENNOW_PS5
+extern "C" void opennow_refresh_start_failed(void);
+#endif
 
 namespace opennow {
 namespace {
@@ -162,6 +165,9 @@ void Login::tickAsync(std::uint64_t now, Request request, void* context) noexcep
     if (!request) return;
     auto* job = new (std::nothrow) AsyncRefresh(*this,request,context,now);
     if (!job || !job->start()) {
+#ifdef OPENNOW_PS5
+        opennow_refresh_start_failed();
+#endif
         delete job; refreshAt_ = nextPoll_ = now + 30; return;
     }
     async_ = job;
