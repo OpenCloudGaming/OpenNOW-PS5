@@ -1128,7 +1128,12 @@ void* worker(void*) {
             queueAd.stop(); // Leave queue: the ad ends now, not after the DELETE below.
 #endif
             streamAttempted=false;
-            if(cloud.stop(login.cloudToken(),id)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}
+            // An empty stop after interrupted recovery releases no seat. Definitive scans clean up in recoverSession.
+            const bool recorded=*cloud.session().id&&!std::strcmp(cloud.session().id,retainedProfile.sessionId);
+            if(cloud.stop(login.cloudToken(),id)){
+                if(recorded){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
+                profileSaveFailed=false;
+            }
         }
         if (action==1) {
             regionApplied=false;

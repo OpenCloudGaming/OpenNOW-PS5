@@ -307,14 +307,15 @@ Response recoveryInfo(Request request,void* context,const char* url,const char* 
         if(!info.error&&info.status>=200&&info.status<300) {
             if(!list)break;
             Json root(info);RegionList parsed;parseRegions(root.p,parsed);
-            if(!parsed.incomplete){*list=parsed;break;}
-            // Partial responses may each know about different regions.
-            list->incomplete=true;
-            for(unsigned i=0;i<parsed.count&&list->count<maxRegions;++i) {
+            // Even a complete retry may omit a region seen on the first attempt.
+            list->incomplete=parsed.incomplete;
+            for(unsigned i=0;i<parsed.count;++i) {
                 unsigned j=0;while(j<list->count&&std::strcmp(list->origins[j],parsed.origins[i]))++j;
                 if(j<list->count)continue;
+                if(list->count==maxRegions){list->incomplete=true;break;}
                 copy(list->names[j],parsed.names[i]);copy(list->origins[j],parsed.origins[i]);++list->count;
             }
+            if(!list->incomplete)break;
             discoveryFailure("serverInfo",url+8,pass,start,info,"invalid region list");
         } else {
             discoveryFailure("serverInfo",url+8,pass,start,info,"HTTP");

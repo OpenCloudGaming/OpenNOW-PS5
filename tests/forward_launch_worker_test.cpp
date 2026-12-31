@@ -238,7 +238,7 @@ Response Http::request(void*,const char* method,const char* url,const char* body
             return reply(R"({"data":{"apps":{"items":[{"title":"Fixture","gfn":{"playabilityState":"PLAYABLE"},"variants":[{"id":"42","appStore":"XBOX","gfn":{"status":"AVAILABLE","library":{"status":"MANUAL"}}}]}]}}})");
         }
         if(std::strstr(body,"userAccount"))return reply(R"({"data":{"userAccount":{"storesData":[{"store":"STEAM"}]}}})");
-        ++catalogs;assert((escaped||syncScenario()||scenario==6||scenario==10||catalogLaunchScenario())&&!forwardLaunchMode.load());
+        ++catalogs;assert((escaped||syncScenario()||scenario==6||scenario==10||scenario==20||catalogLaunchScenario())&&!forwardLaunchMode.load());
         if(syncScenario()&&catalogs==3) {
             // Launch 42 while the refresh runs; the new list has it one place further down, or not at all.
             struct ::Request launch{0,1};std::snprintf(launch.gameId,sizeof(launch.gameId),"42");submit(5,launch);
@@ -257,7 +257,11 @@ Response Http::request(void*,const char* method,const char* url,const char* body
     }
     if(!std::strcmp(method,"GET")&&std::string(url).ends_with("/v2/session")) {
         assert(scenario!=12&&"Invalid launch settings must be rejected before recovery requests");
-        assert((escaped||scenario==6)&&(scenario==9||!forwardLaunchMode.load()));++sessionLists;
+        assert((escaped||scenario==6||scenario==20)&&(scenario==9||!forwardLaunchMode.load()));++sessionLists;
+        if(scenario==20) {
+            if(sessionLists==1){activeHttp->cancelled=true;submit(2,{});}
+            return {0,nullptr,0,"Request cancelled"};
+        }
         if(scenario==11)return reply(R"({"requestStatus":{"statusCode":1},"sessions":[{"sessionId":"fixture-existing","status":2,"sessionRequestData":{"appId":42}}]})");
         if(scenario==5&&!std::strcmp(url,"https://test.geforcenow.com/v2/session")) {
             static std::string response=std::string(R"({"requestStatus":{"statusCode":1},"sessions":[)")+existingSeat+"]}";
@@ -305,7 +309,11 @@ static void runScenario(unsigned value) {
     deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     const char* args[]={"--gfn-app-id","42","--store","XBOX"};
     launchArgs=opennow::forwarder::parseLaunchArgs(4,args);forwardLaunchMode.store(true);
-    if(scenario==6||scenario==10||scenario==13||catalogLaunchScenario()||syncScenario()){launchArgs={};forwardLaunchMode.store(false);}
+    if(scenario==20) {
+        opennow::Session seat;std::strcpy(seat.id,"fixture-existing");seat.classic=true;seat.settings=settings;
+        assert(!opennow::sessionFile::save(OPENNOW_SESSION_PATH,"fixture-user",seat));
+    }
+    if(scenario==6||scenario==10||scenario==13||scenario==20||catalogLaunchScenario()||syncScenario()){launchArgs={};forwardLaunchMode.store(false);}
     worker(nullptr);assert(stopped);
     if(scenario<=2)assert(launches==1&&lookups==1&&networkTests==1&&!catalogs&&!sessionLists&&deletes==1&&publishedLaunch==settings);
     if(scenario==1)assert(refreshes==3);
@@ -330,11 +338,16 @@ static void runScenario(unsigned value) {
     if(scenario==15)assert(!lookups&&catalogs==2&&discoveries==1);
     if(scenario==13)assert(discoveries==1&&catalogs==2&&!publishedProviders.loading&&!*publishedProviders.error&&!activeHttp->cancelled);
     assert(std::filesystem::exists(testRoot+"/account.bin")== (scenario!=7&&scenario!=8));
-    assert(!std::filesystem::exists(testRoot+"/session.bin"));
+    if(scenario==20) {
+        opennow::sessionFile::Saved profile;
+        assert(sessionLists==6&&!deletes&&!publishedSession);
+        assert(opennow::sessionFile::load(OPENNOW_SESSION_PATH,"fixture-user",profile)==opennow::sessionFile::Status::loaded);
+        assert(profile.classic&&!std::strcmp(profile.sessionId,"fixture-existing")&&profile.settings==settings);
+    } else assert(!std::filesystem::exists(testRoot+"/session.bin"));
     std::filesystem::remove_all(testRoot);
 }
 int main() {
-    for(unsigned scenario=0;scenario<20;++scenario) {
+    for(unsigned scenario=0;scenario<=20;++scenario) {
         const pid_t child=fork();assert(child>=0);
         if(!child){runScenario(scenario);std::exit(0);}
         int status=0;assert(waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);

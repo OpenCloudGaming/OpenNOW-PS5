@@ -215,15 +215,28 @@ static void acceptedProfileTests() {
  }
 }
 static void recoveryTests() {
- {
+ for(bool complete:{false,true}) {
   Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
   mock.firstFailure["https://test.geforcenow.com/v2/serverInfo"]=response(R"({"metaData":[{"key":"gfn-regions","value":"west,missing"},{"key":"west","value":"https://west.geforcenow.com/"}]})");
-  mock.serverInfo=R"({"metaData":[{"key":"gfn-regions","value":"east,missing"},{"key":"east","value":"https://east.geforcenow.com/"}]})";
+  mock.serverInfo=complete?R"({"metaData":[{"key":"gfn-regions","value":"east"},{"key":"east","value":"https://east.geforcenow.com/"}]})":
+                           R"({"metaData":[{"key":"gfn-regions","value":"east,missing"},{"key":"east","value":"https://east.geforcenow.com/"}]})";
   const auto seat=existingSeat(),listed=remoteList(seat),lookup=envelope(seat);
   mock.listsByUrl["https://west.geforcenow.com/v2/session"]=listed.c_str();mock.lookup=lookup.c_str();
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::pending);
-  assert(client.recoveryIncomplete()&&mock.lists==3&&mock.puts==1&&!mock.posts);
+  assert(client.recoveryIncomplete()==!complete&&mock.lists==3&&mock.puts==1&&!mock.posts);
   assert(client.stop("fixture-jwt","fixture-device"));
+ }
+ {
+  Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
+  mock.firstFailure["https://test.geforcenow.com/v2/serverInfo"]=response(R"({"metaData":[{"key":"gfn-regions","value":"west,missing"},{"key":"west","value":"https://west.geforcenow.com/"}]})");
+  std::string names,entries;
+  for(unsigned i=0;i<maxRegions;++i) {
+   const auto name="r"+std::to_string(i);if(i)names+=",";names+=name;
+   entries+=",{\"key\":\""+name+"\",\"value\":\"https://"+name+".geforcenow.com/\"}";
+  }
+  const auto full="{\"metaData\":[{\"key\":\"gfn-regions\",\"value\":\""+names+"\"}"+entries+"]}";mock.serverInfo=full.c_str();
+  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::none);
+  assert(client.recoveryIncomplete()&&mock.lists==maxRegions+1);
  }
  {
   Mock mock;Cloud client(request,&mock);
