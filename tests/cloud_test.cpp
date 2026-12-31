@@ -216,6 +216,16 @@ static void acceptedProfileTests() {
 }
 static void recoveryTests() {
  {
+  Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
+  mock.firstFailure["https://test.geforcenow.com/v2/serverInfo"]=response(R"({"metaData":[{"key":"gfn-regions","value":"west,missing"},{"key":"west","value":"https://west.geforcenow.com/"}]})");
+  mock.serverInfo=R"({"metaData":[{"key":"gfn-regions","value":"east,missing"},{"key":"east","value":"https://east.geforcenow.com/"}]})";
+  const auto seat=existingSeat(),listed=remoteList(seat),lookup=envelope(seat);
+  mock.listsByUrl["https://west.geforcenow.com/v2/session"]=listed.c_str();mock.lookup=lookup.c_str();
+  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::pending);
+  assert(client.recoveryIncomplete()&&mock.lists==3&&mock.puts==1&&!mock.posts);
+  assert(client.stop("fixture-jwt","fixture-device"));
+ }
+ {
   Mock mock;Cloud client(request,&mock);
   const char* info="https://test.geforcenow.com/v2/serverInfo";
   mock.firstFailure[info]={503}; // Recovery may also need to establish the catalog route.
