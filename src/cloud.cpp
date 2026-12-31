@@ -14,6 +14,11 @@
 #include <ctime>
 #include <string>
 #include <utility>
+#if defined(OPENNOW_PS5) && !defined(OPENNOW_HOST_PREVIEW)
+extern "C" void opennow_recovery_note(const char*);
+#else
+static void opennow_recovery_note(const char*) {}
+#endif
 namespace opennow {
 namespace {
 const char* str(const cJSON* j,const char* k) {auto* v=cJSON_GetObjectItemCaseSensitive(j,k);return cJSON_IsString(v)?v->valuestring:"";}
@@ -249,7 +254,7 @@ constexpr const char* digevoFallbackUrl="https://latam-west.dig.geforcenow.nvidi
 struct RegionList {
     char names[maxRegions][regionNameSize]{},origins[maxRegions][272]{};
     unsigned count=0;
-    bool incomplete=false;
+    bool incomplete=false,truncated=false;
 };
 void parseRegions(const cJSON* root,RegionList& out) noexcept {
     const auto* metadata=obj(root,"metaData");
@@ -260,7 +265,7 @@ void parseRegions(const cJSON* root,RegionList& out) noexcept {
         char origin[272];
         if(!validRegionName(name)||!cloudControlOrigin(value(name),origin,sizeof(origin))){out.incomplete=true;return;}
         for(unsigned i=0;i<out.count;++i)if(!std::strcmp(out.names[i],name))return;
-        if(out.count==maxRegions){out.incomplete=true;return;}
+        if(out.count==maxRegions){out.truncated=true;return;}
         copy(out.names[out.count],name);copy(out.origins[out.count++],origin);
     };
     add(value("local-region"));
@@ -274,6 +279,51 @@ void parseRegions(const cJSON* root,RegionList& out) noexcept {
         else if(length)out.incomplete=true;
         names=*end?end+1:end;
     }
+}
+// Reserve the transport's fixed 3 s timeout inside the original 20 s scan budget.
+bool discoveryBudget(std::uint64_t began) {return monotonicMs()-began<=20000-3000;}
+// Curl's detailed error buffer can include addresses and URLs. Keep only fixed phrases and timeout durations.
+const char* discoveryError(const char* error) {
+    for(const char* prefix:{"Resolving timed out after ","Connection timed out after ","Operation timed out after "}) {
+        if(std::strncmp(error,prefix,std::strlen(prefix)))continue;
+        const char* digits=error+std::strlen(prefix);
+        if(!std::strcmp(digits+std::strspn(digits,"0123456789")," milliseconds"))return error;
+    }
+    for(const char* prefix:{"Could not resolve host","Couldn't resolve host name","Failed to connect","Connection timed out","Operation timed out","SSL certificate problem","Callback aborted"})
+        if(!std::strncmp(error,prefix,std::strlen(prefix)))return prefix;
+    return "transport error";
+}
+void discoveryFailure(const char* step,const char* name,unsigned retry,std::uint64_t start,const Response& r,const char* reason) {
+    char line[384];
+    const int length=static_cast<int>(std::min<std::size_t>(128,std::strcspn(name,"/?#")));
+    std::snprintf(line,sizeof(line),"RECOVERY %s %.*s http=%ld ms=%llu retry=%u error=%.120s",step,length,name,r.status,
+        static_cast<unsigned long long>(monotonicMs()-start),retry,r.error?discoveryError(r.error):reason);
+    opennow_recovery_note(line);
+}
+Response recoveryInfo(Request request,void* context,const char* url,const char* jwt,const char* device,std::uint64_t began,RegionList* list=nullptr) {
+    Response info{0,nullptr,0,"Recovery deadline reached"};
+    for(unsigned pass=0;pass<2&&discoveryBudget(began);++pass) {
+        const auto start=monotonicMs();info=request(context,"GET",url,nullptr,jwt,device);
+        if(!info.error&&info.status>=200&&info.status<300) {
+            if(!list)break;
+            Json root(info);RegionList parsed;parseRegions(root.p,parsed);
+            // Even a complete retry may omit a region seen on the first attempt.
+            list->incomplete=parsed.incomplete;
+            list->truncated|=parsed.truncated;
+            for(unsigned i=0;i<parsed.count;++i) {
+                unsigned j=0;while(j<list->count&&std::strcmp(list->origins[j],parsed.origins[i]))++j;
+                if(j<list->count)continue;
+                if(list->count==maxRegions){list->truncated=true;break;}
+                copy(list->names[j],parsed.names[i]);copy(list->origins[j],parsed.origins[i]);++list->count;
+            }
+            if(!list->incomplete&&!list->truncated)break;
+            discoveryFailure("serverInfo",url+8,pass,start,info,list->truncated?"region limit exceeded":"invalid region list");
+        } else {
+            discoveryFailure("serverInfo",url+8,pass,start,info,"HTTP");
+            if(info.status==401||info.status==403)break;
+        }
+    }
+    return info;
 }
 #define OPENNOW_APP_FIELDS "pageInfo{hasNextPage endCursor}items{id title images{GAME_BOX_ART KEY_ART HERO_IMAGE TV_BANNER} variants{id appStore gfn{status features{__typename ... on GfnSubscriptionFeatureValue{key value} ... on GfnSubscriptionFeatureValueList{key values}} library{status}}}}"
 const char* searchQuery=R"(query GetSearchFilterResults($vpcId:String!,$locale:String!,$fetchCount:Int!,$cursor:String!,$searchString:String!,$filters:AppFilterFields!){apps(vpcId:$vpcId,language:$locale,orderBy:"itemMetadata.relevance:DESC,sortName:ASC",first:$fetchCount,after:$cursor,searchQuery:$searchString,filters:$filters){)" OPENNOW_APP_FIELDS "}}";
@@ -525,7 +575,7 @@ void Cloud::clearSession() noexcept {
     ad_={};view_.adsRequired=view_.queuePaused=false;
 }
 void Cloud::reset() noexcept {
-    clearSession();remote_={};remoteCount_=0;conflictUntil_=currentNow_=0;recoveryBlocked_=false;
+    clearSession();remote_={};remoteCount_=0;conflictUntil_=currentNow_=0;recoveryBlocked_=recoveryIncomplete_=false;
     secureErase(remoteIds_,sizeof(remoteIds_));
     const unsigned revision=view_.revision,libraryRevision=library_.revision;
     view_={};library_={};view_.revision=revision;library_.revision=libraryRevision;
@@ -681,7 +731,7 @@ unsigned Cloud::measureRegions(const char* jwt,const char* device) noexcept {
     }
     return measured;
 }
-bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool refresh) noexcept {
+bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool refresh,std::uint64_t recoveryStart) noexcept {
     const auto failTarget=[&](const char* text){network_.endpoint[0]=0;copy(network_.error,text);target.state=CloudState::failed;std::snprintf(target.message,sizeof(target.message),"%s",text);return false;};
     if(*base_&&!refresh)return true;
     // Publish discovery atomically: an unsuccessful settings refresh must not
@@ -703,6 +753,7 @@ bool Cloud::connect(const char* jwt,const char* device,CloudView& target,bool re
     auto n=std::strlen(discoveredBase);if(discoveredBase[n-1]!='/'&&n+1<sizeof(discoveredBase)){discoveredBase[n]='/';discoveredBase[n+1]=0;}
     const auto serverInfo=[&]{
         char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",discoveredBase);
+        if(recoveryStart)return recoveryInfo(request_,context_,url,jwt,device,recoveryStart);
         return request_(context_,"GET",url,nullptr,jwt,device);
     };
     const bool digevo=!std::strcmp(providerId(),digevoIdpId)&&sameCloudControlOrigin(discoveredBase,digevoStaleOrigin);
@@ -969,7 +1020,7 @@ void Cloud::remoteSeat(const cJSON* session,const char* base) noexcept {
 }
 RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t now,const StreamSettings& settings,unsigned audioChannels,const Session* retained,bool allowRetainedResume,const Game* requested) noexcept {
     cancelLibrarySync();
-    currentNow_=now;recoveryBlocked_=true;
+    currentNow_=now;recoveryBlocked_=true;recoveryIncomplete_=false;
     const auto failed=[&](const char* message){failLaunch(message);return RecoveryResult::failed;};
     if(requested) {
         int expected;if(!appId(requested->id,expected))return failed("Requested game has an invalid launch ID");
@@ -980,7 +1031,11 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
     if(!began)return failed("Could not start the bounded session recovery check");
     // Recovery locates an existing session independently of the preference for
     // the next allocation. A missing manual region must not strand that session.
-    if(!connect(jwt,device,view_))return RecoveryResult::failed;
+    if(!connect(jwt,device,view_,false,began)){
+        recoveryIncomplete_=true;
+        opennow_recovery_note("RECOVERY checked=0 total=0 unchecked=0 incomplete=1 outcome=connect-failed");
+        return RecoveryResult::failed;
+    }
     const bool conflict=view_.sessionConflict;
     const bool matchRequested=requested||conflict;
     const auto conflicted=[&] {
@@ -997,36 +1052,49 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
     };
     if(!conflict||now>=conflictUntil_||!remoteCount_) {
         remote_={};remoteCount_=0;secureErase(remoteIds_,sizeof(remoteIds_));
-        char regions[32][512]{};unsigned count=1;copy(regions[0],base_);bool incomplete=false;
-        char url[768];std::snprintf(url,sizeof(url),"%sv2/serverInfo",base_);
-        auto info=request_(context_,"GET",url,nullptr,jwt,device);
-        if(info.status==401||info.status==403)return failed("Authentication required to check existing sessions");
-        {
-            Json root(info);RegionList discovered;
-            if(info.error||info.status<200||info.status>=300)incomplete=true;
-            else {parseRegions(root.p,discovered);incomplete=discovered.incomplete;}
-            for(unsigned i=0;i<discovered.count;++i) {
-                const auto* origin=discovered.origins[i];
-                bool duplicate=false;
-                for(unsigned j=0;j<count;++j)if(!std::strcmp(regions[j],origin)){duplicate=true;break;}
-                if(duplicate)continue;
-                if(count==32||(trust_&&!trust_(context_,origin))){incomplete=true;continue;}
-                copy(regions[count++],origin);
-            }
+        RegionList discovered;
+        const char* regions[maxRegions+1]={base_},*names[maxRegions+1]={base_+8};
+        bool checked[maxRegions+1]{},expired=false;
+        unsigned count=1,done=0,notes=0;
+        char url[768],line[192];std::snprintf(url,sizeof(url),"%sv2/serverInfo",base_);
+        const auto info=recoveryInfo(request_,context_,url,jwt,device,began,&discovered);
+        bool auth=info.status==401||info.status==403;
+        if(info.error||info.status<200||info.status>=300)discovered.incomplete=true;
+        for(unsigned i=0;i<discovered.count;++i) {
+            unsigned j=0;while(j<count&&std::strcmp(regions[j],discovered.origins[i]))++j;
+            if(j==count)regions[count++]=discovered.origins[i];
+            names[j]=discovered.names[i];
         }
-        for(unsigned i=0;i<count;++i) {
-            // Checking all 24 current regions sequentially took about 8.4 s from Europe on a PS5; keep headroom.
-            const auto elapsed=monotonicMs()-began;if(elapsed>20000){incomplete=true;break;}
+        // Visit every region before retrying only the ones that failed.
+        for(unsigned pass=0;pass<2&&!auth&&!expired;++pass)for(unsigned i=0;i<count;++i) {
+            if(checked[i])continue;
+            if(!discoveryBudget(began)){expired=true;break;}
+            const auto start=monotonicMs();
+            if(i&&trust_&&!trust_(context_,regions[i])){
+                if(notes++<3)discoveryFailure("region",names[i],pass,start,{},"untrusted");
+                continue;
+            }
             std::snprintf(url,sizeof(url),"%sv2/session",regions[i]);auto response=request_(context_,"GET",url,nullptr,jwt,device);
-            if(response.status==401||response.status==403)return failed("Authentication required to check existing sessions");
             Json root(response);const auto* sessions=obj(root.p,"sessions");
-            if(response.error||response.status<200||response.status>=300||number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsArray(sessions)){incomplete=true;continue;}
+            const bool http=response.status<200||response.status>=300;
+            if(response.error||http||number(obj(root.p,"requestStatus"),"statusCode")!=1||!cJSON_IsArray(sessions)){
+                auth=response.status==401||response.status==403;
+                if(notes++<3||auth)discoveryFailure("region",names[i],pass,start,response,http?"HTTP":"invalid session list");
+                if(auth)break;
+                continue;
+            }
+            checked[i]=true;++done;
             const cJSON* candidate;cJSON_ArrayForEach(candidate,sessions)remoteSeat(candidate,regions[i]);
         }
-        if(!remoteCount_&&incomplete)return failed("Could not check every cloud region. Retry session recovery before launching");
+        recoveryIncomplete_=expired||discovered.incomplete||discovered.truncated||done<count;
+        std::snprintf(line,sizeof(line),"RECOVERY checked=%u total=%u unchecked=%u incomplete=%d budgetExpired=%d outcome=%s",
+            done,count,count-done,recoveryIncomplete_,expired,auth?"auth":remoteCount_?"found":"none");
+        opennow_recovery_note(line);
+        if(auth)return failed("Authentication required to check existing sessions");
     }
     conflictUntil_=0;
     if(!remoteCount_) {
+        // Even the base host may be unreachable. Launch responses still enforce session conflicts.
         clearSession();recoveryBlocked_=false;view_.launchError=view_.sessionConflict=false;
         view_.state=view_.count?CloudState::catalog:CloudState::idle;copy(view_.message,"Choose a game and store");return RecoveryResult::none;
     }

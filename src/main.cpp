@@ -1076,7 +1076,8 @@ void* worker(void*) {
             opennow_media_note(line);
         }
 #endif
-        if(retained&&result==opennow::RecoveryResult::none){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
+        // A missed region may still hold this seat. Keep its resume profile until a definitive check or a new allocation.
+        if(retained&&result==opennow::RecoveryResult::none&&!cloud.recoveryIncomplete()){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
         if(*cloud.session().id) {
             launchSettings=cloud.session().settings;
             pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);
@@ -1127,7 +1128,12 @@ void* worker(void*) {
             queueAd.stop(); // Leave queue: the ad ends now, not after the DELETE below.
 #endif
             streamAttempted=false;
-            if(cloud.stop(login.cloudToken(),id)){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};profileSaveFailed=false;}
+            // An empty stop after interrupted recovery releases no seat. Definitive scans clean up in recoverSession.
+            const bool recorded=*cloud.session().id&&!std::strcmp(cloud.session().id,retainedProfile.sessionId);
+            if(cloud.stop(login.cloudToken(),id)){
+                if(recorded){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
+                profileSaveFailed=false;
+            }
         }
         if (action==1) {
             regionApplied=false;
@@ -1403,6 +1409,7 @@ void* worker(void*) {
                         std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);startFailed=false;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
                     } else {
+                        if(ran&&result.conflict&&!classicDebug&&!classicResume)cloud.classicLaunchConflict();
                         rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
                         rejectedNotEntitled=ran&&result.notEntitled;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started: %.180s",why);opennow_classic_note(line);

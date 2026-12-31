@@ -141,6 +141,9 @@ public:
     // to the catalog. Still held (DELETE failed): keep it, fail with message; Stop ends it and
     // retrying the launch checks it again (recovery).
     void classicEnded(bool released,const char* message=nullptr) noexcept;
+    // Classic create found another seat but returned no session ID. Discover it on retry.
+    void classicLaunchConflict() noexcept {recoveryBlocked_=true;}
+    bool recoveryIncomplete() const {return recoveryIncomplete_;}
     bool recoveryRequired() const {return recoveryBlocked_;}
     // After recover() returned conflict, for media.log: the requested app ID, how many sessions are
     // active and their app IDs. Never a session ID or an address.
@@ -158,7 +161,7 @@ private:
     void fail(const char*) noexcept;
     void failLaunch(const char*) noexcept;
     void finishLibrarySync(LibrarySyncStage,const char*,unsigned page,const char* jwt,const char* device) noexcept;
-    bool connect(const char* jwt,const char* device,CloudView& target,bool refresh=false) noexcept;
+    bool connect(const char* jwt,const char* device,CloudView& target,bool refresh=false,std::uint64_t recoveryStart=0) noexcept;
     bool allocationEndpoint(const char* jwt,const char* device,CloudView& target) noexcept;
     bool fetchPage(CatalogSource source,unsigned page,const char* jwt,const char* device) noexcept;
     void start(const Game& game,const char* jwt,const char* device,std::uint64_t now,const StreamSettings& settings,unsigned audioChannels) noexcept;
@@ -188,7 +191,7 @@ private:
     char conflictInfo_[128]{};
     unsigned remoteCount_=0,pollFailures_=0,resumePolls_=0,unusableReadyPolls_=0;
     unsigned audioCapacity_=2;
-    bool recoveryBlocked_=false,resumePending_=false;
+    bool recoveryBlocked_=false,recoveryIncomplete_=false,resumePending_=false;
     std::uint64_t conflictUntil_=0,resumeDeadline_=0,currentNow_=0;
     char browseCursors_[catalogMaxPages][128]{},libraryCursors_[catalogMaxPages][128]{};
     std::uint64_t nextPoll_=0;
