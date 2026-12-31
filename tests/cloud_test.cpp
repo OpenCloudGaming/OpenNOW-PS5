@@ -12,6 +12,7 @@ struct Mock {
  std::map<std::string,const char*> byCursor,listsByUrl,seatByUrl;
  std::map<std::string,long> listStatuses,seatStatuses,infoStatuses;
  std::map<std::string,unsigned> roundTrips;
+ std::map<std::string,Response> firstFailure;
  unsigned graphql=0,posts=0,deletes=0,nettests=0,puts=0,lists=0,attempts=0;
  bool reject=false,stopError=false,pollError=false,rejectTrust=false;
  const char* poll=nullptr;std::string body,netBody,catalogBody,putBody,deleteUrl;
@@ -28,6 +29,7 @@ static bool trust(void* p,const char* url){auto& mock=*static_cast<Mock*>(p);moc
 static Response request(void* p,const char* method,const char* url,const char* body,const char*,const char*) {
  auto& m=*static_cast<Mock*>(p);
  m.urls.emplace_back(url);
+ if(auto failure=m.firstFailure.extract(url);failure)return failure.mapped();
  if(std::strstr(url,"serviceUrls"))return response(R"({"gfnServiceInfo":{"gfnServiceEndpoints":[{"idpId":"PDiAhv2kJTFeQ7WOPqiQ2tRZ7lGhR2X11dXvM4TZSxg","streamingServiceUrl":"https://test.geforcenow.com/"}]}})");
  if(std::strstr(url,"serverInfo")){auto r=response(m.serverInfo);if(auto status=m.infoStatuses.find(url);status!=m.infoStatuses.end())r.status=status->second;if(auto rtt=m.roundTrips.find(url);rtt!=m.roundTrips.end())r.roundTripMs=rtt->second;return r;}
  if(std::strstr(url,"graphql")){m.catalogBody=body;++m.graphql;
@@ -84,10 +86,13 @@ static void requestParityTests() {
 }
 static void conflictTests() {
  for(const std::string& status:{std::string(R"({"statusCode":11})"),std::string(R"({"statusCode":4,"statusDescription":"session_limit"})"),std::string(R"({"statusCode":4,"unifiedErrorCode":"0x4af1201e"})"),std::string(R"({"statusCode":4,"unifiedErrorCode":)")+std::to_string(0x4af1201e)+"}"}) {
-  Mock mock;const auto seat=existingSeat(),created=std::string("{\"requestStatus\":")+status+",\"otherUserSessions\":["+seat+"]}",lookup=envelope(seat);mock.created=created.c_str();mock.createStatus=403;mock.lookup=lookup.c_str();Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");client.launch("fixture-jwt","fixture-device",1);
+  Mock mock;const auto seat=existingSeat(),created=std::string("{\"requestStatus\":")+status+",\"otherUserSessions\":["+seat+"]}",lookup=envelope(seat);mock.created=created.c_str();mock.createStatus=403;mock.lookup=lookup.c_str();Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");
+  mock.listStatuses["https://test.geforcenow.com/v2/session"]=503;
+  assert(client.recover("fixture-jwt","fixture-device",0,StreamSettings{})==RecoveryResult::none&&mock.lists==2&&!client.recoveryRequired());
+  client.launch("fixture-jwt","fixture-device",1);
   assert(client.view().sessionConflict&&!*client.session().id&&mock.attempts==1&&mock.puts==0&&mock.deletes==0);
   client.dismissLaunchError();client.launch("fixture-jwt","fixture-device",2);assert(mock.attempts==1);
-  assert(client.recover("fixture-jwt","fixture-device",3,StreamSettings{})==RecoveryResult::pending&&mock.lists==0&&mock.puts==1&&mock.attempts==1&&mock.deletes==0);
+  assert(client.recover("fixture-jwt","fixture-device",3,StreamSettings{})==RecoveryResult::pending&&mock.lists==2&&mock.puts==1&&mock.attempts==1&&mock.deletes==0);
   assert(client.stop("fixture-jwt","fixture-device"));
  }
  {
@@ -210,6 +215,15 @@ static void acceptedProfileTests() {
  }
 }
 static void recoveryTests() {
+ {
+  Mock mock;Cloud client(request,&mock);
+  const char* info="https://test.geforcenow.com/v2/serverInfo";
+  mock.firstFailure[info]={503}; // Recovery may also need to establish the catalog route.
+  assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::none&&!client.recoveryIncomplete());
+  mock.infoStatuses[info]=503;mock.urls.clear();
+  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::none&&client.recoveryIncomplete());
+  assert(mock.urls.size()==3&&mock.urls[0]==info&&mock.urls[1]==info&&mock.lists==2&&!client.recoveryRequired());
+ }
  for(bool missingApp:{false,true}) {
   Mock mock;const auto seat=existingSeat();
   auto* root=cJSON_Parse(seat.c_str());assert(root);
@@ -311,11 +325,14 @@ static void recoveryTests() {
   Mock mock;Cloud client(request,&mock);client.load("fixture-jwt","fixture-device");
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::none&&mock.posts==0&&mock.lists==1);
   mock.remote="{}";
-  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::failed);
-  client.dismissLaunchError();client.launch("fixture-jwt","fixture-device",3);assert(mock.posts==0);
+  Session retained;std::strcpy(retained.id,"fixture-id");
+  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{},2,&retained)==RecoveryResult::none);
+  assert(mock.lists==3&&client.recoveryIncomplete()&&!client.recoveryRequired());
+  client.launch("fixture-jwt","fixture-device",3);assert(mock.posts==1&&client.stop("fixture-jwt","fixture-device"));
   mock.remote=R"({"requestStatus":{"statusCode":1},"sessions":[]})";
   assert(client.recover("fixture-jwt","fixture-device",4,StreamSettings{})==RecoveryResult::none);
-  client.launch("fixture-jwt","fixture-device",5);assert(mock.posts==1);assert(client.stop("fixture-jwt","fixture-device"));
+  assert(!client.recoveryIncomplete());
+  client.launch("fixture-jwt","fixture-device",5);assert(mock.posts==2);assert(client.stop("fixture-jwt","fixture-device"));
  }
  {
   Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
@@ -324,9 +341,24 @@ static void recoveryTests() {
   mock.listsByUrl["https://east.geforcenow.com/v2/session"]=listed.c_str();mock.lookup=lookup.c_str();
   mock.listStatuses["https://west.geforcenow.com/v2/session"]=503;
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::pending);
-  assert(mock.lists==3&&mock.puts==1&&mock.posts==0);assert(client.stop("fixture-jwt","fixture-device"));
+  assert(mock.lists==4&&mock.puts==1&&mock.posts==0);assert(client.stop("fixture-jwt","fixture-device"));
   mock.listsByUrl.clear();mock.lookup=nullptr;
-  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::failed&&mock.posts==0);
+  assert(client.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::none&&mock.posts==0);
+  assert(mock.lists==8&&client.recoveryIncomplete()&&!client.recoveryRequired());
+  mock.listStatuses.clear();
+  const char* info="https://test.geforcenow.com/v2/serverInfo",*east="https://east.geforcenow.com/v2/session";
+  mock.firstFailure[info]={0,nullptr,0,"Resolving timed out after 3000 milliseconds"};
+  mock.firstFailure[east]={503};mock.urls.clear();
+  assert(client.recover("fixture-jwt","fixture-device",3,StreamSettings{})==RecoveryResult::none&&!client.recoveryIncomplete());
+  assert(mock.urls.size()==6&&mock.urls[0]==info&&mock.urls[1]==info&&mock.urls[4]==east&&mock.urls[5]==east);
+  mock.firstFailure[east]={503};mock.listsByUrl[east]=listed.c_str();mock.lookup=lookup.c_str();
+  assert(client.recover("fixture-jwt","fixture-device",4,StreamSettings{})==RecoveryResult::pending);
+  assert(!client.recoveryIncomplete()&&mock.puts==2&&!mock.posts&&client.stop("fixture-jwt","fixture-device"));
+  for(const char* url:{info,east}) {
+   mock.firstFailure[url]={url==info?401L:403L};mock.urls.clear();
+   assert(client.recover("fixture-jwt","fixture-device",5,StreamSettings{})==RecoveryResult::failed&&client.recoveryRequired());
+   assert(mock.urls.size()==(url==info?1u:4u)&&mock.urls.back()==url);
+  }
  }
  {
   Mock mock;const auto seat=existingSeat(),listed=remoteList(seat+","+seat);mock.remote=listed.c_str();
@@ -569,7 +601,7 @@ static void regionTests() {
   Cloud resumed(request,&recovery,trust);resumed.load("fixture-jwt","fixture-device");
   assert(resumed.selectRegion("east"));
   // Even an inconclusive global check must not override the next allocation's preference.
-  assert(resumed.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::failed);
+  assert(resumed.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::none&&resumed.recoveryIncomplete());
   recovery.serverInfo=R"({"requestStatus":{"statusCode":1},"metaData":[{"key":"gfn-regions","value":"west,east"},{"key":"west","value":"https://west.geforcenow.com/"},{"key":"east","value":"https://east.geforcenow.com/"}]})";
   assert(resumed.recover("fixture-jwt","fixture-device",2,StreamSettings{})==RecoveryResult::none);
   resumed.launch("fixture-jwt","fixture-device",3);

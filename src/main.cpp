@@ -1076,7 +1076,8 @@ void* worker(void*) {
             opennow_media_note(line);
         }
 #endif
-        if(retained&&result==opennow::RecoveryResult::none){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
+        // A missed region may still hold this seat. Keep its resume profile until a definitive check or a new allocation.
+        if(retained&&result==opennow::RecoveryResult::none&&!cloud.recoveryIncomplete()){opennow::sessionFile::remove(OPENNOW_SESSION_PATH);retainedProfile={};}
         if(*cloud.session().id) {
             launchSettings=cloud.session().settings;
             pthread_mutex_lock(&viewMutex);publishedLaunch=launchSettings;pthread_mutex_unlock(&viewMutex);

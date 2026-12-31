@@ -21,6 +21,12 @@ void opennow_network_note(const char* message) {
     if (__atomic_fetch_add(&entries,1,__ATOMIC_RELAXED)>=64) return;
     network_write(message);
 }
+void opennow_recovery_note(const char* message) {
+    // Socket diagnostics can exhaust their budget during the scan itself.
+    static unsigned entries;
+    if (__atomic_fetch_add(&entries,1,__ATOMIC_RELAXED)>=32) return;
+    network_write(message);
+}
 void opennow_refresh_start_failed(void) {
     // Socket diagnostics can exhaust their budget long before the first renewal.
     static unsigned failures;
