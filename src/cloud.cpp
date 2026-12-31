@@ -254,7 +254,7 @@ constexpr const char* digevoFallbackUrl="https://latam-west.dig.geforcenow.nvidi
 struct RegionList {
     char names[maxRegions][regionNameSize]{},origins[maxRegions][272]{};
     unsigned count=0;
-    bool incomplete=false;
+    bool incomplete=false,truncated=false;
 };
 void parseRegions(const cJSON* root,RegionList& out) noexcept {
     const auto* metadata=obj(root,"metaData");
@@ -265,7 +265,7 @@ void parseRegions(const cJSON* root,RegionList& out) noexcept {
         char origin[272];
         if(!validRegionName(name)||!cloudControlOrigin(value(name),origin,sizeof(origin))){out.incomplete=true;return;}
         for(unsigned i=0;i<out.count;++i)if(!std::strcmp(out.names[i],name))return;
-        if(out.count==maxRegions){out.incomplete=true;return;}
+        if(out.count==maxRegions){out.truncated=true;return;}
         copy(out.names[out.count],name);copy(out.origins[out.count++],origin);
     };
     add(value("local-region"));
@@ -309,14 +309,15 @@ Response recoveryInfo(Request request,void* context,const char* url,const char* 
             Json root(info);RegionList parsed;parseRegions(root.p,parsed);
             // Even a complete retry may omit a region seen on the first attempt.
             list->incomplete=parsed.incomplete;
+            list->truncated|=parsed.truncated;
             for(unsigned i=0;i<parsed.count;++i) {
                 unsigned j=0;while(j<list->count&&std::strcmp(list->origins[j],parsed.origins[i]))++j;
                 if(j<list->count)continue;
-                if(list->count==maxRegions){list->incomplete=true;break;}
+                if(list->count==maxRegions){list->truncated=true;break;}
                 copy(list->names[j],parsed.names[i]);copy(list->origins[j],parsed.origins[i]);++list->count;
             }
-            if(!list->incomplete)break;
-            discoveryFailure("serverInfo",url+8,pass,start,info,"invalid region list");
+            if(!list->incomplete&&!list->truncated)break;
+            discoveryFailure("serverInfo",url+8,pass,start,info,list->truncated?"region limit exceeded":"invalid region list");
         } else {
             discoveryFailure("serverInfo",url+8,pass,start,info,"HTTP");
             if(info.status==401||info.status==403)break;
@@ -1085,7 +1086,7 @@ RecoveryResult Cloud::recover(const char* jwt,const char* device,std::uint64_t n
             checked[i]=true;++done;
             const cJSON* candidate;cJSON_ArrayForEach(candidate,sessions)remoteSeat(candidate,regions[i]);
         }
-        recoveryIncomplete_=expired||discovered.incomplete||done<count;
+        recoveryIncomplete_=expired||discovered.incomplete||discovered.truncated||done<count;
         std::snprintf(line,sizeof(line),"RECOVERY checked=%u total=%u unchecked=%u incomplete=%d budgetExpired=%d outcome=%s",
             done,count,count-done,recoveryIncomplete_,expired,auth?"auth":remoteCount_?"found":"none");
         opennow_recovery_note(line);

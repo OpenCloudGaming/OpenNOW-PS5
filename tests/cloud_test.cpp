@@ -226,17 +226,18 @@ static void recoveryTests() {
   assert(client.recoveryIncomplete()==!complete&&mock.lists==3&&mock.puts==1&&!mock.posts);
   assert(client.stop("fixture-jwt","fixture-device"));
  }
- {
+ for(bool overflowFirst:{false,true}) {
   Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
-  mock.firstFailure["https://test.geforcenow.com/v2/serverInfo"]=response(R"({"metaData":[{"key":"gfn-regions","value":"west,missing"},{"key":"west","value":"https://west.geforcenow.com/"}]})");
   std::string names,entries;
-  for(unsigned i=0;i<maxRegions;++i) {
+  for(unsigned i=0;i<maxRegions+overflowFirst;++i) {
    const auto name="r"+std::to_string(i);if(i)names+=",";names+=name;
    entries+=",{\"key\":\""+name+"\",\"value\":\"https://"+name+".geforcenow.com/\"}";
   }
-  const auto full="{\"metaData\":[{\"key\":\"gfn-regions\",\"value\":\""+names+"\"}"+entries+"]}";mock.serverInfo=full.c_str();
+  const auto full="{\"metaData\":[{\"key\":\"gfn-regions\",\"value\":\""+names+"\"}"+entries+"]}";
+  mock.firstFailure["https://test.geforcenow.com/v2/serverInfo"]=response(overflowFirst?full.c_str():R"({"metaData":[{"key":"gfn-regions","value":"west,missing"},{"key":"west","value":"https://west.geforcenow.com/"}]})");
+  mock.serverInfo=overflowFirst?R"({"metaData":[{"key":"gfn-regions","value":"r0"},{"key":"r0","value":"https://r0.geforcenow.com/"}]})":full.c_str();
   assert(client.recover("fixture-jwt","fixture-device",1,StreamSettings{})==RecoveryResult::none);
-  assert(client.recoveryIncomplete()&&mock.lists==maxRegions+1);
+  assert(client.recoveryIncomplete()&&!client.recoveryRequired()&&mock.lists==maxRegions+1);
  }
  {
   Mock mock;Cloud client(request,&mock);
