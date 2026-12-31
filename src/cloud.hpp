@@ -141,6 +141,8 @@ public:
     // to the catalog. Still held (DELETE failed): keep it, fail with message; Stop ends it and
     // retrying the launch checks it again (recovery).
     void classicEnded(bool released,const char* message=nullptr) noexcept;
+    // Classic create found another seat but returned no session ID. Discover it on retry.
+    void classicLaunchConflict() noexcept {recoveryBlocked_=true;}
     bool recoveryIncomplete() const {return recoveryIncomplete_;}
     bool recoveryRequired() const {return recoveryBlocked_;}
     // After recover() returned conflict, for media.log: the requested app ID, how many sessions are

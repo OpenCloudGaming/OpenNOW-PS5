@@ -1404,6 +1404,7 @@ void* worker(void*) {
                         std::snprintf(streamFailure,sizeof(streamFailure),"Classic stream ended: %.150s",why);startFailed=false;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session ended: %.180s",why);opennow_classic_note(line);
                     } else {
+                        if(ran&&result.conflict&&!classicDebug&&!classicResume)cloud.classicLaunchConflict();
                         rejectedNotEntitled=false;std::snprintf(rejected,sizeof(rejected),"%s: %.100s",classicDebug&&!play?"classic probe":"Classic stream",why);
                         rejectedNotEntitled=ran&&result.notEntitled;
                         char line[224];std::snprintf(line,sizeof(line),"CLASSIC-STREAM session not started: %.180s",why);opennow_classic_note(line);

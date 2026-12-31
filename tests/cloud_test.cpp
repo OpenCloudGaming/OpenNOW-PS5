@@ -431,6 +431,22 @@ static std::string classicSeat(int status=4) {
  char* encoded=cJSON_PrintUnformatted(root);std::string seat=encoded;cJSON_free(encoded);cJSON_Delete(root);return seat;
 }
 static void classicRecoveryTests() {
+ {
+  Mock mock;Cloud client(request,&mock,trust);client.load("fixture-jwt","fixture-device");
+  Session saved;std::strcpy(saved.id,"fixture-id");saved.classic=true;saved.settings=settingsFor(StreamProfile::native_hdr120);
+  const Game game=client.view().games[0];
+  mock.listStatuses["https://test.geforcenow.com/v2/session"]=503;
+  for(unsigned attempt=1;attempt<=2;++attempt) {
+   assert(client.recover("fixture-jwt","fixture-device",attempt,StreamSettings{},2,&saved,true,&game)==RecoveryResult::none);
+   assert(client.recoveryIncomplete()&&!client.recoveryRequired());
+   client.classicLaunchConflict();
+   assert(client.recoveryRequired()&&!*client.session().id);
+  }
+  const auto seat=classicSeat(),listed=remoteList(seat),lookup=envelope(seat);
+  mock.listStatuses.clear();mock.remote=listed.c_str();mock.lookup=lookup.c_str();
+  assert(client.recover("fixture-jwt","fixture-device",3,StreamSettings{},2,&saved,true,&game)==RecoveryResult::pending);
+  assert(mock.lists==5&&client.session().classic&&client.session().settings==saved.settings&&!client.recoveryRequired());
+ }
  // Only a retained classic record with the same ID makes a native seat resumable; anything else keeps the refusal.
  for(int kind:{0,1,2,3}) {
   Mock mock;const auto seat=classicSeat(),listed=remoteList(seat),lookup=envelope(seat);mock.remote=listed.c_str();mock.lookup=lookup.c_str();
